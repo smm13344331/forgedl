@@ -22,6 +22,9 @@ source .venv/bin/activate
 python -m pip install -e .
 ```
 
+To run the tests with [uv](https://docs.astral.sh/uv/), use `uv run --extra dev pytest`. It installs the project and
+its dev tools from `uv.lock` and runs the tests.
+
 ## Usage
 
 ### CLI Dashboard (Default)
