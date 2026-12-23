@@ -32,32 +32,31 @@ from __future__ import annotations
 import concurrent.futures
 import sys
 import threading
-from collections import deque
 from pathlib import Path
-from typing import Optional
 
 from prompt_toolkit.application import Application
 from prompt_toolkit.key_binding import KeyBindings
-from prompt_toolkit.buffer import Buffer
-from prompt_toolkit.layout.containers import FloatContainer, DynamicContainer, Window, HSplit
-from prompt_toolkit.layout.controls import FormattedTextControl, BufferControl
+from prompt_toolkit.layout.containers import (
+    DynamicContainer,
+    HSplit,
+    Window,
+)
+from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
 from prompt_toolkit.layout.layout import Layout
-
 from rich.console import Console
 from rich.markup import escape
 from rich.text import Text
 
-from .app_state import AppSnapshot, AppState, DownloadView
-from .command_interface import CommandInterface, CommandExecutorProtocol, ParsedCommand
-from .producer import ServiceProducer
-from ..theme import get_status_style
 from ..cli import read_url_file
+from .app_state import AppSnapshot, AppState, DownloadView
+from .command_interface import CommandExecutorProtocol, CommandInterface, ParsedCommand
+from .producer import ServiceProducer
 
 
 # ---------------------------------------------------------------------------
 # Rich segment helpers
 # ---------------------------------------------------------------------------
-def _text_rich(text: str, style: Optional[str] = None) -> Text:
+def _text_rich(text: str, style: str | None = None) -> Text:
     if not text:
         return Text()
     return Text(text, style=style)
@@ -100,7 +99,7 @@ class CommandExecutor(CommandExecutorProtocol):
 
     def __init__(self, producer) -> None:
         self._producer = producer
-        self._results: dict[int, "concurrent.futures.Future"] = {}
+        self._results: dict[int, concurrent.futures.Future] = {}
         self._counter = 0
         self._lock = threading.Lock()
 
@@ -209,7 +208,7 @@ class CommandExecutor(CommandExecutorProtocol):
             msg += "\n" + "\n".join(errors[:5])
         return _text_rich(msg)
 
-    def _submit_one(self, url: str, output: Optional[str]):
+    def _submit_one(self, url: str, output: str | None):
         """Submit a single download. Returns None on success, a feedback Text on error."""
         response, error = self._producer.submit(
             "ADD_DOWNLOAD",
@@ -231,7 +230,7 @@ class CommandExecutor(CommandExecutorProtocol):
         if error:
             return _text_rich(f"[red]Error:[/] {error}", "red")
         if not response:
-            return _text_rich(f"[yellow]No downloads found.[/]", "yellow")
+            return _text_rich("[yellow]No downloads found.[/]", "yellow")
         downloads = response.get("downloads", [])
         if not downloads:
             return _text_rich("[cyan]No downloads found.[/]", "cyan")
@@ -301,7 +300,6 @@ class CommandExecutor(CommandExecutorProtocol):
         elif parsed.command in ("retry",):
             success = response.get("status") == "scheduled"
         if success:
-            color = "green" if not parsed.command == "verify" else ("green" if response.get("verified") else "red")
             if parsed.command == "verify":
                 sha = escape(str(response.get("sha256", "")))
                 return _text_rich(f"[green]Verified download #{download_id}:[/] SHA-256={sha}", "green")
@@ -379,8 +377,8 @@ class InteractiveDashboard:
         self,
         *,
         app_state: AppState,
-        command_interface: Optional[CommandInterface] = None,
-        executor: Optional[CommandExecutorProtocol] = None,
+        command_interface: CommandInterface | None = None,
+        executor: CommandExecutorProtocol | None = None,
         ipc_client=None,
     ) -> None:
         self.state = app_state
@@ -392,7 +390,7 @@ class InteractiveDashboard:
         self._feedback: list[str] = []
 
         # The single Application instance.
-        self.app: Optional[Application] = None
+        self.app: Application | None = None
         self._console = Console()
         self._kb = KeyBindings()
         self._producer = None
@@ -512,7 +510,6 @@ class InteractiveDashboard:
 
     def _render_download_row(self, dl: DownloadView) -> str:
         pct = self._progress_pct(dl)
-        status_style = str(get_status_style(dl.status)) or "white"
         filled = self._progress_bar(pct)
         blank = self._progress_bar(0.0)
         line = (
@@ -648,9 +645,9 @@ def _truncate(text: str, width: int) -> str:
 
 def run_interactive(
     *,
-    app_state: Optional[AppState] = None,
-    command_interface: Optional[CommandInterface] = None,
-    executor: Optional[CommandExecutorProtocol] = None,
+    app_state: AppState | None = None,
+    command_interface: CommandInterface | None = None,
+    executor: CommandExecutorProtocol | None = None,
     ipc_client=None,
     producer=None,
 ) -> int:
@@ -669,9 +666,9 @@ def run_interactive(
     """
     # Build defaults when called from the CLI (``run_interactive()``).
     if producer is None:
+        from ..dashboard import AsyncIPCClient
         from ..service.lifecycle import ServiceLifecycle
         from ..service.telemetry import TelemetryClient
-        from ..dashboard import AsyncIPCClient
 
         lifecycle = ServiceLifecycle()
         state = app_state or AppState()

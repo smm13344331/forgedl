@@ -2,7 +2,6 @@
 
 import json
 import os
-import signal
 import socket
 import struct
 import subprocess
@@ -12,9 +11,9 @@ from pathlib import Path
 
 import pytest
 
-from forgedl.service.lifecycle import ServiceLifecycle, IPC_TYPE_REQUEST
-from forgedl.service.ipc import IPCProtocol
 from forgedl.cli import get_database_path
+from forgedl.service.ipc import IPCProtocol
+from forgedl.service.lifecycle import ServiceLifecycle
 
 
 class TestServiceLifecycleUnit:
@@ -60,7 +59,7 @@ class TestServiceLifecycleUnit:
         """Test that lock file descriptor is cleared after release."""
         lifecycle = ServiceLifecycle(str(tmp_path))
 
-        result = lifecycle.acquire_singleton_lock()
+        lifecycle.acquire_singleton_lock()
         lifecycle.release_singleton_lock()
 
         assert lifecycle._lock_fd is None
@@ -89,7 +88,6 @@ class TestServiceLifecycleUnit:
 
     def test_check_and_clean_stale_socket_with_lock(self, tmp_path: Path) -> None:
         """Test that stale socket is cleaned with proper lock."""
-        import fcntl
 
         runtime_dir = tmp_path / "runtime_clean"
         runtime_dir.mkdir()
@@ -141,7 +139,6 @@ class TestServiceSubprocess:
 
     def test_service_starts_successfully(self, tmp_path: Path) -> None:
         """Test that service starts and creates runtime files."""
-        import fcntl
 
         runtime_dir = tmp_path / "runtime_start"
         runtime_dir.mkdir()
@@ -288,12 +285,12 @@ class TestServiceDownloadIntegration:
                         if len(header) == 8:
                             # Already got some data, that's fine
                             pass
-                    except:
+                    except BaseException:
                         pass
-                except:
+                except BaseException:
                     pass
                 sock.close()
-            except:
+            except BaseException:
                 pass
 
             try:
@@ -390,9 +387,9 @@ class TestIPCReliability:
                 # Read and discard any response or INIT_SYNC
                 try:
                     _ = self._read_message_skip_events(sock)
-                except:
+                except BaseException:
                     pass
-            except:
+            except BaseException:
                 pass
             sock.close()
             try:
@@ -507,7 +504,7 @@ class TestIPCReconnectionSync:
                 payload = json.dumps({"id": "shutdown", "method": "SHUTDOWN", "params": {}}).encode()
                 frame = struct.pack(">I", len(payload)) + struct.pack("<I", 1) + payload
                 sock.sendall(frame)
-            except:
+            except BaseException:
                 pass
             sock.close()
 
@@ -558,9 +555,6 @@ class TestIPCReconnectionSync:
             assert init_event2["event"] == "INITIAL_SYNC"
             assert "downloads" in init_event2["data"]
 
-            # Store the number of downloads before close
-            download_count = len(init_event["data"]["downloads"])
-
             # Close first connection
             sock1.close()
             time.sleep(0.5)
@@ -576,7 +570,7 @@ class TestIPCReconnectionSync:
                 payload = json.dumps({"id": "shutdown", "method": "SHUTDOWN", "params": {}}).encode()
                 frame = struct.pack(">I", len(payload)) + struct.pack("<I", 1) + payload
                 sock.sendall(frame)
-            except:
+            except BaseException:
                 pass
             sock.close()
 
@@ -694,7 +688,7 @@ class TestCLIFlush:
         assert '--all' in result.stdout or '-a' in result.stdout
 
 
-class TestDatabaseLockCoordination:
+class TestDatabaseLockCoordinationVariant1:
     """Tests for database lock coordination."""
 
     def test_lock_file_created(self, tmp_path: Path) -> None:
@@ -734,7 +728,12 @@ class TestLifecycleEventRecovery:
 
     def test_event_log_tracks_lifecycle_events(self) -> None:
         """Verify event log tracks COMPLETE, ERROR, PAUSED events."""
-        from forgedl.service.download_handler import DownloadService, EVENT_DOWNLOAD_COMPLETE, EVENT_DOWNLOAD_ERROR, EVENT_DOWNLOAD_PAUSED, CRITICAL_EVENTS
+        from forgedl.service.download_handler import (
+            CRITICAL_EVENTS,
+            EVENT_DOWNLOAD_COMPLETE,
+            EVENT_DOWNLOAD_ERROR,
+            EVENT_DOWNLOAD_PAUSED,
+        )
 
         assert EVENT_DOWNLOAD_COMPLETE in CRITICAL_EVENTS
         assert EVENT_DOWNLOAD_ERROR in CRITICAL_EVENTS
@@ -748,8 +747,9 @@ class TestLifecycleEventRecovery:
 
     def test_event_log_is_cleared_on_init(self) -> None:
         """Verify event log is properly initialized."""
-        from forgedl.service.download_handler import DownloadService, ServiceLifecycle
         from pathlib import Path
+
+        from forgedl.service.download_handler import DownloadService, ServiceLifecycle
 
         lifecycle = ServiceLifecycle(str(Path('/tmp/test_rec')))
         service = DownloadService(lifecycle)
@@ -764,11 +764,11 @@ class TestDatabaseLockCoordination:
 
     def test_cli_flush_uses_ipc(self, tmp_path: Path) -> None:
         """Verify CLI flush uses IPC for deletion."""
-        from forgedl.cli import flush_downloads
-
         # The flush_downloads function uses send_ipc_request
         # This is verified by inspecting the code path
         import inspect
+
+        from forgedl.cli import flush_downloads
         source = inspect.getsource(flush_downloads)
         assert 'send_ipc_request' in source or 'DELETE_HISTORY' in source
 
@@ -776,8 +776,9 @@ class TestDatabaseLockCoordination:
         """Verify CLI list operations use IPC."""
         # CLI list operation should use IPC
         # Check the list_downloads implementation
-        from forgedl.cli import list_downloads
         import inspect
+
+        from forgedl.cli import list_downloads
         source = inspect.getsource(list_downloads)
         assert 'send_ipc_request' in source or 'LIST_DOWNLOADS' in source
 
@@ -907,8 +908,9 @@ class TestELifecycleReconciliation:
 
     def test_cli_list_uses_ipc(self) -> None:
         """The CLI list/info command bodies use send_ipc_request."""
-        from forgedl.cli import list_downloads, info
         import inspect
+
+        from forgedl.cli import info, list_downloads
 
         list_src = inspect.getsource(list_downloads)
         info_src = inspect.getsource(info)
@@ -919,8 +921,9 @@ class TestELifecycleReconciliation:
 
     def test_cli_download_uses_ipc(self) -> None:
         """The CLI download command bodies use send_ipc_request."""
-        from forgedl.cli import download
         import inspect
+
+        from forgedl.cli import download
 
         src = inspect.getsource(download)
         assert "send_ipc_request" in src or "ADD_DOWNLOAD" in src
@@ -965,16 +968,18 @@ class TestELifecycleReconciliation:
 
     def test_cli_download_uses_ipc_in_source(self) -> None:
         """Download command uses IPC."""
-        from forgedl.cli import download
         import inspect
+
+        from forgedl.cli import download
 
         src = inspect.getsource(download)
         assert "ADD_DOWNLOAD" in src
 
     def test_cli_flush_uses_ipc(self, tmp_path: Path) -> None:
         """CLI flush uses IPC for deletion."""
-        from forgedl.cli import flush_downloads
         import inspect
+
+        from forgedl.cli import flush_downloads
 
         src = inspect.getsource(flush_downloads)
         assert "DELETE_HISTORY" in src or "GET_HISTORY" in src
@@ -983,8 +988,9 @@ class TestELifecycleReconciliation:
 
     def test_shutdown_writes_under_exclusive_lock(self) -> None:
         """shutdown() must acquire the exclusive DB lock while it writes."""
-        from forgedl.service.download_handler import DownloadService
         import inspect
+
+        from forgedl.service.download_handler import DownloadService
 
         src = inspect.getsource(DownloadService.shutdown)
         assert "acquire_database_exclusive_lock" in src
@@ -1009,7 +1015,6 @@ class TestELifecycleReconciliation:
 
     def test_event_log_is_bounded(self, tmp_path: Path) -> None:
         from forgedl.service.download_handler import DownloadService, ServiceLifecycle
-        from forgedl.models import DownloadStatus
 
         lifecycle = ServiceLifecycle("/tmp/opencode/_e2_bounded")
         service = DownloadService(lifecycle)
@@ -1131,6 +1136,7 @@ class TestELifecycleReconciliation:
     def test_notification_queue_can_saturate(self) -> None:
         """Filling the bounded lifecycle queue raises QueueFull."""
         import asyncio
+
         from forgedl.service.download_handler import DownloadService, ServiceLifecycle
 
         lifecycle = ServiceLifecycle("/tmp/opencode/_e2_queue_sat")
@@ -1232,7 +1238,6 @@ class TestELifecycleReconciliation:
     def test_initial_sync_on_connect_sets_version(self) -> None:
         """A client that receives INITIAL_SYNC advances its observed version."""
         from forgedl.service.ipc import IPCServer
-        from forgedl.service.ipc import IPCProtocol
 
         state = {"called": False}
 
@@ -1268,8 +1273,6 @@ class TestFlushCommandIntegration:
 
     def test_flush_deletes_completed_failed_and_cancelled(self, tmp_path: Path, monkeypatch) -> None:
         """Verify flush default deletes completed, verified, cancelled, and failed downloads."""
-        from io import StringIO
-        from rich.console import Console
 
         from forgedl.database import DownloadDatabase
         from forgedl.models import Download, DownloadStatus
@@ -1397,7 +1400,7 @@ class TestFlushCommandIntegration:
     def test_chunks_deleted_with_download(self, tmp_path: Path) -> None:
         """Verify that chunks are deleted when parent download is deleted (ON DELETE CASCADE)."""
         from forgedl.database import DownloadDatabase
-        from forgedl.models import Download, DownloadStatus, Chunk, ChunkStatus
+        from forgedl.models import Chunk, ChunkStatus, Download, DownloadStatus
 
         db_path = tmp_path / "downloads.db"
         database = DownloadDatabase(db_path)
@@ -1457,8 +1460,6 @@ class TestFlushCommandIntegration:
 
     def test_flush_success_after_db_delete_with_cleanup_error(self, tmp_path: Path, monkeypatch, capsys) -> None:
         """Verify flush reports success when DB deletion succeeds but cleanup fails."""
-        from io import StringIO
-        from rich.console import Console
 
         from forgedl.database import DownloadDatabase
         from forgedl.models import Download, DownloadStatus
@@ -1569,9 +1570,11 @@ class TestIpcEventHandling:
         self, tmp_path: Path
     ) -> None:
         """Verify that INITIAL_SYNC events arriving before request are discarded."""
-        import asyncio
         import time
-        from forgedl.service.lifecycle import ServiceLifecycle, IPC_TYPE_EVENT, IPC_TYPE_REQUEST, FRAME_HEADER_SIZE
+
+        from forgedl.service.lifecycle import (
+            ServiceLifecycle,
+        )
 
         runtime_dir = tmp_path / "runtime_event_test"
         lifecycle = ServiceLifecycle(str(runtime_dir))
@@ -1605,6 +1608,7 @@ class TestIpcEventHandling:
     ) -> None:
         """Verify that events arriving after request are handled."""
         import time
+
         from forgedl.service.lifecycle import ServiceLifecycle
 
         runtime_dir = tmp_path / "runtime_event_interleave"
@@ -1669,9 +1673,9 @@ class TestVerifyDownloadIPC:
     
     def test_verify_download_returns_error_for_missing_id(self, tmp_path: Path) -> None:
         """Test verify_download returns error for missing download_id."""
+        from forgedl.database import DownloadDatabase
         from forgedl.service.download_handler import DownloadService
         from forgedl.service.lifecycle import ServiceLifecycle
-        from forgedl.database import DownloadDatabase
         
         # Create a mock lifecycle with database
         lifecycle = ServiceLifecycle(str(tmp_path / "lifecycle"))
@@ -1693,9 +1697,9 @@ class TestVerifyDownloadIPC:
     
     def test_verify_download_returns_error_for_nonexistent_download(self, tmp_path: Path) -> None:
         """Test verify_download returns error for nonexistent download."""
+        from forgedl.database import DownloadDatabase
         from forgedl.service.download_handler import DownloadService
         from forgedl.service.lifecycle import ServiceLifecycle
-        from forgedl.database import DownloadDatabase
         
         lifecycle = ServiceLifecycle(str(tmp_path / "lifecycle2"))
         
@@ -1714,11 +1718,11 @@ class TestVerifyDownloadIPC:
     
     def test_verify_download_returns_error_for_wrong_state(self, tmp_path: Path) -> None:
         """Test verify_download returns error for download not in correct state."""
+        from forgedl.database import DownloadDatabase
+        from forgedl.downloader import DownloadManager
+        from forgedl.models import Download, DownloadStatus
         from forgedl.service.download_handler import DownloadService
         from forgedl.service.lifecycle import ServiceLifecycle
-        from forgedl.database import DownloadDatabase
-        from forgedl.models import Download, DownloadStatus
-        from forgedl.downloader import DownloadManager
         
         lifecycle = ServiceLifecycle(str(tmp_path / "lifecycle3"))
         

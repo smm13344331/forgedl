@@ -21,13 +21,11 @@ separate from dashboard state in :mod:`forgedl.interactive.app_state`.
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass, field
-from typing import Optional
+from dataclasses import dataclass
 
 from prompt_toolkit.buffer import Buffer
 
 from .app_state import CommandFeedback
-
 
 # Fixed command set (no ``config`` command, per requirements).
 COMMANDS = {
@@ -88,14 +86,14 @@ class CommandHistory:
     def list(self) -> list[str]:
         return list(self._entries)
 
-    def get_previous(self) -> Optional[str]:
+    def get_previous(self) -> str | None:
         """Return the previous entry (for Up arrow). None means 'at end'."""
         if not self._entries or self._position <= 0:
             return None
         self._position -= 1
         return self._entries[self._position]
 
-    def get_next(self) -> Optional[str]:
+    def get_next(self) -> str | None:
         """Return the next entry (for Down arrow). None means 'at end'."""
         if not self._entries or self._position >= len(self._entries) - 1:
             self._position = len(self._entries)
@@ -103,12 +101,12 @@ class CommandHistory:
         self._position += 1
         return self._entries[self._position]
 
-    def peek_previous(self) -> Optional[str]:
+    def peek_previous(self) -> str | None:
         if not self._entries or self._position <= 0:
             return None
         return self._entries[self._position - 1]
 
-    def peek_next(self) -> Optional[str]:
+    def peek_next(self) -> str | None:
         if not self._entries or self._position >= len(self._entries) - 1:
             return None
         return self._entries[self._position + 1]
@@ -120,7 +118,7 @@ class Completer:
 
     history: CommandHistory
 
-    def complete_command(self, prefix: str) -> Optional[str]:
+    def complete_command(self, prefix: str) -> str | None:
         """Complete a command word from the known set + history."""
         entries = self.history.list()
         candidates = set(COMMANDS) | set(c for c in entries if " " not in c and "\n" not in c)
@@ -133,7 +131,7 @@ class Completer:
             return matches[0]
         return _longest_common_prefix(matches)
 
-    def complete_url(self, prefix: str) -> Optional[str]:
+    def complete_url(self, prefix: str) -> str | None:
         """Complete against previously-used URLs (history), most recent first."""
         for entry in reversed(self.history.list()):
             if entry.startswith(BARE_URL_PREFIXES) and entry.startswith(prefix):
@@ -151,7 +149,7 @@ class CommandExecutorProtocol:  # protocol-ish base
     never on a raw socket operation.
     """
 
-    def submit(self, parsed: ParsedCommand, interface: "CommandInterface"):
+    def submit(self, parsed: ParsedCommand, interface: CommandInterface):
         raise NotImplementedError
 
 
@@ -190,7 +188,7 @@ class CommandInterface:
 
     def __init__(
         self,
-        executor: Optional[CommandExecutorProtocol] = None,
+        executor: CommandExecutorProtocol | None = None,
         max_feedback: int = 60,
         history_size: int = 100,
     ) -> None:
@@ -234,16 +232,16 @@ class CommandInterface:
         self.buffer.text = entry
         return True
 
-    def peek_history_prev(self) -> Optional[str]:
+    def peek_history_prev(self) -> str | None:
         return self.history.peek_previous()
 
-    def peek_history_next(self) -> Optional[str]:
+    def peek_history_next(self) -> str | None:
         return self.history.peek_next()
 
     # ------------------------------------------------------------------
     # Completion
     # ------------------------------------------------------------------
-    def complete_command(self, prefix: str) -> Optional[str]:
+    def complete_command(self, prefix: str) -> str | None:
         """Complete the leading command word; inserts into buffer if found."""
         prefix = self.buffer.text.split(None, 1)[0] if self.buffer.text else ""
         completed = self.completer.complete_command(prefix)
@@ -251,7 +249,7 @@ class CommandInterface:
             self.buffer.insert_text(completed[len(prefix):])
         return completed
 
-    def complete_url(self, prefix: str) -> Optional[str]:
+    def complete_url(self, prefix: str) -> str | None:
         completed = self.completer.complete_url(prefix)
         if completed is not None:
             self.buffer.insert_text(completed[len(prefix):])
@@ -276,7 +274,7 @@ class CommandInterface:
         args = parts[1].split() if len(parts) > 1 else []
         return ParsedCommand(raw=text.strip(), command=cmd, args=args)
 
-    def validate(self, parsed: ParsedCommand) -> Optional[str]:
+    def validate(self, parsed: ParsedCommand) -> str | None:
         """Structural validation only. Returns an error string or None.
 
         Semantic checks (unknown download id, etc.) are the executor's job.
@@ -291,7 +289,7 @@ class CommandInterface:
     # ------------------------------------------------------------------
     # Submission
     # ------------------------------------------------------------------
-    def submit(self) -> Optional[CommandFeedback]:
+    def submit(self) -> CommandFeedback | None:
         """Parse, validate, and (if valid) submit the current buffer.
 
         The buffer text is cleared on a successful submit. Returns a
@@ -327,5 +325,5 @@ class CommandInterface:
     def peek_feedback(self) -> list[CommandFeedback]:
         return list(self._feedback)
 
-    def _add_feedback(self, text: str, style: Optional[str] = None) -> None:
+    def _add_feedback(self, text: str, style: str | None = None) -> None:
         self._feedback.append(CommandFeedback(text, style))

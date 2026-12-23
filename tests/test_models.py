@@ -6,7 +6,6 @@ import pytest
 
 from forgedl.models import Chunk, ChunkStatus, Download, DownloadConfig, DownloadStatus
 
-
 # Test Download model
 
 def test_download_defaults() -> None:

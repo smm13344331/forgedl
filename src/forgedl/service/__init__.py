@@ -4,7 +4,7 @@ A persistent daemon that manages downloads independently of the TUI.
 """
 
 from .download_handler import DownloadService
-from .ipc import IPCServer, IPCProtocol, IPCProtocolError, IPCClient
+from .ipc import IPCClient, IPCProtocol, IPCProtocolError, IPCServer
 from .lifecycle import ServiceLifecycle
 
 __all__ = ["DownloadService", "IPCServer", "IPCProtocol", "IPCProtocolError", "IPCClient", "ServiceLifecycle"]

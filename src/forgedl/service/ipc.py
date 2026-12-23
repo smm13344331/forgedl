@@ -3,15 +3,14 @@
 Handles Unix domain socket communication between TUI and service.
 """
 
+import asyncio
 import json
 import os
-import struct
-import asyncio
 import socket
-from pathlib import Path
-from typing import Optional, Callable
+import struct
+from collections.abc import Callable
 from dataclasses import dataclass
-
+from pathlib import Path
 
 # IPC message types
 IPC_TYPE_REQUEST = 1
@@ -47,7 +46,7 @@ class IPCProtocol:
     def encode_request(
         method: str,
         params: dict,
-        request_id: Optional[str] = None
+        request_id: str | None = None
     ) -> bytes:
         """Encode a request into a binary frame."""
         import time
@@ -99,7 +98,7 @@ class IPCProtocol:
             try:
                 payload = json.loads(payload_bytes.decode("utf-8"))
             except json.JSONDecodeError as e:
-                raise IPCProtocolError(f"Invalid JSON: {e}")
+                raise IPCProtocolError(f"Invalid JSON: {e}") from e
 
         return IPCFrame(length=length, msg_type=msg_type, payload=payload)
 
@@ -122,7 +121,7 @@ class IPCProtocol:
         try:
             payload = json.loads(payload_bytes.decode("utf-8"))
         except json.JSONDecodeError as e:
-            raise IPCProtocolError(f"Invalid JSON: {e}")
+            raise IPCProtocolError(f"Invalid JSON: {e}") from e
 
         return IPCFrame(length=length, msg_type=msg_type, payload=payload)
 
@@ -151,7 +150,7 @@ class IPCClient:
 
     def __init__(self, socket_path: Path) -> None:
         self.socket_path = socket_path
-        self._socket: Optional[socket.socket] = None
+        self._socket: socket.socket | None = None
         self._connected = False
 
     def connect(self, timeout: float = 5.0) -> bool:
@@ -186,7 +185,7 @@ class IPCClient:
         method: str,
         params: dict,
         timeout: float = DEFAULT_TIMEOUT
-    ) -> tuple[Optional[dict], Optional[str]]:
+    ) -> tuple[dict | None, str | None]:
         """Send a request and wait for response."""
         if not self._connected or self._socket is None:
             return None, "Not connected"
@@ -214,13 +213,13 @@ class IPCClient:
 
         except (json.JSONDecodeError, struct.error) as e:
             return None, str(e)
-        except socket.timeout:
+        except TimeoutError:
             return None, "Request timeout"
         except OSError:
             self._connected = False
             return None, "Connection error"
 
-    def _read_exact(self, size: int, timeout: float) -> Optional[bytes]:
+    def _read_exact(self, size: int, timeout: float) -> bytes | None:
         """Read exactly size bytes from socket."""
         if self._socket is None:
             return None
@@ -234,7 +233,7 @@ class IPCClient:
                 if not chunk:
                     return None
                 data += chunk
-            except socket.timeout:
+            except TimeoutError:
                 return None
             except OSError:
                 return None
@@ -262,7 +261,7 @@ class IPCServer:
     def __init__(self, socket_path: Path, handler_factory: Callable[[], object]) -> None:
         self.socket_path = socket_path
         self.handler_factory = handler_factory
-        self._server: Optional[asyncio.Server] = None
+        self._server: asyncio.Server | None = None
         self._running = False
         self._writers: dict[int, asyncio.StreamWriter] = {}
         # Per-writer monotonic version. A client only accepts lifecycle events
@@ -272,7 +271,7 @@ class IPCServer:
         self._writer_versions: dict[int, int] = {}
         self._next_writer_id = 0
         self._lock = asyncio.Lock()
-        self._state_provider: Optional[Callable[[], dict]] = None
+        self._state_provider: Callable[[], dict] | None = None
         self._enable_sync_on_connect = False
         # Monotonic sequence counter for lifecycle events.
         self._event_seq = 0
@@ -421,13 +420,13 @@ class IPCServer:
                     # Client disconnect or timeout - continue to next client
                     try:
                         await self.unregister_client(writer_id)
-                    except:
+                    except BaseException:
                         pass
             except Exception:
                 # One client's error doesn't interrupt others
                 try:
                     await self.unregister_client(writer_id)
-                except:
+                except BaseException:
                     pass
 
     async def register_client(self, writer: asyncio.StreamWriter) -> int:
@@ -482,7 +481,6 @@ class IPCServer:
                 # Log the error for debugging, but don't fail the connection
                 if hasattr(self, '_state_provider') and self._state_provider is not None:
                     try:
-                        import traceback
                         print(f"[IPC] Error getting snapshot: {e}")
                     except Exception:
                         pass  # Ignore logging errors
@@ -519,7 +517,7 @@ class IPCServer:
         self,
         frame: IPCFrame,
         handler
-    ) -> Optional[dict]:
+    ) -> dict | None:
         """Route request to appropriate handler method."""
         method = frame.payload.get("method")
         params = frame.payload.get("params", {})

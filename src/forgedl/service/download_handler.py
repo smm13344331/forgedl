@@ -15,26 +15,24 @@ Configuration Semantics:
 
 import asyncio
 import hashlib
-import json
 import os
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
+from collections.abc import Callable
 from pathlib import Path
-from typing import Callable, Optional, TypeVar
+from typing import TypeVar
 
-T = TypeVar("T")
-
-from .lifecycle import ServiceLifecycle
-from .ipc import IPCProtocol, IPCServer
-from .telemetry import TelemetryCollector, TelemetryServer
+from ..cli import get_database_path
 from ..config import ConfigManager
 from ..database import DownloadDatabase
-from ..cli import get_database_path
 from ..downloader import DownloadManager
-from ..models import Download, DownloadConfig, DownloadStatus, ChunkStatus
-from ..progress import ProgressCallbacks, DownloadProgress, ChunkProgress
+from ..models import Download, DownloadConfig, DownloadStatus
+from ..progress import ChunkProgress, DownloadProgress, ProgressCallbacks
+from .ipc import IPCServer
+from .lifecycle import ServiceLifecycle
+from .telemetry import TelemetryCollector, TelemetryServer
 
+T = TypeVar("T")
 
 # Event type constants
 EVENT_DOWNLOAD_PROGRESS = "DOWNLOAD_PROGRESS"
@@ -70,33 +68,33 @@ class DownloadService:
     # already-connected clients instead of stalling the download thread.
     LIFECYCLE_PUT_TIMEOUT = 5.0
 
-    def __init__(self, lifecycle: ServiceLifecycle, config_dir: Optional[Path] = None):
+    def __init__(self, lifecycle: ServiceLifecycle, config_dir: Path | None = None):
         """Initialize the download service."""
         self.lifecycle = lifecycle
         self.config_dir = config_dir
         self.config_manager = ConfigManager()
 
         # Database connection - owned by service
-        self.database: Optional[DownloadDatabase] = None
+        self.database: DownloadDatabase | None = None
 
         # Download manager - owned by service, exists for lifetime
-        self.download_manager: Optional[DownloadManager] = None
+        self.download_manager: DownloadManager | None = None
 
         # Active download tasks
         self.download_tasks: dict[int, asyncio.Task] = {}
 
         # IPC server reference for broadcasting
-        self._ipc_server: Optional[IPCServer] = None
+        self._ipc_server: IPCServer | None = None
 
         # Telemetry server for dedicated real-time telemetry (separate from IPC)
-        self._telemetry_collector: Optional[TelemetryCollector] = None
-        self._telemetry_server: Optional[TelemetryServer] = None
+        self._telemetry_collector: TelemetryCollector | None = None
+        self._telemetry_server: TelemetryServer | None = None
 
         # Bounded event queue for broadcasting
-        self._event_queue: "asyncio.Queue[dict]" = None
+        self._event_queue: asyncio.Queue[dict] = None
         # Separate bounded queue for lifecycle events (COMPLETE, ERROR, PAUSED)
-        self._lifecycle_queue: "asyncio.Queue[dict]" = None
-        self._broadcast_task: Optional[asyncio.Task] = None
+        self._lifecycle_queue: asyncio.Queue[dict] = None
+        self._broadcast_task: asyncio.Task | None = None
 
         # Store last progress state per download for reconnection sync
         self._download_states: dict[int, dict] = {}
@@ -104,13 +102,13 @@ class DownloadService:
         # Track downloads with lifecycle events for recovery
         # OrderedDict lets us evict oldest entries so the log stays bounded.
         # Stores {download_id: {event, [error], timestamp}}
-        self._event_log: "OrderedDict[int, dict]" = OrderedDict()
+        self._event_log: OrderedDict[int, dict] = OrderedDict()
 
         # Timestamp of last snapshot update for consistency
         self._snapshot_timestamp: float = 0.0
 
         # Configuration
-        self.config: Optional[DownloadConfig] = None
+        self.config: DownloadConfig | None = None
 
         # Running flag
         self.running = True
@@ -428,7 +426,7 @@ class DownloadService:
         event: str,
         data: dict,
         status: DownloadStatus,
-        extra: Optional[dict] = None,
+        extra: dict | None = None,
     ) -> None:
         """Authoritatively record a lifecycle state change.
 
@@ -1344,7 +1342,7 @@ class DownloadService:
 
                 config = self.config or DownloadConfig()
 
-                async def run_retry():
+                async def run_retry(download=download, config=config):
                     try:
                         await self.download_manager.download(download, config)
                     except asyncio.CancelledError:
@@ -1437,7 +1435,7 @@ class DownloadService:
             try:
                 config = self.config or DownloadConfig()
 
-                async def run_resume():
+                async def run_resume(download=download, config=config):
                     try:
                         await self.download_manager.download(download, config)
                     except asyncio.CancelledError:
@@ -1585,7 +1583,7 @@ class DownloadService:
 
             # Try to cancel (pause) the download
             try:
-                async def pause_task():
+                async def pause_task(download=download):
                     if download.id in self.download_tasks:
                         task = self.download_tasks[download.id]
                         task.cancel()
@@ -1663,10 +1661,8 @@ class DownloadService:
             }
 
         # Compare with expected checksum if available
-        checksum_mismatch = False
         if download.expected_sha256:
             if sha256 != download.expected_sha256:
-                checksum_mismatch = True
                 return {
                     "verified": False,
                     "checksum_mismatch": True,

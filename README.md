@@ -176,6 +176,9 @@ Check code quality:
 ruff check .
 ```
 
+The rules ruff checks (`E4`, `E7`, `E9`, `F`, `I`, `UP`, `B`) are set in
+`[tool.ruff.lint]` of `pyproject.toml`; the whole tree passes them.
+
 ## Documentation
 
 For detailed command documentation, see [COMMANDS.md](COMMANDS.md).

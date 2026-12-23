@@ -2,8 +2,6 @@
 
 from pathlib import Path
 
-import pytest
-
 from forgedl.config import ConfigManager
 from forgedl.models import DownloadConfig
 

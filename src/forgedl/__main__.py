@@ -4,11 +4,7 @@ The main entry point launches the CLI dashboard when no arguments are provided,
 or runs the Typer CLI commands when arguments are provided.
 """
 
-import os
 import sys
-from pathlib import Path
-
-from rich.console import Console
 
 
 def main() -> None:

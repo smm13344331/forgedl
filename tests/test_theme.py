@@ -1,19 +1,17 @@
 """Tests for the theme module."""
 
-import os
-import pytest
 from rich.style import Style
+
 from forgedl.theme import (
     COLORS,
-    get_theme,
-    get_status_style,
-    get_progress_bar_colors,
-    is_high_contrast_mode,
-    SUCCESS_STYLE,
-    WARNING_STYLE,
     ERROR_STYLE,
     PROMPT_STYLE,
+    SUCCESS_STYLE,
     TITLE_STYLE,
+    WARNING_STYLE,
+    get_progress_bar_colors,
+    get_status_style,
+    get_theme,
 )
 
 

@@ -1,9 +1,9 @@
 """Domain models and configuration for Forge-DL."""
 
+import time
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-import time
 
 
 class DownloadStatus(str, Enum):

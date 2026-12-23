@@ -23,9 +23,9 @@ single :meth:`Application.invalidate` call. There is no competing
 ``select``/``os.read`` input loop and no competing Rich ``Live`` renderer.
 """
 
+from .app import InteractiveDashboard, run_interactive
 from .app_state import AppSnapshot, AppSnapshotBuilder, AppState, CommandFeedback
 from .command_interface import CommandInterface
-from .app import InteractiveDashboard, run_interactive
 from .producer import ServiceProducer
 
 __all__ = [

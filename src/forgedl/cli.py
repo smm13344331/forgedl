@@ -1,14 +1,12 @@
 """Command-line interface for Forge-DL."""
 
-import asyncio
 import json
 import os
-import signal
 import socket
 import struct
 import time
 from pathlib import Path
-from typing import Callable
+from typing import TYPE_CHECKING
 
 import typer
 from rich import markup
@@ -24,12 +22,10 @@ from rich.progress import (
 )
 from rich.table import Table
 
-from .config import ConfigManager
 from .database import DownloadDatabase
-from .downloader import DownloadManager
+from .downloader import DownloadManager  # noqa: F401  (tests patch cli.DownloadManager)
 from .models import ChunkStatus, Download, DownloadStatus
-from .progress import DownloadProgress, ProgressCallbacks
-
+from .progress import DownloadProgress
 
 app = typer.Typer(
     name="forgedl",
@@ -254,7 +250,7 @@ class WatchProgressHandler:
                 if not chunk:
                     return None
                 data += chunk
-            except socket.timeout:
+            except TimeoutError:
                 return None
         return data
 
@@ -303,7 +299,7 @@ class WatchProgressHandler:
                         event = json.loads(payload_bytes.decode("utf-8"))
                         await self._handle_event(event, download_ids)
 
-            except socket.timeout:
+            except TimeoutError:
                 continue
             except Exception:
                 break
@@ -444,7 +440,6 @@ def is_http_url(url: str) -> bool:
 def read_url_file(input_file: Path) -> list[str]:
     """Read URLs from a text file."""
 
-    from urllib.parse import unquote, urlsplit
 
     input_file = input_file.expanduser()
 
@@ -498,7 +493,6 @@ def create_downloads(
 ) -> list[Download]:
     """Create download objects for a list of URLs."""
 
-    from urllib.parse import unquote, urlsplit
 
     downloads = []
     now = int(time.time())
@@ -660,7 +654,6 @@ def download(
 
         if success and response and "download_id" in response:
             download_id = response["download_id"]
-            status = response.get("status", "pending")
             submitted_ids.append(download_id)
             console.print(
                 f"[green]Submitted[/]  "
@@ -683,12 +676,12 @@ def download(
         )
         console.print()
         console.print(
-            f"Use [cyan]forgedl list[/] to view download status, or "
-            f"[cyan]forgedl info <ID>[/] for details."
+            "Use [cyan]forgedl list[/] to view download status, or "
+            "[cyan]forgedl info <ID>[/] for details."
         )
         console.print(
-            f"Use [cyan]forgedl pause <ID>[/], [cyan]forgedl resume <ID>[], "
-            f"or [cyan]forgedl cancel <ID>[/] to manage downloads."
+            "Use [cyan]forgedl pause <ID>[/], [cyan]forgedl resume <ID>[], "
+            "or [cyan]forgedl cancel <ID>[/] to manage downloads."
         )
 
     if failed > 0:
@@ -701,6 +694,7 @@ def download(
             return
 
         import asyncio
+
         from .service.lifecycle import ServiceLifecycle
 
         lifecycle = ServiceLifecycle()
@@ -726,9 +720,6 @@ def download(
                 finished_ids = set()
 
                 while finished_ids != watch_ids and watch_handler._running:
-                    previous_completed = len(watch_handler.completed_downloads)
-                    previous_errors = len(watch_handler.error_downloads)
-
                     try:
                         await asyncio.wait_for(
                             watch_handler.read_events(watch_ids),
@@ -883,14 +874,14 @@ def info(
 
         # Verification info
         if item.get('verified') or item.get('verified_at'):
-            console.print(f"\n[bold]Verification:[/]")
+            console.print("\n[bold]Verification:[/]")
             if item.get('verified_at'):
                 import time
                 ts = item['verified_at']
-                console.print(f"  Status: [green]VERIFIED[/]")
+                console.print("  Status: [green]VERIFIED[/]")
                 console.print(f"  Verified at: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(ts))}")
             else:
-                console.print(f"  Status: [yellow]UNVERIFIED[/]")
+                console.print("  Status: [yellow]UNVERIFIED[/]")
 
             if item.get('sha256'):
                 console.print(f"  SHA-256: {item['sha256']}")
@@ -900,9 +891,9 @@ def info(
 
             if item.get('sha256') and item.get('expected_sha256'):
                 if item['sha256'] == item['expected_sha256']:
-                    console.print(f"  Checksum match: [green]YES[/]")
+                    console.print("  Checksum match: [green]YES[/]")
                 else:
-                    console.print(f"  Checksum match: [red]NO[/]")
+                    console.print("  Checksum match: [red]NO[/]")
                     console.print(f"  Expected: {item['expected_sha256']}")
 
             if item.get('verification_error'):
@@ -1496,6 +1487,10 @@ def _bulk_verify() -> None:
 flush_downloads = flush
 
 
+if TYPE_CHECKING:
+    from .service.lifecycle import ServiceLifecycle
+
+
 def get_lifecycle() -> "ServiceLifecycle":
     """Get the service lifecycle instance."""
     from .service.lifecycle import ServiceLifecycle
@@ -1571,7 +1566,6 @@ def service_stop(
         raise typer.Exit(code=1)
 
     # Wait for service to actually stop
-    import subprocess
     start = time.monotonic()
     try:
         while time.monotonic() - start < timeout + 2:
@@ -1587,7 +1581,7 @@ def service_stop(
         raise  # Re-raise typer.Exit to avoid swallowing it
     except Exception as e:
         console.print(f"[red]Error waiting for service termination:[/] {markup.escape(str(e))}", markup=False)
-        raise typer.Exit(code=1)
+        raise typer.Exit(code=1) from e
 
 
 @service_app.command("restart")
@@ -1629,7 +1623,7 @@ def service_restart(
             raise  # Re-raise typer.Exit
         except Exception as e:
             console.print(f"[red]Error stopping service:[/] {markup.escape(str(e))}", markup=False)
-            raise typer.Exit(code=1)
+            raise typer.Exit(code=1) from e
 
     # Start new service
     console.print("[yellow]Starting new service...[/]")
@@ -1680,25 +1674,25 @@ def service_status() -> None:
             console.print(f"  PID: {pid}")
             console.print(f"  Singleton lock: {'Held' if lock_fd else 'Not held'}")
             console.print(f"  Active downloads: {active_downloads}")
-            console.print(f"  IPC health: Connected")
+            console.print("  IPC health: Connected")
             console.print(f"  CLI version: {cli_version}")
         else:
             # IPC succeeded but service reports not running - this means
             # the socket exists but service has stopped or is unhealthy
             console.print("[red]Service status: UNRESPONSIVE[/]")
-            console.print(f"  IPC health: Not responding")
+            console.print("  IPC health: Not responding")
             if lifecycle.socket_path.exists():
-                console.print(f"  Socket exists: True (stale or unresponsive)")
-            console.print(f"  IPC error: Service reports not running")
+                console.print("  Socket exists: True (stale or unresponsive)")
+            console.print("  IPC error: Service reports not running")
             console.print(f"  CLI version: {cli_version}")
     else:
         # IPC request failed - determine if socket exists
         console.print("[red]Service status: UNRESPONSIVE[/]")
         console.print(f"  IPC error: {error}")
         if lifecycle.socket_path.exists():
-            console.print(f"  Socket exists: True (may be stale)")
+            console.print("  Socket exists: True (may be stale)")
         else:
-            console.print(f"  Socket exists: False")
+            console.print("  Socket exists: False")
         console.print(f"  CLI version: {cli_version}")
 
 

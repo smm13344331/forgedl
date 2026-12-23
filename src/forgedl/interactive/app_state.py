@@ -22,10 +22,8 @@ separate from this dashboard state.
 from __future__ import annotations
 
 import threading
-import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Optional
 
 
 # ---------------------------------------------------------------------------
@@ -40,8 +38,8 @@ class DownloadView:
     output_path: str
     status: str
     downloaded_bytes: int
-    total_bytes: Optional[int]
-    error: Optional[str]
+    total_bytes: int | None
+    error: str | None
     progress: float
     speed_bytes_per_sec: float = 0.0
     created_at: float = field(default=0.0)
@@ -53,7 +51,7 @@ class DownloadView:
         return self.output_path.rsplit("/", 1)[-1] if self.output_path else ""
 
     @property
-    def remaining_bytes(self) -> Optional[int]:
+    def remaining_bytes(self) -> int | None:
         if self.total_bytes is None:
             return None
         return max(0, self.total_bytes - self.downloaded_bytes)
@@ -69,7 +67,7 @@ class ChunkView:
     downloaded_bytes: int
     status: str
     retries: int = 0
-    error: Optional[str] = None
+    error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -78,7 +76,7 @@ class ConnectionStatus:
 
     service_connected: bool = False
     telemetry_connected: bool = False
-    last_error: Optional[str] = None
+    last_error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -94,7 +92,7 @@ class AppSnapshot:
     downloads: tuple[DownloadView, ...] = ()
     connection: ConnectionStatus = field(default_factory=ConnectionStatus)
 
-    def download(self, download_id: int) -> Optional[DownloadView]:
+    def download(self, download_id: int) -> DownloadView | None:
         for dl in self.downloads:
             if dl.id == download_id:
                 return dl
@@ -181,7 +179,7 @@ class CommandFeedback:
     """
 
     text: str
-    style: Optional[str] = None
+    style: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -243,7 +241,7 @@ class AppState:
 
     def set_connection(self, *, service_connected: bool,
                        telemetry_connected: bool,
-                       last_error: Optional[str] = None) -> None:
+                       last_error: str | None = None) -> None:
         """Publish a snapshot that only changes the connection status."""
         with self._lock:
             current = self._snapshot

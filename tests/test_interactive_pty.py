@@ -20,12 +20,10 @@ Test strategy:
 
 from __future__ import annotations
 
-import json
+import dataclasses
 import os
 import pty
 import select
-import signal
-import struct
 import subprocess
 import sys
 import termios
@@ -35,7 +33,6 @@ from pathlib import Path
 import pytest
 
 from forgedl.service.lifecycle import ServiceLifecycle
-
 
 # ---------------------------------------------------------------------------
 # PTY harness
@@ -330,7 +327,7 @@ class TestAppState:
     """Pure unit tests for immutable snapshot + pub/sub."""
 
     def test_publish_notifies_subscriber(self):
-        from forgedl.interactive.app_state import AppState, AppSnapshot
+        from forgedl.interactive.app_state import AppSnapshot, AppState
 
         state = AppState()
         received: list = []
@@ -342,7 +339,7 @@ class TestAppState:
         assert snap in received
 
     def test_snapshot_immutable(self):
-        from forgedl.interactive.app_state import AppSnapshot, DownloadView
+        from forgedl.interactive.app_state import DownloadView
 
         dl = DownloadView(
             id=1,
@@ -354,7 +351,7 @@ class TestAppState:
             error=None,
             progress=10.0,
         )
-        with pytest.raises(Exception):
+        with pytest.raises(dataclasses.FrozenInstanceError):
             dl.status = "completed"  # frozen dataclass
 
 

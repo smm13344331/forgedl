@@ -3,7 +3,6 @@
 These tests verify the complete application lifecycle as specified in the requirements.
 """
 
-import asyncio
 import json
 import os
 import socket
@@ -12,8 +11,6 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-
-import pytest
 
 from forgedl.service.lifecycle import ServiceLifecycle
 
@@ -297,7 +294,7 @@ class TestExplicitStopService:
             )
 
             # Read response (will error but proves endpoint works)
-            header = sock.recv(8)
+            sock.recv(8)
 
         except Exception:
             pass
@@ -450,7 +447,7 @@ class TestCLIIntegration:
     def test_dashboard_entry_point(self) -> None:
         """Test that the dashboard entry point is available."""
         # Just verify the module can be imported
-        from forgedl.dashboard import Dashboard, run_dashboard
+        from forgedl.dashboard import run_dashboard
         assert callable(run_dashboard)
 
 
@@ -581,8 +578,8 @@ class TestShutdownIPCValidity:
         assert success
 
         # When service is running, send_shutdown should succeed
-        result = lifecycle.send_shutdown(timeout=5.0)
-        
+        lifecycle.send_shutdown(timeout=5.0)
+
         # Clean up
         time.sleep(0.5)
         # Service may or may not have shut down depending on timing
@@ -601,8 +598,6 @@ class TestSingleReaderIPC:
 
     def test_ipc_client_has_single_reader_thread(self, tmp_path: Path) -> None:
         """Test that AsyncIPCClient uses a single reader thread."""
-        import threading
-        from unittest.mock import patch, MagicMock
         from forgedl.dashboard import AsyncIPCClient
 
         # Create a mock socket

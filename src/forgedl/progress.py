@@ -1,9 +1,9 @@
 """Progress tracking infrastructure for Forge-DL."""
 
-from collections import deque
-from dataclasses import dataclass
-from typing import Callable, Optional
 import time
+from collections import deque
+from collections.abc import Callable
+from dataclasses import dataclass
 
 
 @dataclass(frozen=True)
@@ -14,7 +14,7 @@ class DownloadProgress:
     url: str
     filename: str
     downloaded_bytes: int
-    total_bytes: Optional[int]
+    total_bytes: int | None
     status: str
     percentage: float
     speed_bytes_per_sec: float
@@ -40,7 +40,7 @@ class ChunkProgress:
     downloaded_bytes: int
     status: str
     retries: int
-    error: Optional[str]
+    error: str | None
     percentage: float
 
     def __post_init__(self) -> None:
@@ -63,10 +63,10 @@ class ProgressCallbacks:
 
     def __init__(
         self,
-        on_download_progress: Optional[Callable[[DownloadProgress], None]] = None,
-        on_download_complete: Optional[Callable[[int], None]] = None,
-        on_download_error: Optional[Callable[[int, str], None]] = None,
-        on_chunk_progress: Optional[Callable[[int, ChunkProgress], None]] = None,
+        on_download_progress: Callable[[DownloadProgress], None] | None = None,
+        on_download_complete: Callable[[int], None] | None = None,
+        on_download_error: Callable[[int, str], None] | None = None,
+        on_chunk_progress: Callable[[int, ChunkProgress], None] | None = None,
     ) -> None:
         self._on_download_progress = on_download_progress
         self._on_download_complete = on_download_complete
@@ -173,7 +173,7 @@ class SpeedCalculator:
 class ProgressTracker:
     """Tracks download and chunk progress."""
 
-    def __init__(self, callbacks: Optional[ProgressCallbacks] = None) -> None:
+    def __init__(self, callbacks: ProgressCallbacks | None = None) -> None:
         self._callbacks = callbacks or ProgressCallbacks()
         self._downloads: dict[int, dict] = {}
         self._chunks: dict[int, dict] = {}
@@ -191,7 +191,7 @@ class ProgressTracker:
         url: str,
         filename: str,
         downloaded_bytes: int,
-        total_bytes: Optional[int],
+        total_bytes: int | None,
         status: str,
     ) -> None:
         """Update download progress with rolling window speed calculation."""
@@ -248,7 +248,7 @@ class ProgressTracker:
         downloaded_bytes: int,
         status: str,
         retries: int,
-        error: Optional[str],
+        error: str | None,
     ) -> None:
         """Update chunk progress."""
         # Calculate percentage

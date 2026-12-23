@@ -9,7 +9,6 @@ This module handles:
 
 import json
 import os
-import signal
 import socket
 import struct
 import subprocess
@@ -17,7 +16,6 @@ import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Optional, Tuple
 
 # fcntl is Unix-specific
 try:
@@ -49,7 +47,7 @@ class ServiceLifecycle:
     # Database lock file name (shared for CLI reads, exclusive for flush/recovery)
     DB_LOCK_NAME = "forgedl-db.lock"
 
-    def __init__(self, runtime_dir: Optional[str] = None) -> None:
+    def __init__(self, runtime_dir: str | None = None) -> None:
         """Initialize lifecycle manager.
 
         Args:
@@ -68,9 +66,9 @@ class ServiceLifecycle:
         self.pid_path = self.runtime_dir / self.PID_FILE_NAME
         self.db_lock_path = self.runtime_dir / self.DB_LOCK_NAME
 
-        self._lock_fd: Optional[int] = None
-        self._db_lock_fd: Optional[int] = None
-        self._db_lock_type: Optional[str] = None
+        self._lock_fd: int | None = None
+        self._db_lock_fd: int | None = None
+        self._db_lock_type: str | None = None
         self._running = False
 
     def get_socket_path(self) -> Path:
@@ -93,7 +91,7 @@ class ServiceLifecycle:
         """Check if this process holds the singleton lock."""
         return self._lock_fd is not None
 
-    def get_lock_fd(self) -> Optional[int]:
+    def get_lock_fd(self) -> int | None:
         """Return the lock file descriptor."""
         return self._lock_fd
 
@@ -308,7 +306,7 @@ class ServiceLifecycle:
         """Check if this process holds a database lock."""
         return self._db_lock_fd is not None
 
-    def get_database_lock_type(self) -> Optional[str]:
+    def get_database_lock_type(self) -> str | None:
         """Return which database lock this object holds, if any."""
         return self._db_lock_type
 
@@ -423,7 +421,7 @@ class ServiceLifecycle:
         except OSError:
             pass
 
-    def _read_exact(self, sock: socket.socket, size: int, timeout: float = 5.0) -> Optional[bytes]:
+    def _read_exact(self, sock: socket.socket, size: int, timeout: float = 5.0) -> bytes | None:
         """Read exactly 'size' bytes from socket."""
         data = b""
         sock.settimeout(timeout)
@@ -433,7 +431,7 @@ class ServiceLifecycle:
                 if not chunk:
                     return None
                 data += chunk
-            except socket.timeout:
+            except TimeoutError:
                 return None
         return data
 
@@ -491,7 +489,7 @@ class ServiceLifecycle:
     def start_detached_service(
         self,
         socket_timeout: float = 5.0
-    ) -> Tuple[bool, Optional[str]]:
+    ) -> tuple[bool, str | None]:
         """Start the service as a detached subprocess.
 
         The launcher only starts the service - it does NOT remove any
@@ -568,7 +566,7 @@ class ServiceLifecycle:
         method: str,
         params: dict,
         timeout: float = 30.0
-    ) -> Tuple[bool, Optional[dict], Optional[str]]:
+    ) -> tuple[bool, dict | None, str | None]:
         """Send an IPC request and wait for response.
 
         Args:
@@ -657,7 +655,7 @@ class ServiceLifecycle:
 
         except json.JSONDecodeError as e:
             return False, None, f"Invalid JSON response: {e}"
-        except (ConnectionRefusedError, OSError, socket.timeout):
+        except (TimeoutError, ConnectionRefusedError, OSError):
             return False, None, "Connection failed"
         finally:
             sock.close()
