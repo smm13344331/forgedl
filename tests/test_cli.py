@@ -1,15 +1,12 @@
 """Command-level tests for Forge-DL CLI IPC usage."""
 
-from io import StringIO
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from rich.console import Console
 from typer.testing import CliRunner
 
 import forgedl.cli as cli
-from forgedl.models import Download, DownloadStatus
 
 
 class TestDownloadIPC:
@@ -632,9 +629,8 @@ class TestIpcEventHandling:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """Verify that INITIAL_SYNC events arriving before request are discarded."""
+
         import forgedl.service.lifecycle as lifecycle_module
-        import struct
-        from forgedl.service.ipc import IPCProtocol, IPC_TYPE_EVENT
 
         class MockLifecycle:
             socket_path = Path("/tmp/test.sock")
@@ -704,8 +700,8 @@ class TestWatchProgressHandler:
     def test_watch_handler_initialization(self) -> None:
         """Verify WatchProgressHandler initializes correctly."""
         from pathlib import Path
+
         from forgedl.cli import WatchProgressHandler
-        from rich.console import Console
 
         console = Console()
         handler = WatchProgressHandler(console, Path("/tmp/test.socket"))
@@ -713,14 +709,14 @@ class TestWatchProgressHandler:
         assert handler.download_tasks == {}
         assert handler.completed_downloads == set()
         assert handler.error_downloads == set()
-        assert handler._running == False
+        assert handler._running is False
 
     def test_watch_handler_event_tracking(self) -> None:
         """Verify WatchProgressHandler tracks completion events."""
         import asyncio
         from pathlib import Path
+
         from forgedl.cli import WatchProgressHandler
-        from rich.console import Console
 
         console = Console()
         handler = WatchProgressHandler(console, Path("/tmp/test.socket"))
@@ -740,8 +736,8 @@ class TestWatchProgressHandler:
         """Verify WatchProgressHandler tracks error events."""
         import asyncio
         from pathlib import Path
+
         from forgedl.cli import WatchProgressHandler
-        from rich.console import Console
 
         console = Console()
         handler = WatchProgressHandler(console, Path("/tmp/test.socket"))
@@ -760,8 +756,8 @@ class TestWatchProgressHandler:
     def test_watch_handler_stop_is_idempotent(self) -> None:
         """Verify WatchProgressHandler.stop() can be called multiple times safely."""
         from pathlib import Path
+
         from forgedl.cli import WatchProgressHandler
-        from rich.console import Console
 
         console = Console()
         handler = WatchProgressHandler(console, Path("/tmp/test.socket"))
@@ -782,8 +778,8 @@ class TestWatchProgressHandler:
     def test_watch_handler_stop_without_raise_on_progress_error(self) -> None:
         """Verify WatchProgressHandler.stop() catches exceptions from progress.stop()."""
         from pathlib import Path
+
         from forgedl.cli import WatchProgressHandler
-        from rich.console import Console
 
         console = Console()
         handler = WatchProgressHandler(console, Path("/tmp/test.socket"))
@@ -805,8 +801,8 @@ class TestWatchProgressHandler:
     def test_watch_handler_stop_multiple_times_safe(self) -> None:
         """Verify WatchProgressHandler.stop() can be called multiple times safely."""
         from pathlib import Path
+
         from forgedl.cli import WatchProgressHandler
-        from rich.console import Console
 
         console = Console()
         handler = WatchProgressHandler(console, Path("/tmp/test.socket"))
@@ -820,8 +816,8 @@ class TestWatchProgressHandler:
     def test_watch_handler_stop_after_start_stop_cycle(self) -> None:
         """Verify WatchProgressHandler.stop() works after start/stop cycles."""
         from pathlib import Path
+
         from forgedl.cli import WatchProgressHandler
-        from rich.console import Console
 
         console = Console()
         handler = WatchProgressHandler(console, Path("/tmp/test.socket"))

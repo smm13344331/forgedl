@@ -7,7 +7,6 @@ while a real transfer is in flight.
 """
 import asyncio
 import json
-import os
 import socket
 import struct
 import tempfile
@@ -17,9 +16,9 @@ from pathlib import Path
 import pytest
 from aiohttp import web
 
-from forgedl.service.lifecycle import ServiceLifecycle
 from forgedl.service.download_handler import DownloadService
-from forgedl.service.ipc import IPCServer, IPCProtocol
+from forgedl.service.ipc import IPCServer
+from forgedl.service.lifecycle import ServiceLifecycle
 
 
 @pytest.fixture
@@ -239,7 +238,7 @@ async def test_cli_watch_flows(isolated_service, slow_stream_server):
         pass
 
     increases = sum(
-        1 for a, b in zip(seen_bytes, seen_bytes[1:]) if b > a
+        1 for a, b in zip(seen_bytes, seen_bytes[1:], strict=False) if b > a
     )
     assert len(seen_bytes) >= 2, f"too few progress events: {len(seen_bytes)}"
     assert increases >= 1, f"bytes never increased: {seen_bytes[:10]}"

@@ -15,14 +15,13 @@ Compatible with:
 from __future__ import annotations
 
 import os
-from typing import Optional
 
-from rich.style import Style
 from rich.console import Console
+from rich.style import Style
 from rich.theme import Theme
 
 
-def _supports_true_color(console: Optional[Console] = None) -> bool:
+def _supports_true_color(console: Console | None = None) -> bool:
     """Check if the terminal supports true color."""
     # Check NO_COLOR environment variable
     if os.environ.get("NO_COLOR") is not None:
@@ -88,7 +87,7 @@ COLORS = {
 }
 
 
-def get_theme(console: Optional[Console] = None) -> Theme:
+def get_theme(console: Console | None = None) -> Theme:
     """Create a Rich Theme with semantic styles.
     
     Args:

@@ -2,17 +2,14 @@
 
 import argparse
 import asyncio
-import json
 import os
 import signal
-import struct
 import sys
-import time
 from pathlib import Path
 
+from .download_handler import DownloadService
 from .ipc import IPCServer
 from .lifecycle import ServiceLifecycle
-from .download_handler import DownloadService
 from .telemetry import TelemetryServer
 
 
@@ -89,7 +86,9 @@ async def run_service(lifecycle: ServiceLifecycle, download_service: DownloadSer
     socket_path = lifecycle.get_socket_path()
 
     # Create IPC server
-    handler_factory = lambda: ServiceHandler(download_service, shutdown_event)
+    def handler_factory():
+        return ServiceHandler(download_service, shutdown_event)
+
     ipc_server = IPCServer(socket_path, handler_factory)
     
     # Set IPC server reference in download service for broadcasting
@@ -160,7 +159,6 @@ def main() -> None:
     except OSError as e:
         print(f"[Service] Warning: Could not write PID file: {e}")
 
-    socket_path = lifecycle.get_socket_path()
     shutdown_event = asyncio.Event()
 
     def handle_signal():

@@ -22,10 +22,8 @@ import socket
 import struct
 import threading
 import time
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional, Callable
-from collections import deque
 
 # Message types for telemetry protocol
 TELEMETRY_TYPE_SNAPSHOT = 1
@@ -44,7 +42,7 @@ class ChunkTelemetry:
     downloaded_bytes: int = 0
     status: str = "pending"
     retries: int = 0
-    error: Optional[str] = None
+    error: str | None = None
     progress: float = 0.0
 
     def to_dict(self) -> dict:
@@ -69,15 +67,15 @@ class DownloadTelemetry:
     output_path: str
     status: str
     downloaded_bytes: int = 0
-    total_bytes: Optional[int] = None
-    error: Optional[str] = None
+    total_bytes: int | None = None
+    error: str | None = None
     progress: float = 0.0
     speed_bytes_per_sec: float = 0.0
     chunks: list[ChunkTelemetry] = field(default_factory=list)
     timestamp: float = 0.0
 
     @property
-    def remaining_bytes(self) -> Optional[int]:
+    def remaining_bytes(self) -> int | None:
         if self.total_bytes is None:
             return None
         return max(0, self.total_bytes - self.downloaded_bytes)
@@ -142,7 +140,7 @@ class TelemetryCollector:
         downloaded_bytes: int,
         status: str,
         retries: int = 0,
-        error: Optional[str] = None,
+        error: str | None = None,
     ) -> None:
         """Update telemetry for a chunk."""
         chunk_key = (download_id, chunk_id)
@@ -168,8 +166,8 @@ class TelemetryCollector:
         output_path: str,
         status: str,
         downloaded_bytes: int,
-        total_bytes: Optional[int],
-        error: Optional[str] = None,
+        total_bytes: int | None,
+        error: str | None = None,
     ) -> float:
         """
         Update telemetry for a download.
@@ -298,7 +296,7 @@ class TelemetryCollector:
     def _calculate_download_progress(
         self,
         downloaded_bytes: int,
-        total_bytes: Optional[int],
+        total_bytes: int | None,
     ) -> float:
         """Calculate download progress percentage."""
         if total_bytes is None or total_bytes <= 0:
@@ -339,7 +337,7 @@ class TelemetryServer:
         self.socket_path = socket_path
         self.collector = collector
         self.update_interval = update_interval
-        self._server: Optional[asyncio.Server] = None
+        self._server: asyncio.Server | None = None
         self._running = False
         self._writers: dict[int, asyncio.StreamWriter] = {}
         self._writer_lock = asyncio.Lock()
@@ -472,7 +470,7 @@ class TelemetryClient:
             socket_path: Path to the telemetry Unix domain socket.
         """
         self.socket_path = socket_path
-        self._socket: Optional[socket.socket] = None
+        self._socket: socket.socket | None = None
         self._connected = False
         self._lock = threading.Lock()
 
@@ -505,7 +503,7 @@ class TelemetryClient:
         """Check if connected to telemetry server."""
         return self._connected and self._socket is not None
 
-    def read_snapshot(self, timeout: float = 1.0) -> Optional[dict]:
+    def read_snapshot(self, timeout: float = 1.0) -> dict | None:
         """Read a telemetry snapshot from the socket.
 
         Returns:
@@ -543,7 +541,7 @@ class TelemetryClient:
             self._connected = False
             return None
 
-    def _read_exact(self, size: int, timeout: float) -> Optional[bytes]:
+    def _read_exact(self, size: int, timeout: float) -> bytes | None:
         """Read exactly size bytes from socket."""
         if self._socket is None:
             return None
@@ -557,7 +555,7 @@ class TelemetryClient:
                 if not chunk:
                     return None if len(data) == 0 else None
                 data += chunk
-            except socket.timeout:
+            except TimeoutError:
                 return None if len(data) == 0 else None
             except OSError:
                 return None

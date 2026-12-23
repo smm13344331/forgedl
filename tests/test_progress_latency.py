@@ -11,16 +11,16 @@ and assert that meaningful progress is delivered *while* the transfer is in
 flight, and that final totals converge exactly with the received bytes.
 """
 
-import time
 import asyncio
+import time
 from pathlib import Path
 
 import pytest
 from aiohttp import web
 
+from forgedl.config import DownloadConfig
 from forgedl.downloader import DownloadManager
 from forgedl.models import Download, DownloadStatus
-from forgedl.config import DownloadConfig
 
 
 @pytest.fixture
@@ -50,7 +50,6 @@ async def slow_stream_server():
         # aiohttp route parameters (which don't match the hyphenated names
         # used here, e.g. "file_1").
         prefix = "/file_"
-        suffix = request.query_string
         name = request.path[len(prefix):].split("?", 1)[0]
         if not request.path.startswith(prefix) or not name:
             return web.Response(status=404)
@@ -138,7 +137,7 @@ def progress_recorder():
 
         def max_gap(self):
             worst = 0.0
-            for a, b in zip(self.events, self.events[1:]):
+            for a, b in zip(self.events, self.events[1:], strict=False):
                 worst = max(worst, b["t"] - a["t"])
             return worst
 
@@ -183,7 +182,9 @@ async def test_download_level_progress_delivered_in_flight(
     assert len(progress_recorder.events) >= 1
 
     # Progress is monotonically non-decreasing in bytes received.
-    for a, b in zip(progress_recorder.bytes_seq, progress_recorder.bytes_seq[1:]):
+    for a, b in zip(
+        progress_recorder.bytes_seq, progress_recorder.bytes_seq[1:], strict=False
+    ):
         assert b >= a, "downloaded_bytes must not decrease across events"
 
     # The last observed progress reflects the full payload size.

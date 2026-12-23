@@ -11,8 +11,6 @@ temporarily-created data directory, so the suite never creates, reads from, or
 otherwise touches the user's production database.
 """
 
-import os
-from pathlib import Path
 
 import pytest
 

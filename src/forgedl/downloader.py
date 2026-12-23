@@ -1,17 +1,14 @@
 """HTTP and HTTPS download manager for Forge-DL."""
 
 import asyncio
-import hashlib
-import os
 import re
-import tempfile
+import shutil
 import time
 from pathlib import Path
-from typing import Callable, Optional
-import shutil
 
 import aiohttp
 
+from .database import DownloadDatabase
 from .models import (
     Chunk,
     ChunkStatus,
@@ -19,8 +16,7 @@ from .models import (
     DownloadConfig,
     DownloadStatus,
 )
-from .progress import ProgressTracker, ProgressCallbacks
-from .database import DownloadDatabase
+from .progress import ProgressCallbacks, ProgressTracker
 
 
 class DownloadError(Exception):
@@ -42,8 +38,8 @@ class DownloadManager:
 
     def __init__(
         self,
-        progress_callback: Optional[ProgressCallbacks] = None,
-        database: Optional[DownloadDatabase] = None,
+        progress_callback: ProgressCallbacks | None = None,
+        database: DownloadDatabase | None = None,
     ) -> None:
         self._http_semaphore: asyncio.Semaphore | None = None
         self._http_semaphore_limit: int | None = None
@@ -634,7 +630,7 @@ class DownloadManager:
                 if len(expected_chunks) != len(existing_chunks):
                     can_reuse = False
                 else:
-                    for expected, actual in zip(expected_chunks, existing_chunks):
+                    for expected, actual in zip(expected_chunks, existing_chunks, strict=False):
                         if (expected.id != actual.id or
                             expected.download_id != actual.download_id or
                             expected.start_byte != actual.start_byte or
@@ -1100,7 +1096,6 @@ class DownloadManager:
         Handles already-absent directories and ensures cleanup errors
         do not mask the original transfer or assembly exception.
         """
-        import shutil
         from pathlib import Path
 
         dir_path = Path(temp_dir)

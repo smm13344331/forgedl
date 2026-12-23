@@ -10,50 +10,36 @@ import json
 import os
 import queue
 import select
-import signal
 import socket
 import struct
 import sys
-import time
 import threading
+import time
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Optional
 
 from rich import box
 from rich.console import Console
+from rich.layout import Layout
 from rich.live import Live
 from rich.panel import Panel
+from rich.style import Style
 from rich.table import Table
 from rich.text import Text
-from rich.style import Style
-from rich.layout import Layout
-from rich.columns import Columns
 
-from .config import ConfigManager
-from .theme import (
-    COLORS,
-    get_status_style,
-    get_progress_bar_colors,
-    SUCCESS_STYLE,
-    WARNING_STYLE,
-    ERROR_STYLE,
-    PROMPT_STYLE,
-    TITLE_STYLE,
-    PRIMARY_TEXT,
-    SECONDARY_TEXT,
-    MUTED_TEXT,
-)
 from .database import DownloadDatabase
-from .models import ChunkStatus, DownloadStatus
+from .service.ipc import (
+    IPC_TYPE_EVENT,
+    IPC_TYPE_REQUEST,
+    IPC_TYPE_RESPONSE,
+)
 from .service.lifecycle import ServiceLifecycle
-from .service.ipc import IPCProtocol, IPC_TYPE_REQUEST, IPC_TYPE_RESPONSE, IPC_TYPE_EVENT
-from .service.telemetry import TelemetryClient, TELEMETRY_TYPE_SNAPSHOT
-
-import socket as socket_module
-
+from .service.telemetry import TelemetryClient
+from .theme import (
+    get_status_style,
+)
 
 # IPC constants
 FRAME_HEADER_SIZE = 8
@@ -69,7 +55,7 @@ class ChunkInfo:
     downloaded_bytes: int = 0
     status: str = "pending"
     retries: int = 0
-    error: Optional[str] = None
+    error: str | None = None
 
     @property
     def size(self) -> int:
@@ -91,8 +77,8 @@ class DownloadInfo:
     output_path: str
     status: str
     downloaded_bytes: int
-    total_bytes: Optional[int]
-    error: Optional[str]
+    total_bytes: int | None
+    error: str | None
     progress: float
     created_at: float
     updated_at: float
@@ -111,7 +97,7 @@ class DownloadInfo:
         return Path(self.output_path).name
 
     @property
-    def remaining_bytes(self) -> Optional[int]:
+    def remaining_bytes(self) -> int | None:
         if self.total_bytes is None:
             return None
         return max(0, self.total_bytes - self.downloaded_bytes)
@@ -140,10 +126,10 @@ class AsyncIPCClient:
 
     def __init__(self, socket_path: Path):
         self.socket_path = socket_path
-        self._socket: Optional[socket.socket] = None
+        self._socket: socket.socket | None = None
         self._connected = False
         self._lock = threading.Lock()
-        self._reader_thread: Optional[threading.Thread] = None
+        self._reader_thread: threading.Thread | None = None
         self._shutdown = False
         # Thread-safe queues for single-reader dispatch
         self._response_queues: dict[str, queue.Queue] = {}
@@ -239,7 +225,7 @@ class AsyncIPCClient:
             except Exception:
                 continue
 
-    def _read_exact(self, sock: Optional[socket.socket], size: int, timeout: float = 5.0) -> Optional[bytes]:
+    def _read_exact(self, sock: socket.socket | None, size: int, timeout: float = 5.0) -> bytes | None:
         """Read exactly 'size' bytes from socket, handling partial reads."""
         if sock is None:
             return None
@@ -252,20 +238,20 @@ class AsyncIPCClient:
                 if not chunk:
                     return None
                 data += chunk
-            except socket.timeout:
+            except TimeoutError:
                 return None if len(data) == 0 else None
             except OSError:
                 return None
         return data
 
-    def read_event(self, timeout: float = 1.0) -> Optional[dict]:
+    def read_event(self, timeout: float = 1.0) -> dict | None:
         """Read a single event frame from the queue (thread-safe)."""
         try:
             return self._event_queue.get(timeout=timeout)
         except queue.Empty:
             return None
 
-    def send_request(self, method: str, params: dict, timeout: float = 30.0) -> tuple[Optional[dict], Optional[str]]:
+    def send_request(self, method: str, params: dict, timeout: float = 30.0) -> tuple[dict | None, str | None]:
         """Send a request and wait for response (thread-safe, single-reader)."""
         request_id = self._generate_request_id()
 
@@ -305,7 +291,7 @@ class AsyncIPCClient:
             except queue.Empty:
                 return None, "Request timeout"
 
-        except (ConnectionRefusedError, OSError, socket.timeout) as e:
+        except (TimeoutError, ConnectionRefusedError, OSError) as e:
             return None, str(e)
         except Exception as e:
             return None, str(e)
@@ -322,7 +308,7 @@ TELEMETRY_FRAME_HEADER_SIZE = 8
 class CommandParser:
     """Parses and dispatches dashboard commands."""
 
-    def __init__(self, dashboard: "Dashboard"):
+    def __init__(self, dashboard: Dashboard):
         self.dashboard = dashboard
 
     def parse(self, args: str) -> tuple[str, list[str]]:
@@ -533,7 +519,7 @@ class CommandHistory:
             self._entries.append(cmd)
             self._current_pos = len(self._entries)
 
-    def get_previous(self) -> Optional[str]:
+    def get_previous(self) -> str | None:
         """Get the previous command from history (for up arrow)."""
         if not self._entries:
             return None
@@ -542,7 +528,7 @@ class CommandHistory:
         self._current_pos -= 1
         return self._entries[self._current_pos] if self._current_pos >= 0 else None
 
-    def get_next(self) -> Optional[str]:
+    def get_next(self) -> str | None:
         """Get the next command from history (for down arrow)."""
         if not self._entries:
             return None
@@ -681,8 +667,8 @@ class CommandResult:
     """Result from command execution."""
     success: bool
     output: str
-    error: Optional[str] = None
-    data: Optional[dict] = None
+    error: str | None = None
+    data: dict | None = None
 
 
 class CommandExecutor:
@@ -698,9 +684,9 @@ class CommandExecutor:
     
     def __init__(self, ipc_client: AsyncIPCClient):
         self._ipc_client = ipc_client
-        self._result_queue: "queue.Queue[CommandResult]" = queue.Queue()
+        self._result_queue: queue.Queue[CommandResult] = queue.Queue()
         self._running = False
-        self._thread: Optional[threading.Thread] = None
+        self._thread: threading.Thread | None = None
     
     def start(self) -> None:
         """Start the executor (no background thread needed for simple execution)."""
@@ -710,7 +696,7 @@ class CommandExecutor:
         """Stop the executor."""
         self._running = False
     
-    def submit_download(self, url: str, output: Optional[str] = None) -> CommandResult:
+    def submit_download(self, url: str, output: str | None = None) -> CommandResult:
         """Submit a download command via IPC."""
         if not self._ipc_client or not self._ipc_client.is_connected():
             return CommandResult(False, "", "Not connected to service")
@@ -837,13 +823,13 @@ class Dashboard:
 
     def __init__(self, console: Console):
         self.console = console
-        self._lifecycle: Optional[ServiceLifecycle] = None
-        self._ipc_client: Optional[AsyncIPCClient] = None
-        self._telemetry_client: Optional[TelemetryClient] = None
-        self._socket_path: Optional[Path] = None
-        self._telemetry_socket_path: Optional[Path] = None
+        self._lifecycle: ServiceLifecycle | None = None
+        self._ipc_client: AsyncIPCClient | None = None
+        self._telemetry_client: TelemetryClient | None = None
+        self._socket_path: Path | None = None
+        self._telemetry_socket_path: Path | None = None
         self.downloads: dict[int, DownloadInfo] = {}
-        self._selected_id: Optional[int] = None
+        self._selected_id: int | None = None
         self._shutdown = False
         self._update_lock = threading.Lock()
         self._telemetry_connected = False
@@ -920,14 +906,14 @@ class Dashboard:
         timestamp = datetime.now().strftime("%H:%M:%S")
         self._command_output.append(f"[{timestamp}] {text}")
 
-    def _get_selected_id(self) -> Optional[int]:
+    def _get_selected_id(self) -> int | None:
         """Get the currently selected download ID."""
         with self._update_lock:
             if self.downloads:
                 return self._selected_id
         return None
 
-    def _handle_download(self, url: str, output: Optional[str] = None, input_file: Optional[str] = None) -> None:
+    def _handle_download(self, url: str, output: str | None = None, input_file: str | None = None) -> None:
         """Handle download command."""
         if input_file:
             try:
@@ -941,7 +927,7 @@ class Dashboard:
 
         self._submit_download(url, output)
 
-    def _submit_download(self, url: str, output: Optional[str] = None) -> None:
+    def _submit_download(self, url: str, output: str | None = None) -> None:
         """Submit a download via IPC."""
         if not self._ipc_client or not self._ipc_client.is_connected():
             if not self._connect_client():
@@ -957,7 +943,6 @@ class Dashboard:
 
             if response and "download_id" in response:
                 dl_id = response["download_id"]
-                status = response.get("status", "pending")
                 self.print_output(f"[green]Added download #{dl_id} for {url}[/]")
                 self._load_downloads()
             else:
@@ -1112,7 +1097,7 @@ class Dashboard:
         except Exception as e:
             self.print_output(f"[red]Error:[/] {e}")
 
-    def _show_help(self, command: Optional[str] = None) -> None:
+    def _show_help(self, command: str | None = None) -> None:
         """Show help for commands."""
         help_text = """
 [bold]Forge-DL Dashboard Commands:[/]
@@ -1581,7 +1566,6 @@ class Dashboard:
         if self._command_input._cursor_pos < len(self._command_input._buffer):
             # Editing mode - show cursor
             line = self._command_input._buffer
-            cursor_pos = self._command_input._cursor_pos
         else:
             # Command mode
             line = self._command_input._buffer
@@ -1952,8 +1936,6 @@ class Dashboard:
         # If content looks like a URL or multiple URLs, parse them
         lines = content.strip().split("\n")
         urls = []
-        current_cmd = None
-        args = []
         
         for line in lines:
             line = line.strip()
@@ -1966,13 +1948,10 @@ class Dashboard:
             elif line.startswith("download "):
                 parts = line.split(None, 1)
                 if len(parts) > 1:
-                    current_cmd = "download"
                     rest = parts[1]
                     # Check if rest is a URL or has options
                     if self._is_url(rest):
                         urls.append(rest)
-                else:
-                    current_cmd = "download"
             elif line.startswith(("list", "info", "pause", "resume", "cancel", "retry", "verify", "flush", "help", "clear", "exit")):
                 # Other recognized commands - just add to buffer
                 self._command_input._buffer = line

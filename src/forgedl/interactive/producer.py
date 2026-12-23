@@ -32,18 +32,13 @@ import concurrent.futures
 import threading
 import time
 from dataclasses import replace as dataclass_replace
-from pathlib import Path
-from typing import Optional
 
+from ..service.lifecycle import ServiceLifecycle
 from .app_state import (
     AppSnapshot,
-    AppState,
     AppSnapshotBuilder,
-    DownloadView,
+    AppState,
 )
-from ..service.lifecycle import ServiceLifecycle
-from ..service.ipc import IPCClient
-from ..service.telemetry import TelemetryClient
 
 # Lifecycle / progress event types understood from the IPC stream.
 _INITIAL_SYNC = "INITIAL_SYNC"
@@ -78,7 +73,7 @@ class ServiceProducer:
         self._lifecycle = lifecycle
         self._ipc = ipc_client
         self._telemetry = telemetry_client
-        self._thread: Optional[threading.Thread] = None
+        self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._list_interval = _LIST_INTERVAL
         self._telemetry_read_timeout = _TELEMETRY_READ_TIMEOUT
@@ -218,7 +213,6 @@ class ServiceProducer:
         download; progress events update the downloaded bytes/progress. This
         keeps IPC events in sync with the telemetry-driven snapshot.
         """
-        import time
 
         while not self._stop.is_set():
             try:
@@ -285,7 +279,7 @@ class ServiceProducer:
             self._state.publish(AppSnapshot(downloads=new_downloads, connection=snapshot.connection))
             return
 
-    def _read_telemetry_snapshot(self) -> Optional[dict]:
+    def _read_telemetry_snapshot(self) -> dict | None:
         if not self._telemetry.is_connected():
             return None
         try:

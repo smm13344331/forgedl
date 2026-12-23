@@ -1,17 +1,20 @@
 """Tests for persistent download resumption with SQLite storage."""
 
-import asyncio
 import tempfile
 from pathlib import Path
-from unittest.mock import patch
 
 import aiohttp
 import pytest
+from aiohttp import web
 
 from forgedl.database import DownloadDatabase
 from forgedl.downloader import DownloadManager
-from forgedl.models import Chunk, ChunkStatus, Download, DownloadStatus
-
+from forgedl.models import (
+    ChunkStatus,
+    Download,
+    DownloadConfig,
+    DownloadStatus,
+)
 
 # Small chunks for fast, multi-chunk integration tests
 CONFIG = type('Config', (), {
@@ -41,7 +44,7 @@ class ServerState:
         self.head_requests = []
 
 
-async def http_server(app, state: ServerState):
+async def http_server_variant1(app, state: ServerState):
     """Create an aiohttp server with the given mutable state."""
 
     async def handle_get(request):
@@ -183,7 +186,7 @@ async def http_server_fixture(server_state, aiohttp_server):
     return server, server_state
 
 
-def seed_download(manager: DownloadManager, database: DownloadDatabase,
+def seed_download_variant1(manager: DownloadManager, database: DownloadDatabase,
                   download_id: int, payload: bytes,
                   etag: str | None = None,
                   last_modified: str | None = None) -> Download:
@@ -191,7 +194,7 @@ def seed_download(manager: DownloadManager, database: DownloadDatabase,
 
     # Create download record
     download = Download(
-        url=f"http://localhost/file",
+        url="http://localhost/file",
         output_path=Path(f"/tmp/test_download_{download_id}"),
         id=download_id,
         total_bytes=len(payload),
@@ -238,26 +241,6 @@ def seed_download(manager: DownloadManager, database: DownloadDatabase,
 
 
 
-
-
-"""Tests for persistent download resumption with SQLite storage."""
-
-import asyncio
-import shutil
-from pathlib import Path
-
-import pytest
-from aiohttp import web
-
-from forgedl.database import DownloadDatabase
-from forgedl.downloader import DownloadManager
-from forgedl.models import (
-    Chunk,
-    ChunkStatus,
-    Download,
-    DownloadConfig,
-    DownloadStatus,
-)
 
 
 # Configuration for the tests
@@ -603,9 +586,6 @@ async def test_persistent_resume_etag_change(http_server):
             last_modified=state.last_modified,
         )
 
-        # Capture the temp directory
-        temp_dir = Path(manager._get_chunk_temp_dir(download))
-
         # Change server state
         state.payload = payload2
         state.etag = '"etag-2"'
@@ -688,9 +668,6 @@ async def test_persistent_resume_size_change(http_server):
             last_modified=state.last_modified,
         )
 
-        # Capture the temp directory
-        temp_dir = Path(manager._get_chunk_temp_dir(download))
-
         # Change server state with different size
         state.payload = payload2
         state.range_requests = []
@@ -770,9 +747,6 @@ async def test_persistent_resume_corrupted_geometry(http_server):
             etag=state.etag,
             last_modified=state.last_modified,
         )
-
-        # Capture the temp directory
-        temp_dir = Path(manager._get_chunk_temp_dir(download))
 
         # Corrupt a chunk's geometry in the database
         if download.chunks:
@@ -854,9 +828,6 @@ async def test_persistent_resume_no_validators(http_server):
             etag=state.etag,
             last_modified=state.last_modified,
         )
-
-        # Capture the temp directory
-        temp_dir = Path(manager._get_chunk_temp_dir(download))
 
         # Remove validators from server
         state.etag = None

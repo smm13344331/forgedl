@@ -1,11 +1,10 @@
 """Tests for the Forge-DL CLI dashboard."""
 
-import pytest
 from pathlib import Path
+
 from rich.panel import Panel
 
-from forgedl.dashboard import Dashboard, AsyncIPCClient, ChunkInfo, DownloadInfo
-from forgedl.models import ChunkStatus, DownloadStatus
+from forgedl.dashboard import AsyncIPCClient, ChunkInfo, Dashboard, DownloadInfo
 
 
 class TestChunkInfo:
@@ -147,7 +146,7 @@ class TestDashboard:
         """Test service check logic."""
         from rich.console import Console
         console = Console()
-        dashboard = Dashboard(console)
+        Dashboard(console)
         # This test just verifies the method exists and can be called
         # Actual service startup would require a running service
 
@@ -157,8 +156,9 @@ class TestDashboardHelpers:
 
     def test_format_bytes(self):
         """Test byte formatting."""
-        from forgedl.dashboard import Dashboard
         from rich.console import Console
+
+        from forgedl.dashboard import Dashboard
 
         dashboard = Dashboard(Console())
 
@@ -169,8 +169,9 @@ class TestDashboardHelpers:
 
     def test_calculate_eta(self):
         """Test ETA calculation."""
-        from forgedl.dashboard import Dashboard
         from rich.console import Console
+
+        from forgedl.dashboard import Dashboard
 
         dashboard = Dashboard(Console())
 
@@ -199,7 +200,7 @@ class TestDashboardHelpers:
         assert dashboard._calculate_eta(dl_slow) == "Unknown"
 
 
-class TestIPCIntegration:
+class TestIPCIntegrationVariant1:
     """Integration tests for IPC functionality."""
 
     def test_ipc_client_create_and_disconnect(self):
@@ -210,7 +211,7 @@ class TestIPCIntegration:
 
     def test_ipc_protocol_constants(self):
         """Test that IPC protocol constants are correct."""
-        from forgedl.service.ipc import IPC_TYPE_RESPONSE, IPC_TYPE_EVENT
+        from forgedl.service.ipc import IPC_TYPE_EVENT, IPC_TYPE_RESPONSE
 
         assert IPC_TYPE_RESPONSE == 2
         assert IPC_TYPE_EVENT == 3
@@ -223,6 +224,7 @@ class TestDashboardLayout:
     def test_dashboard_renders_layout(self):
         """Test that dashboard render returns a proper Layout."""
         from rich.console import Console
+
         from forgedl.dashboard import Dashboard
 
         console = Console()
@@ -237,6 +239,7 @@ class TestDashboardLayout:
     def test_dashboard_has_required_panels(self):
         """Test that dashboard has all required panels."""
         from rich.console import Console
+
         from forgedl.dashboard import Dashboard
 
         console = Console()
@@ -258,7 +261,7 @@ class TestDashboardLayout:
     def test_dashboard_header_content(self):
         """Test that header panel contains service status."""
         from rich.console import Console
-        from rich.panel import Panel
+
         from forgedl.dashboard import Dashboard
 
         console = Console()
@@ -274,7 +277,7 @@ class TestDashboardLayout:
     def test_dashboard_details_panel_empty_state(self):
         """Test details panel shows message when no download selected."""
         from rich.console import Console
-        from rich.panel import Panel
+
         from forgedl.dashboard import Dashboard
 
         console = Console()
@@ -288,6 +291,7 @@ class TestDashboardLayout:
         """Test table rendering with downloads."""
         from rich.console import Console
         from rich.table import Table
+
         from forgedl.dashboard import Dashboard, DownloadInfo
 
         console = Console()
@@ -320,7 +324,8 @@ class TestDashboardLayout:
     def test_ipc_client_single_reader(self):
         """Test that one reader thread handles all socket reads."""
         import threading
-        from unittest.mock import patch, MagicMock
+        from unittest.mock import MagicMock, patch
+
         from forgedl.dashboard import AsyncIPCClient
 
         client = AsyncIPCClient(Path("/tmp/test.sock"))
@@ -348,8 +353,9 @@ class TestDashboardLayout:
             
     def test_send_request_uses_thread_safe_queue(self):
         """Test that send_request uses thread-safe queues."""
-        from forgedl.dashboard import AsyncIPCClient
         import queue
+
+        from forgedl.dashboard import AsyncIPCClient
 
         client = AsyncIPCClient(Path("/tmp/test.sock"))
         
@@ -363,6 +369,7 @@ class TestDashboardStatePreservation:
     def test_load_downloads_preserves_state_on_ipc_failure(self):
         """Test that _load_downloads preserves state when IPC fails."""
         from rich.console import Console
+
         from forgedl.dashboard import Dashboard, DownloadInfo
 
         console = Console()
@@ -400,6 +407,7 @@ class TestDashboardStatePreservation:
     def test_parse_downloads_clears_state_on_empty_list(self):
         """Test that _parse_downloads clears state when given empty list."""
         from rich.console import Console
+
         from forgedl.dashboard import Dashboard
 
         console = Console()
@@ -434,6 +442,7 @@ class TestDashboardStatePreservation:
     def test_initial_sync_replaces_state(self):
         """Test that INITIAL_SYNC event replaces the dashboard state."""
         from rich.console import Console
+
         from forgedl.dashboard import Dashboard, DownloadInfo
 
         console = Console()
@@ -494,8 +503,9 @@ class TestCommandParser:
 
     def test_parse_empty_command(self):
         """Test parsing empty command."""
-        from forgedl.dashboard import CommandParser, Dashboard
         from rich.console import Console
+
+        from forgedl.dashboard import CommandParser, Dashboard
 
         dashboard = Dashboard(Console())
         parser = CommandParser(dashboard)
@@ -510,8 +520,9 @@ class TestCommandParser:
 
     def test_parse_simple_command(self):
         """Test parsing simple command."""
-        from forgedl.dashboard import CommandParser, Dashboard
         from rich.console import Console
+
+        from forgedl.dashboard import CommandParser, Dashboard
 
         dashboard = Dashboard(Console())
         parser = CommandParser(dashboard)
@@ -526,8 +537,9 @@ class TestCommandParser:
 
     def test_parse_command_with_args(self):
         """Test parsing command with arguments."""
-        from forgedl.dashboard import CommandParser, Dashboard
         from rich.console import Console
+
+        from forgedl.dashboard import CommandParser, Dashboard
 
         dashboard = Dashboard(Console())
         parser = CommandParser(dashboard)
@@ -547,8 +559,9 @@ class TestCommandParser:
 
     def test_parse_command_case_insensitive(self):
         """Test that command parsing is case-insensitive."""
-        from forgedl.dashboard import CommandParser, Dashboard
         from rich.console import Console
+
+        from forgedl.dashboard import CommandParser, Dashboard
 
         dashboard = Dashboard(Console())
         parser = CommandParser(dashboard)
@@ -561,8 +574,9 @@ class TestCommandParser:
 
     def test_unknown_command(self):
         """Test handling unknown command."""
-        from forgedl.dashboard import CommandParser, Dashboard
         from rich.console import Console
+
+        from forgedl.dashboard import CommandParser, Dashboard
 
         dashboard = Dashboard(Console())
         parser = CommandParser(dashboard)
@@ -642,7 +656,7 @@ class TestCommandInput:
 
     def test_insert_and_clear(self):
         """Test inserting and clearing text."""
-        from forgedl.dashboard import CommandInput, CommandHistory
+        from forgedl.dashboard import CommandHistory, CommandInput
 
         history = CommandHistory()
         inp = CommandInput(history)
@@ -655,7 +669,7 @@ class TestCommandInput:
 
     def test_cursor_movement(self):
         """Test cursor movement."""
-        from forgedl.dashboard import CommandInput, CommandHistory
+        from forgedl.dashboard import CommandHistory, CommandInput
 
         history = CommandHistory()
         inp = CommandInput(history)
@@ -674,7 +688,7 @@ class TestCommandInput:
 
     def test_delete_char(self):
         """Test deleting characters."""
-        from forgedl.dashboard import CommandInput, CommandHistory
+        from forgedl.dashboard import CommandHistory, CommandInput
 
         history = CommandHistory()
         inp = CommandInput(history)
@@ -690,7 +704,7 @@ class TestCommandInput:
 
     def test_submit_clears_buffer(self):
         """Test that submit clears buffer and adds to history."""
-        from forgedl.dashboard import CommandInput, CommandHistory
+        from forgedl.dashboard import CommandHistory, CommandInput
 
         history = CommandHistory()
         inp = CommandInput(history)
@@ -710,6 +724,7 @@ class TestDashboardCommandInterface:
     def test_command_parser_instance(self):
         """Test that dashboard has command parser."""
         from rich.console import Console
+
         from forgedl.dashboard import Dashboard
 
         dashboard = Dashboard(Console())
@@ -720,6 +735,7 @@ class TestDashboardCommandInterface:
     def test_print_output(self):
         """Test output printing."""
         from rich.console import Console
+
         from forgedl.dashboard import Dashboard
 
         dashboard = Dashboard(Console())
@@ -732,6 +748,7 @@ class TestDashboardCommandInterface:
     def test_command_output_buffer_limit(self):
         """Test that command output buffer has a limit."""
         from rich.console import Console
+
         from forgedl.dashboard import Dashboard
 
         dashboard = Dashboard(Console())
@@ -746,6 +763,7 @@ class TestDashboardCommandInterface:
     def test_dashboard_has_all_handlers(self):
         """Test that command parser has all command handlers."""
         from rich.console import Console
+
         from forgedl.dashboard import Dashboard
 
         dashboard = Dashboard(Console())
@@ -771,7 +789,7 @@ class TestCommandInputBracketsPaste:
 
     def test_enter_exit_paste_mode(self):
         """Test entering and exiting paste mode."""
-        from forgedl.dashboard import CommandInput, CommandHistory
+        from forgedl.dashboard import CommandHistory, CommandInput
 
         history = CommandHistory()
         inp = CommandInput(history)
@@ -785,6 +803,7 @@ class TestCommandInputBracketsPaste:
     def test_url_detection(self):
         """Test URL detection in input."""
         from rich.console import Console
+
         from forgedl.dashboard import Dashboard
 
         dashboard = Dashboard(Console())
@@ -804,7 +823,8 @@ class TestCommandInputBracketsPaste:
     def test_paste_content_with_urls(self):
         """Test processing paste content with URLs."""
         from rich.console import Console
-        from forgedl.dashboard import Dashboard, CommandInput
+
+        from forgedl.dashboard import CommandInput, Dashboard
 
         dashboard = Dashboard(Console())
 
@@ -832,9 +852,8 @@ class TestIPCIntegration:
 
     def test_dashboard_uses_correct_request_name(self):
         """Test that dashboard uses correct IPC request names."""
-        from forgedl.dashboard import Dashboard
+
         from forgedl.service.download_handler import DownloadService
-        import inspect
 
         # Get methods from DownloadService
         service_methods = [m for m in dir(DownloadService) if not m.startswith("_") and callable(getattr(DownloadService, m))]
@@ -869,6 +888,7 @@ class TestIPCIntegration:
     def test_bare_url_recognition(self):
         """Test that bare URLs can be submitted."""
         from rich.console import Console
+
         from forgedl.dashboard import Dashboard
 
         dashboard = Dashboard(Console())
