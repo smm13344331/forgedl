@@ -109,18 +109,32 @@ class Chunk:
 5. Implement backoff for retries
 
 ### Concurrency Control
+
+The system uses a custom `ConcurrencyLimiter` class (defined in `downloader.py`) instead of `asyncio.Semaphore` to allow runtime-adjustable limits via `set_limit()`.
+
+**Key Design Points:**
+
+- **Single Authority**: One `ConcurrencyLimiter` instance is the sole authority over the global HTTP concurrency limit (a maximum/cap on concurrent operations)
+- **Thread-Safe**: Uses `threading.Lock` to guard the active count and limit, allowing mutation from any thread
+- **FIFO Queuing**: Waiters are queued in FIFO order using per-waiter `asyncio.Event` objects
+- **Runtime Changes**: `set_limit()` atomically updates the limit and wakes all waiters
+- **Decrease Safety**: Decreasing the limit doesn't revoke existing permits; waiters re-check the limit before acquiring
+- **Exactly-Once Release**: The `release()` method is idempotent (safe to call multiple times); the context-manager pattern ensures each `acquire` has exactly one matching `release`
+
 ```python
-# Global limits
-max_http_requests: int = 8      # Total HTTP connections
-max_file_workers: int = 4        # Files per download operation
-max_chunk_workers: int = 4       # Chunks per file
+limiter = ConcurrencyLimiter(max_http_requests)
 
-# Per-chunk semaphore
-chunk_semaphore = asyncio.Semaphore(max_chunk_workers)
-
-# Global HTTP semaphore
-http_semaphore = asyncio.Semaphore(max_http_requests)
+async with limiter:
+    # HTTP request - limiter is a shared maximum, not individual permit ownership
 ```
+
+**Note**: The limiter uses a shared counter model, not individual permit ownership tracking. The active counter alone does not provide ownership-safe protection against arbitrary duplicate releases; correctness is ensured through the structural guarantee of one `__aenter__` per `__aexit__` in context-manager usage.
+
+**Convergence Invariant**: For a single download:
+`actual concurrency <= min(global limit, per-download limit)`
+
+For multiple simultaneous downloads:
+`actual concurrency <= min(global limit, sum of active per-download limits)`
 
 ## 6. File Writing Strategy
 
@@ -150,6 +164,11 @@ http_semaphore = asyncio.Semaphore(max_http_requests)
 **Note**: Local SHA-256 checksum does not prove authenticity without a trusted expected checksum. Used for recovery and detecting local inconsistencies.
 
 ## 7. Persistence Layer
+
+### Database Location
+- The database is resolved through `cli.get_database_path()` and is the *only* canonical location.
+- Both the CLI (`list`, `info`, `verify`) and the background service use it, so a service restart always preserves access to existing records.
+- The service must **not** resolve its database relative to the runtime dir; doing so opens an empty database after a restart and makes existing records invisible.
 
 ### Database Schema
 ```sql
@@ -224,8 +243,57 @@ src/forgedl/
 ├── verifier.py         # Checksum verification
 ├── persistence.py      # SQLite operations
 ├── progress.py         # Progress tracking
-└── engine.py           # Core download engine
+├── engine.py           # Core download engine
+└── tui/                # Terminal UI components
+    ├── __init__.py     # Package exports
+    ├── client.py       # IPC transport client
+    ├── state.py        # Centralized state store
+    ├── formatters.py   # Display formatting helpers
+    └── screen.py       # Download list screen
 ```
+
+## 9.1 TUI Architecture
+
+The TUI package provides a terminal-based interface for monitoring and managing downloads. It consists of three layers:
+
+### IPC Transport Layer (`client.py`)
+- **Responsibility**: Pure wire protocol communication
+- **No Textual dependency**: Uses only stdlib and service IPC protocol
+- **Single reader task**: Ensures deterministic event delivery
+- **Events**: INITIAL_SYNC, DOWNLOAD_PROGRESS, DOWNLOAD_COMPLETE, etc.
+
+### State Store (`state.py`)
+- **Responsibility**: Client-side synchronized state
+- **Indexed by download ID**: Fast lookup and iteration
+- **Sequence tracking**: Staleness detection via event sequence numbers
+- **Event processing**: Applies INITIAL_SYNC and lifecycle events
+- **Authoritative source**: The service (state store is a cache)
+
+### Display Layer (`screen.py`)
+- **Responsibility**: Textual-based presentation layer
+- **DownloadListScreen**: Main TUI screen (inherits from `textual.screen.Screen`)
+- **HelpScreen**: Help display screen (inherits from `textual.screen.Screen`)
+- **DetailScreen**: Download detail view screen (inherits from `textual.screen.Screen`)
+- **SettingsScreen**: Settings configuration screen (inherits from `textual.screen.Screen`)
+- **AddDownloadDialog**: URL input dialog screen (inherits from `textual.screen.Screen`)
+- **StopServiceConfirmScreen**: Shutdown confirmation screen (inherits from `textual.screen.Screen`)
+- **ForgeDLApp**: Textual application entry point
+- **Live updates**: Reacts to state store changes via IPC events
+- **Keyboard navigation**: Support for row selection and movement
+
+### Formatters (`formatters.py`)
+- **Responsibility**: Presentation-ready value formatting
+- **Byte size formatting**: Human-readable with appropriate units
+- **Progress calculation**: Percentages, bars, ETA, speed
+- **Status formatting**: Labels and indicators
+- **No TUI coupling**: Pure functions, easily tested
+
+### Architecture Invariants
+1. IPC client owns only transport (socket, reader task, pending map)
+2. State store owns download state (no SQLite access)
+3. Formatters own display logic (no Textual imports)
+4. Service remains authoritative; TUI is a view layer
+5. All TUI screens inherit from `textual.screen.Screen` for proper integration with `push_screen()`
 
 ## 10. Testing Architecture
 
@@ -246,9 +314,20 @@ src/forgedl/
 
 ## 11. Implementation Plan
 
-**Phase 2: Domain models and configuration**
-- Deliverables: models.py with Download/Chunk classes
-- Completion: All model tests pass
+**Milestone 1: IPC Transport Client**
+- Deliverables: `tui/client.py` with TUIIPCClient
+- Completion: ✅ COMPLETE - Async transport with event delivery
+
+**Milestone 2: Centralized State Management and Formatting**
+- Deliverables: `tui/state.py`, `tui/formatters.py`, tests
+- Completion: ✅ COMPLETE - State store with sequence-aware event processing
+- Tests: 62 new tests covering state, events, and formatters
+
+**Milestone 3: Download List Screen**
+- Deliverables: `tui/screen.py` with DownloadListScreen and ForgeDLApp
+- Completion: ✅ COMPLETE - Textual-based download list with live updates
+- Tests: 18 new tests covering screen, events, navigation, and integration
+- Features: Table display, connection status, keyboard navigation, live updates
 
 **Phase 3: HTTP transport and capability detection**
 - Deliverables: transport.py with HEAD/GET logic
@@ -331,7 +410,7 @@ src/forgedl/
 
 ### 8. Concurrency
 - Clarify global request limits (default: 8 concurrent HTTP requests) vs per-file chunk limits (default: 4 concurrent chunks).
-- Use semaphores to enforce these limits and ensure task scheduling is bounded.
+- Use ConcurrencyLimiter (custom class) for global HTTP limits with runtime-adjustable `set_limit()` method; use asyncio.Semaphore for per-file chunk limits.
 - Prioritize chunk scheduling based on download progress and chunk size.
 
 ## 14. Repository Inventory
@@ -340,3 +419,58 @@ The repository includes the following key files:
 
 - `tests/test_utils.py`: Contains utility functions for testing.
 - Intentional RAR test files: Used for testing specific file formats and edge cases.
+
+## 15. Application Lifecycle
+
+### 15.1 Automatic Service Startup
+
+When the user runs `forgedl` without arguments:
+
+1. The CLI checks if a background service is already running via the Unix socket IPC protocol
+2. If no service exists or the socket is stale, it starts a detached service process using `subprocess.Popen`
+3. The service is started with `stdin=subprocess.DEVNULL` to prevent blocking on stdout/stdout
+4. The process is detached using `start_new_session=True` to survive terminal closure
+
+### 15.2 Service Detection
+
+Service detection uses multiple methods:
+
+1. **Socket-based check**: Test if the Unix socket exists and accepts connections
+2. **IPC health check**: Send a HEALTH request via IPC to verify the service is responsive
+3. **Singleton lock**: The service acquires a flock-based lock to ensure single instance
+
+### 15.3 TUI Launch
+
+Once the service is confirmed running:
+
+1. The TUI client connects via IPC
+2. INITIAL_SYNC event establishes baseline state
+3. The download list screen displays current downloads
+4. Live updates continue via IPC events
+
+### 15.4 TUI Exit vs Service Shutdown
+
+**Important**: These are separate operations:
+
+- **TUI Exit (Q)**: Only closes the TUI interface. The background service continues running.
+- **Stop Service (S)**: Sends a SHUTDOWN request to the service, which gracefully pauses downloads and exits.
+
+### 15.5 Explicit Service Shutdown
+
+The TUI provides a **Stop Service** command:
+
+1. User presses `S` or selects Stop Service
+2. Confirmation dialog appears if downloads are active
+3. User confirms or cancels
+4. If confirmed, active downloads are paused via IPC
+5. SHUTDOWN request is sent to the service
+6. The service gracefully exits
+
+### 15.6 Process Ownership
+
+Process ownership rules ensure safety:
+
+- Only the service owner can clean up runtime files
+- PID files are for informational purposes only
+- No process is killed based solely on PID
+- Unix socket presence does not indicate active service (stale socket check)

@@ -1,0 +1,178 @@
+# Forge-DL CLI Commands
+
+## Download Commands
+
+### `forgedl download <URL>`
+
+Download a file from a URL.
+
+```bash
+forgedl download https://example.com/file.zip
+```
+
+### `forgedl retry <ID> [--all]`
+
+Retry a failed or cancelled download.
+
+- `--all, -a`: Retry all eligible failed/cancelled downloads
+- `--yes, -y`: Skip confirmation prompt (for bulk operations)
+
+```bash
+# Retry a specific download
+forgedl retry 123
+
+# Retry all failed/cancelled downloads
+forgedl retry --all
+forgedl retry --all --yes
+```
+
+### `forgedl pause <ID> [--all]`
+
+Pause an active download.
+
+- `--all, -a`: Pause all actively downloading downloads
+- `--yes, -y`: Skip confirmation prompt (for bulk operations)
+
+```bash
+# Pause a specific download
+forgedl pause 123
+
+# Pause all active downloads
+forgedl pause --all
+forgedl pause --all --yes
+```
+
+### `forgedl resume <ID> [--all]`
+
+Resume a paused download.
+
+- `--all, -a`: Resume all eligible paused downloads
+- `--yes, -y`: Skip confirmation prompt (for bulk operations)
+
+```bash
+# Resume a specific download
+forgedl resume 123
+
+# Resume all paused downloads
+forgedl resume --all
+forgedl resume --all --yes
+```
+
+### `forgedl cancel <ID>`
+
+Cancel a download.
+
+```bash
+forgedl cancel 123
+```
+
+## Verification Commands
+
+### `forgedl verify <ID> [--all]`
+
+Verify a completed download's integrity.
+
+- `--all, -a`: Verify all eligible downloads with existing destination files
+- `--expected-sha256, -e`: Expected SHA-256 checksum for comparison
+- `--yes, -y`: Skip confirmation prompt (for bulk operations)
+
+```bash
+# Verify a specific download
+forgedl verify 123
+
+# Verify with expected checksum
+forgedl verify 123 --expected-sha256 abc123...
+
+# Verify all downloads with existing files
+forgedl verify --all
+forgedl verify --all --yes
+```
+
+## Query Commands
+
+### `forgedl list`
+
+List all downloads.
+
+```bash
+forgedl list
+```
+
+### `forgedl info <ID>`
+
+Show detailed information about a download.
+
+```bash
+forgedl info 123
+```
+
+## Cleanup Commands
+
+### `forgedl flush [--all] [--completed]`
+
+Delete download records from the database.
+
+- `--all, -a`: Delete ALL download records regardless of status
+- `--completed, -c`: Only delete completed, verified, cancelled, and failed downloads
+- `--yes, -y`: Skip confirmation prompt
+
+```bash
+# Delete completed/failed/cancelled downloads
+forgedl flush
+
+# Delete all downloads (including pending/downlo
+ding)
+forgedl flush --all
+
+# Delete specific completed downloads
+forgedl flush --completed
+```
+
+## Service Commands
+
+### `forgedl service start`
+
+Start the background download service.
+
+### `forgedl service stop`
+
+Stop the background download service gracefully.
+
+### `forgedl service restart`
+
+Restart the background download service.
+
+### `forgedl service status`
+
+Show the current service status.
+
+## Bulk Operations Summary
+
+| Command | Flag | Operations |
+|---------|------|------------|
+| `retry --all` | `-a` | Retry all FAILED/CANCELLED downloads with valid URLs |
+| `resume --all` | `-a` | Resume all PAUSED downloads |
+| `verify --all` | `-a` | Verify all downloads with existing files |
+| `pause --all` | `-a` | Pause all actively DOWNLOADING downloads |
+
+## Output Format
+
+Bulk operations display:
+1. Per-download results with status (submitted/resumed/verified/paused/skipped/failed)
+2. Summary with counts for each result type
+
+Example output for `forgedl retry --all --yes`:
+
+```
+Retrying eligible downloads...
+
+ID 1: Submitted
+ID 2: Skipped — already active
+ID 3: Failed — missing source URL
+
+Summary:
+  Eligible: 3
+  Submitted: 1
+  Skipped: 1
+  Failed: 1
+```

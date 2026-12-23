@@ -624,13 +624,13 @@ def test_same_chunk_id_from_different_downloads_creates_separate_tasks() -> None
 @pytest.mark.parametrize(
     ("status", "expected_style", "downloaded_bytes"),
     [
-        (ChunkStatus.PENDING, "white", 0),
-        (ChunkStatus.DOWNLOADING, "cyan", 40),
+        (ChunkStatus.PENDING, "bright_blue", 0),  # Changed from white to bright_blue
+        (ChunkStatus.DOWNLOADING, "bright_green", 40),  # Changed from cyan to bright_green per requirements
         (ChunkStatus.COMPLETED, "green", 100),
         (ChunkStatus.VERIFYING, "blue", 100),
         (ChunkStatus.VERIFIED, "green", 100),
         (ChunkStatus.PAUSED, "yellow", 35),
-        (ChunkStatus.CANCELLED, "yellow", 25),
+        (ChunkStatus.CANCELLED, "grey70", 25),  # Changed from yellow to grey70 per spec
         (ChunkStatus.FAILED, "red", 45),
     ],
 )

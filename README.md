@@ -1,7 +1,6 @@
-
 # Forge-DL
 
-A simple, reliable HTTP/HTTPS command-line download manager for Linux.
+A simple, reliable HTTP/HTTPS command-line download manager for Linux with a live CLI dashboard.
 
 ## Features
 
@@ -11,17 +10,43 @@ A simple, reliable HTTP/HTTPS command-line download manager for Linux.
 - Optional bandwidth limiting
 - SQLite download history
 - TOML configuration
-- Rich terminal interface
+- **Live CLI Dashboard** - Real-time terminal interface with Rich
+- Real-time progress display and download management
 
 ## Installation
 
 ```bash
+# Basic installation
 python -m venv .venv
 source .venv/bin/activate
-python -m pip install -e ".[dev]"
+python -m pip install -e .
 ```
 
 ## Usage
+
+### CLI Dashboard (Default)
+
+Running `forgedl` without arguments launches an interactive CLI dashboard that:
+- Connects to a background download service
+- Displays active downloads in real-time
+- Allows download management through keyboard controls
+- Shows download status, progress, speed, and ETA
+
+```bash
+# Launch the CLI dashboard
+forgedl
+```
+
+**Dashboard Features:**
+- View and monitor active downloads
+- See download counts (Active, Completed, Paused, Failed)
+- Add new downloads via URL input
+- Pause, resume, cancel, or retry downloads
+- View detailed download information
+- Adjust settings without stopping downloads
+- Access help at any time
+
+### CLI Commands
 
 Download a file:
 
@@ -33,6 +58,12 @@ Specify an output path:
 
 ```bash
 forgedl download https://example.com/file.zip -o ~/Downloads/file.zip
+```
+
+Download from a file list:
+
+```bash
+forgedl download -i urls.txt
 ```
 
 List downloads:
@@ -47,13 +78,86 @@ Show download information:
 forgedl info 1
 ```
 
+Flush old records:
+
+```bash
+# Delete completed downloads only
+forgedl flush
+
+# Delete all records including failed ones
+forgedl flush --all
+
+# Skip confirmation
+forgedl flush --yes
+```
+
 ## Configuration
 
-Configuration:
-`~/.config/forgedl/config.toml`
+Configuration is stored in `~/.config/forgedl/config.toml`:
 
-Database:
-`~/.local/share/forgedl/downloads.db`
+```toml
+# ~/.config/forgedl/config.toml
+max_concurrent_files = 2           # Max simultaneous downloads
+chunk_size = 4194304               # Chunk size in bytes (4 MiB)
+max_http_requests = 16             # Max total HTTP requests
+timeout = 30.0                     # Connection timeout in seconds
+retry_attempts = 3                 # Retry attempts on failure
+bandwidth_limit = 1048576          # 1 MiB/s limit (unset for unlimited)
+```
+
+Database: `~/.local/share/forgedl/downloads.db`
+
+## Dashboard Keyboard Controls
+
+```
+D     - Add new download (enter URL)
+P     - Pause selected download
+R     - Resume selected download
+C     - Cancel selected download
+V     - Verify completed download
+I     - Show download information
+J/K   - Navigate downloads up/down
+Enter - Show chunk details
+Q     - Exit dashboard
+```
+
+## How It Works
+
+### Architecture
+
+Forge-DL uses a client-server architecture:
+
+1. **CLI Dashboard** - The interactive terminal interface
+2. **Background Service** - Manages downloads independently
+3. **IPC** - Unix domain socket communication between client and service
+4. **Database** - SQLite persistence for download state
+5. **Download Engine** - Handles actual HTTP downloads with chunked parallelism
+
+### Service Lifecycle
+
+When you run `forgedl`:
+
+1. The application starts a background **download service** automatically
+2. The dashboard connects to the service via IPC (Unix domain socket)
+3. The service manages downloads while the dashboard provides the interface
+4. You can quit the dashboard without stopping downloads - the service continues running
+5. Use `forgedl service stop` to explicitly shut down the service
+
+### Service Commands
+
+```bash
+# Check service status
+forgedl service status
+
+# Start the service
+forgedl service start
+
+# Stop the service gracefully
+forgedl service stop
+
+# Restart the service
+forgedl service restart
+```
 
 ## Development
 
@@ -69,6 +173,20 @@ Check code quality:
 ruff check .
 ```
 
+## Documentation
+
+For detailed command documentation, see [COMMANDS.md](COMMANDS.md).
+
+For architecture details, see [ARCHITECTURE.md](ARCHITECTURE.md).
+
 ## License
 
-MIT
+Forge-DL is open-source software licensed under the Apache License, Version 2.0.
+
+Copyright 2026 APO G.
+
+### Project Contact
+
+For project-related, licensing, or contribution questions:
+
+apocalypse1366@gmail.com

@@ -21,7 +21,6 @@ from .models import (
 )
 from .progress import ProgressTracker, ProgressCallbacks
 from .database import DownloadDatabase
-from .database import DownloadDatabase
 
 
 class DownloadError(Exception):
@@ -52,6 +51,9 @@ class DownloadManager:
         self._progress_tracker = ProgressTracker(self._progress_callback)
         self._progress_tracker.start()
         self._database = database
+        # Default is a serial single-file download. Callers that want per-chunk
+        # parallelism must opt in via ``set_max_concurrent_chunks``.
+        self._max_concurrent_chunks = 1
 
     def _ensure_http_semaphore(self, max_requests: int) -> None:
         """Lazily create and validate the HTTP semaphore."""
@@ -89,6 +91,34 @@ class DownloadManager:
         ):
             raise ValueError("bandwidth_limit must be positive")
 
+    @property
+    def max_concurrent_chunks(self) -> int:
+        """How many chunks a file may download in parallel (default 1)."""
+        return self._max_concurrent_chunks
+
+    def set_max_concurrent_chunks(self, max_chunks: int) -> None:
+        """Configure how many chunks a file may download in parallel.
+
+        Values ``<= 1`` force the serial single-file path; values ``> 1`` make
+        :meth:`download` split the file into parallel chunks and produce
+        per-chunk telemetry. The download manager defaults to ``1`` (serial),
+        so callers that want chunked downloads must opt in explicitly.
+        """
+        try:
+            max_chunks = int(max_chunks)
+        except (TypeError, ValueError):
+            raise ValueError(
+                "max_chunks must be an integer, not "
+                f"{type(max_chunks).__name__}"
+            ) from None
+
+        if max_chunks < 1:
+            raise ValueError(
+                f"max_concurrent_chunks must be >= 1, got {max_chunks}"
+            )
+
+        self._max_concurrent_chunks = max_chunks
+
     async def download(
         self,
         download: Download,
@@ -113,6 +143,15 @@ class DownloadManager:
                     "File already exists and cannot be safely resumed: "
                     f"{output_path}"
                 )
+
+        # Dispatch to the parallel-chunk path when configured. ``download_parallel``
+        # plans chunks, transfers them concurrently, and emits per-chunk
+        # telemetry. Without this the single-file path runs (no chunks are ever
+        # planned), which is what broke live chunk telemetry. This keeps a single
+        # public entrypoint for both the serial and parallel download strategies.
+        if self._max_concurrent_chunks > 1:
+            await self.download_parallel(download, config)
+            return
 
         timeout = aiohttp.ClientTimeout(
             total=None,
@@ -543,6 +582,12 @@ class DownloadManager:
 
             if self._database.get_download(download.id) is None:
                 self._database.add_download(download)
+            else:
+                # Download already exists - persist the in-memory status change
+                # (set to DOWNLOADING in download_parallel()) before async operations.
+                # This ensures the database is in sync with reality for clients that
+                # connect during the async HTTP operations that follow.
+                self._database.update_download(download)
 
         if existing_chunks:
             # Retrieve saved download metadata from database
@@ -693,6 +738,14 @@ class DownloadManager:
                 return
             temp_dir = self._get_chunk_temp_dir(download)
         else:
+            # New download - persist status BEFORE async operations.
+            # The download status was set to DOWNLOADING in download_parallel().
+            # Without this, clients connecting during the async HTTP calls below
+            # would see stale status=PENDING in the database.
+            if self._database:
+                download.chunks = []
+                self._database.update_download(download)
+
             range_supported = await self._detect_range_support(
                 session,
                 download.url,
@@ -1308,6 +1361,26 @@ class DownloadManager:
                 chunk.retries = retry_count
                 chunk.status = ChunkStatus.DOWNLOADING
 
+    def _aggregate_downloaded_bytes(self, download: Download) -> int:
+        """Return the total file bytes produced across all current chunks.
+
+        Each chunk owns a disjoint byte range ``[start_byte, end_byte)`` of the
+        file, and ``chunk.downloaded_bytes`` is the number of bytes that chunk
+        has written within that range (fresh on every attempt, since each
+        attempt writes its own temp file). Because the ranges never overlap,
+        the number of file bytes produced so far is exactly the sum of the
+        per-chunk counts. This is the download-level aggregate reported to
+        ``update_download``; it equals the sum of the per-chunk contributions,
+        can never exceed ``download.total_bytes``, and is retry-safe: a chunk
+        retried after a mid-stream failure rewrites its temp file from scratch,
+        so ``chunk.downloaded_bytes`` reflects only that attempt and the sum is
+        never inflated.
+        """
+        total = 0
+        for chunk in download.chunks:
+            total += chunk.downloaded_bytes
+        return total
+
     async def _download_chunk_attempt(
         self,
         session: aiohttp.ClientSession,
@@ -1491,6 +1564,27 @@ class DownloadManager:
 
             chunk.downloaded_bytes = bytes_written
 
+            # Report the running aggregate download progress. The aggregate is
+            # the sum, over every chunk that has written at least one byte so
+            # far, of (bytes written in this attempt + the chunk's start byte).
+            # Each chunk owns a distinct byte range, so this sum equals the
+            # number of file bytes produced across all concurrent chunk
+            # transfers and can never exceed ``download.total_bytes``.
+            #
+            # Re-downloading a failed chunk on a retry overwrites the temp file
+            # from scratch, so ``chunk.downloaded_bytes`` for the retried chunk
+            # reflects only that attempt's bytes -- never accumulated across
+            # attempts -- which keeps the aggregate retry-safe.
+            if self._progress_tracker:
+                self._progress_tracker.update_download(
+                    download.id,
+                    download.url,
+                    download.output_path.name,
+                    self._aggregate_downloaded_bytes(download),
+                    download.total_bytes,
+                    download.status.value,
+                )
+
     async def _assemble_chunks(
         self,
         download: Download,
@@ -1550,6 +1644,13 @@ class DownloadManager:
             staging_path.replace(download.output_path)
 
             download.downloaded_bytes = actual_size
+
+            # Persist the byte total to the DB so the COMPLETE lifecycle event
+            # (and any reconnection sync) reflects the real amount downloaded.
+            # The per-chunk aggregate during transfer is never assigned back to
+            # download.downloaded_bytes, so without this the store sees 0 bytes.
+            if self._database:
+                self._database.update_download(download)
 
         except Exception:
             if staging_path.exists():

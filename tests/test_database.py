@@ -719,3 +719,100 @@ def test_recovery_persistence(tmp_path: Path) -> None:
     assert retrieved.status == DownloadStatus.PAUSED
 
     database2.close()
+
+
+def test_delete_downloads(tmp_path: Path) -> None:
+    """Test deleting download records removes both the download and chunks."""
+    database = DownloadDatabase(tmp_path / "downloads.db")
+    database.connect()
+
+    # Create multiple downloads with chunks
+    for i in range(1, 4):
+        download = make_download(i)
+        download.chunks = [
+            make_chunk(download_id=i, chunk_id=1, start_byte=0, end_byte=256),
+            make_chunk(download_id=i, chunk_id=2, start_byte=256, end_byte=512),
+        ]
+        database.add_download(download)
+
+    # Verify all downloads exist
+    downloads = database.list_downloads()
+    assert len(downloads) == 3
+
+    # Delete first two downloads
+    deleted = database.delete_downloads([1, 2])
+    assert deleted == 2
+
+    # Verify only the third remains
+    downloads = database.list_downloads()
+    assert len(downloads) == 1
+    assert downloads[0].id == 3
+
+    # Verify chunks for deleted downloads are gone (ON DELETE CASCADE)
+    conn = database.connection
+    chunk_count = conn.execute(
+        "SELECT COUNT(*) FROM chunks WHERE download_id IN (1, 2)"
+    ).fetchone()[0]
+    assert chunk_count == 0
+
+    database.close()
+
+
+def test_delete_downloads_empty_list(tmp_path: Path) -> None:
+    """Test deleting an empty list of IDs returns 0."""
+    database = DownloadDatabase(tmp_path / "downloads.db")
+    database.connect()
+
+    deleted = database.delete_downloads([])
+    assert deleted == 0
+
+    database.close()
+
+
+def test_delete_downloads_nonexistent_ids(tmp_path: Path) -> None:
+    """Test deleting non-existent IDs is handled gracefully."""
+    database = DownloadDatabase(tmp_path / "downloads.db")
+    database.connect()
+
+    deleted = database.delete_downloads([999, 1000])
+    assert deleted == 0
+
+    database.close()
+
+
+def test_delete_all_downloads_including_pending(tmp_path: Path) -> None:
+    """Test deleting all downloads including pending, downloading, paused states."""
+    database = DownloadDatabase(tmp_path / "downloads.db")
+    database.connect()
+
+    # Create downloads in various states
+    statuses = [
+        DownloadStatus.PENDING,
+        DownloadStatus.DOWNLOADING,
+        DownloadStatus.VERIFYING,
+        DownloadStatus.VERIFIED,
+        DownloadStatus.PAUSED,
+        DownloadStatus.COMPLETED,
+        DownloadStatus.FAILED,
+        DownloadStatus.CANCELLED,
+    ]
+
+    for i, status in enumerate(statuses, 1):
+        download = make_download(i)
+        download.status = status
+        database.add_download(download)
+
+    # Verify all downloads exist
+    downloads = database.list_downloads()
+    assert len(downloads) == len(statuses)
+
+    # Delete ALL download IDs
+    all_ids = list(range(1, len(statuses) + 1))
+    deleted = database.delete_downloads(all_ids)
+    assert deleted == len(statuses)
+
+    # Verify all downloads are gone
+    downloads = database.list_downloads()
+    assert len(downloads) == 0
+
+    database.close()

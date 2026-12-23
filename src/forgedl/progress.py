@@ -1,5 +1,6 @@
 """Progress tracking infrastructure for Forge-DL."""
 
+from collections import deque
 from dataclasses import dataclass
 from typing import Callable, Optional
 import time
@@ -105,6 +106,70 @@ class ProgressCallbacks:
                 pass  # Don't propagate callback exceptions
 
 
+class SpeedCalculator:
+    """Calculates smoothed download speed using a rolling window."""
+
+    def __init__(self, window_size: int = 50, alpha: float = 0.3):
+        """
+        Initialize speed calculator.
+
+        Args:
+            window_size: Number of measurements to keep for speed calculation.
+            alpha: Smoothing factor for exponential moving average (0 < alpha < 1).
+        """
+        self._window_size = window_size
+        self._alpha = alpha
+        self._history: dict[int, deque[tuple[float, int]]] = {}  # download_id -> deque of (time, bytes)
+        self._last_speed: dict[int, float] = {}
+
+    def record(self, download_id: int, downloaded_bytes: int) -> float:
+        """
+        Record a measurement and return the current smoothed speed.
+
+        Uses exponential moving average for responsive but stable readings.
+
+        Args:
+            download_id: The download identifier.
+            downloaded_bytes: Current total downloaded bytes.
+
+        Returns:
+            Smoothed speed in bytes/sec.
+        """
+        now = time.monotonic()
+
+        if download_id not in self._history:
+            self._history[download_id] = deque(maxlen=self._window_size)
+
+        history = self._history[download_id]
+
+        if not history:
+            speed = 0.0
+        else:
+            # Get the last recorded value
+            last_time, last_bytes = history[-1]
+
+            # Calculate time delta
+            time_delta = now - last_time
+
+            if time_delta > 0:
+                bytes_delta = downloaded_bytes - last_bytes
+                # Only count positive deltas (actual downloads)
+                instant_speed = max(0.0, bytes_delta) / time_delta
+
+                # Apply exponential moving average for smoothness
+                last_smoothed = self._last_speed.get(download_id, instant_speed)
+                smoothed = self._alpha * instant_speed + (1 - self._alpha) * last_smoothed
+                self._last_speed[download_id] = smoothed
+                speed = smoothed
+            else:
+                speed = 0.0
+
+        # Store current measurement
+        history.append((now, downloaded_bytes))
+
+        return speed
+
+
 class ProgressTracker:
     """Tracks download and chunk progress."""
 
@@ -114,6 +179,7 @@ class ProgressTracker:
         self._chunks: dict[int, dict] = {}
         self._start_times: dict[int, float] = {}
         self._last_updates: dict[int, float] = {}
+        self._speed_calculator = SpeedCalculator()
 
     def start(self) -> None:
         """Start tracking."""
@@ -128,7 +194,7 @@ class ProgressTracker:
         total_bytes: Optional[int],
         status: str,
     ) -> None:
-        """Update download progress."""
+        """Update download progress with rolling window speed calculation."""
         now = time.monotonic()
 
         # Store or update download state
@@ -155,13 +221,8 @@ class ProgressTracker:
         else:
             percentage = 0.0
 
-        # Calculate speed
-        start_time = self._start_times.get(download_id, now)
-        elapsed = now - start_time
-        if elapsed > 0:
-            speed = download_state["downloaded_bytes"] / elapsed
-        else:
-            speed = 0.0
+        # Calculate smoothed speed using rolling window
+        speed = self._speed_calculator.record(download_id, downloaded_bytes)
 
         # Create progress snapshot
         progress = DownloadProgress(

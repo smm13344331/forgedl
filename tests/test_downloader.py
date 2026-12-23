@@ -16,6 +16,7 @@ from forgedl.models import (
 )
 from forgedl.progress import (
     ProgressCallbacks,
+    ProgressTracker,
     DownloadProgress,
     ChunkProgress,
 )
@@ -741,6 +742,297 @@ async def test_parallel_download_fallback_to_single_stream(
 
     finally:
         await runner.cleanup()
+
+
+# ---------------------------------------------------------------------------
+# download() dispatch: serial vs parallel-chunk path
+# ---------------------------------------------------------------------------
+
+
+class _PlainServer:
+    """A minimal single-file HTTP server that serves the full body on a
+    plain (un-ranged) GET, used to exercise the serial download path."""
+
+    def __init__(self, payload: bytes) -> None:
+        self._payload = payload
+        self._runner: web.AppRunner | None = None
+
+    async def start(self) -> str:
+        app = web.Application()
+
+        async def handler(request: web.Request) -> web.Response:
+            return web.Response(body=self._payload)
+
+        app.router.add_get("/chunk", handler)
+
+        self._runner = web.AppRunner(app)
+        await self._runner.setup()
+        site = web.TCPSite(self._runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        return f"http://127.0.0.1:{port}"
+
+    async def stop(self) -> None:
+        if self._runner is not None:
+            await self._runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_download_dispatch_serial_without_parallel(
+    tmp_path: Path,
+) -> None:
+    """``download()`` with the default concurrency uses the single-file path.
+
+    When ``_max_concurrent_chunks`` is 1 (the default), the public
+    ``download()`` entrypoint must *not* split the file into chunks and must
+    report no per-chunk progress events.
+    """
+    server = _PlainServer(b"0123456789" * 10)
+    base_url = await server.start()
+    try:
+        output_path = tmp_path / "serial.bin"
+        download = make_download(f"{base_url}/chunk", output_path)
+
+        manager = DownloadManager()
+        # Explicitly set (and assert) the default serial behaviour.
+        manager.set_max_concurrent_chunks(1)
+        assert manager._max_concurrent_chunks == 1
+
+        config = DownloadConfig(
+            chunk_size=10,
+            min_chunk_size=5,
+            max_concurrent_chunks_per_file=4,
+            max_http_requests=4,
+            retry_attempts=0,
+        )
+
+        chunk_events: list[ChunkProgress] = []
+
+        def on_chunk_progress(
+            _download_id: int,
+            progress: ChunkProgress,
+        ) -> None:
+            chunk_events.append(progress)
+
+        manager._progress_tracker = ProgressTracker(
+            ProgressCallbacks(
+                on_download_progress=lambda _p: None,
+                on_download_complete=lambda _i: None,
+                on_download_error=lambda _i, _e: None,
+                on_chunk_progress=on_chunk_progress,
+            )
+        )
+
+        await manager.download(download, config)
+
+        assert download.status == DownloadStatus.COMPLETED
+        assert output_path.is_file()
+        assert output_path.read_bytes() == b"0123456789" * 10
+        # No chunks planned -> no per-chunk telemetry on the serial path.
+        assert download.chunks == []
+        assert chunk_events == []
+    finally:
+        await server.stop()
+
+
+@pytest.mark.asyncio
+async def test_download_dispatch_plans_chunks_when_parallel(
+    parallel_server,
+    tmp_path: Path,
+) -> None:
+    """``download()`` routes to the parallel path and emits chunk telemetry.
+
+    This is the core regression guard for the live-telemetry fix: the public
+    ``download()`` entrypoint must plan chunks, run them, report per-chunk
+    progress, and advance the download-level aggregate so the CLI dashboard
+    and other clients see real telemetry for multi-chunk downloads.
+    """
+    base_url, payload = parallel_server
+
+    # 100 bytes / chunk_size=20 -> 5 chunks.
+    output_path = tmp_path / "parallel.bin"
+    download = make_download(f"{base_url}/chunk", output_path)
+
+    manager = DownloadManager()
+    manager.set_max_concurrent_chunks(4)
+    assert manager._max_concurrent_chunks == 4
+
+    config = DownloadConfig(
+        chunk_size=20,
+        min_chunk_size=10,
+        max_concurrent_chunks_per_file=4,
+        max_http_requests=8,
+        retry_attempts=0,
+    )
+
+    chunk_events: list[ChunkProgress] = []
+    aggregate_events: list[int] = []
+
+    def on_chunk_progress(
+        _download_id: int,
+        progress: ChunkProgress,
+    ) -> None:
+        chunk_events.append(progress)
+
+    def on_download_progress(progress: DownloadProgress) -> None:
+        aggregate_events.append(progress.downloaded_bytes)
+
+    manager._progress_tracker = ProgressTracker(
+        ProgressCallbacks(
+            on_download_progress=on_download_progress,
+            on_download_complete=lambda _i: None,
+            on_download_error=lambda _i, _e: None,
+            on_chunk_progress=on_chunk_progress,
+        )
+    )
+
+    await manager.download(download, config)
+
+    assert download.status == DownloadStatus.COMPLETED
+    assert output_path.is_file()
+    assert output_path.read_bytes() == payload
+
+    # Chunks must have been planned (5 x 20-byte chunks for 100 bytes).
+    assert len(download.chunks) == 5
+    # Each chunk must have emitted at least one per-chunk progress event.
+    assert len(chunk_events) >= len(download.chunks)
+
+    # Aggregate download telemetry must reflect the running total across
+    # all chunks, ending at the full file size.
+    assert aggregate_events, "no aggregate download progress reported"
+    assert aggregate_events[-1] == len(payload)
+
+
+@pytest.mark.asyncio
+async def test_parallel_retry_does_not_double_count_aggregate(
+    tmp_path: Path,
+) -> None:
+    """A chunk that drops mid-stream must be retried without inflating the
+    running aggregate past the true total.
+
+    Uses a single large chunk so the shared aggregate is the *only* path that
+    can overflow: on a retryable mid-stream failure the partial bytes written
+    before the drop must not be re-added when the chunk is re-downloaded. The
+    aggregate reported to ``update_download`` must never exceed ``total_bytes``
+    at any instant, and the completed download must equal the true file size.
+    """
+
+    # Total spans two 64 KiB blocks (65536 + 34464). Dropping after the first
+    # full block on the first attempt forces a retry of that chunk; the retry
+    # re-reads the whole 65536-byte block. The aggregate must not count the
+    # dropped partial bytes twice.
+    total = 100000
+    payload = bytes((j * 11 + 5) % 251 for j in range(total))
+
+    class _DropServer:
+        """Serves every range request; fails the *first* attempt after a
+        partial transfer, then succeeds on the retry.
+
+        The partial write on the first attempt must not be counted twice: the
+        running aggregate must never exceed ``total``.
+        """
+
+        def __init__(self, data: bytes) -> None:
+            self.data = data
+            self.attempt = 0
+
+        async def handler(self, request: web.Request) -> web.Response:
+            cl = len(self.data)
+            start, end = 0, cl - 1
+            rng = request.headers.get("Range")
+            if rng and rng.startswith("bytes="):
+                spec = rng[len("bytes="):].split("-", 1)
+                start = int(spec[0])
+                end = int(spec[1]) if spec[1] else cl - 1
+            body = self.data[start:end + 1]
+            headers = {
+                "Content-Length": str(len(body)),
+                "Content-Range": f"bytes {start}-{end}/{cl}",
+                "ETag": '"retry-etag"',
+            }
+            resp = web.StreamResponse(headers=headers)
+            await resp.prepare(request)
+
+            # The downloader reads chunks with ``iter_chunked(64 * 1024)``, so
+            # the client only processes bytes in 64 KiB blocks. Drop after at
+            # least one full block has been flushed so the client actually runs
+            # its write loop once on this attempt; that is what exposes the
+            # aggregate double-count on the subsequent retry.
+            sent = 0
+            for i in range(0, len(body), 65536):
+                piece = body[i:i + 65536]
+                sent += len(piece)
+                await resp.write(piece)
+                if self.attempt == 0 and sent >= 65536:
+                    raise ConnectionResetError(
+                        "simulated mid-stream drop"
+                    )
+            self.attempt += 1
+            return resp
+
+    app = web.Application()
+    app.router.add_get("/chunk", _DropServer(payload).handler)
+    app.router.add_get("/meta", _DropServer(payload).handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+
+    output_path = tmp_path / "retry.bin"
+    download = make_download(f"http://127.0.0.1:{port}/chunk", output_path)
+    download.total_bytes = total
+
+    manager = DownloadManager()
+    manager.set_max_concurrent_chunks(4)
+    config = DownloadConfig(
+        chunk_size=64 * 1024,
+        min_chunk_size=16 * 1024,
+        max_concurrent_chunks_per_file=4,
+        max_http_requests=8,
+        retry_attempts=2,
+    )
+
+    aggregate: list[int] = []
+    aggregate_events = 0
+
+    def on_chunk_progress(_did, _progress):
+        pass
+
+    def on_download_progress(progress):
+        nonlocal aggregate_events
+        aggregate_events += 1
+        aggregate.append(progress.downloaded_bytes)
+
+    callbacks = ProgressCallbacks(
+        on_download_progress=on_download_progress,
+        on_download_complete=lambda _i: None,
+        on_download_error=lambda _i, _e: None,
+        on_chunk_progress=on_chunk_progress,
+    )
+    manager._progress_tracker = ProgressTracker(callbacks)
+    manager._progress_tracker.start()
+
+    try:
+        await manager.download(download, config)
+    finally:
+        await runner.cleanup()
+
+    # The download must succeed on retry.
+    assert download.status == DownloadStatus.COMPLETED
+    assert output_path.read_bytes() == payload
+
+    # Aggregate telemetry must have been produced at all.
+    assert aggregate_events > 0, "no aggregate download progress reported"
+
+    # The running aggregate must never exceed the true total (this is the
+    # specific behavior the baseline fix guarded against), and the final
+    # value must equal the total.
+    assert max(aggregate) <= total, (
+        f"aggregate exceeded total: max={max(aggregate)} total={total}"
+    )
+    assert aggregate[-1] == total
+    assert download.downloaded_bytes == total
 
 
 # ---------------------------------------------------------------------------

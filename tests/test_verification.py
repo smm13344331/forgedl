@@ -1,0 +1,507 @@
+"""Focused tests for the truthful verification contract.
+
+These tests exercise the VERIFY_DOWNLOAD handler on ``DownloadService`` (the
+sole owner of download state) using isolated temporary databases, destination
+files, and runtime directories. They are appended and never modify the
+existing test files.
+"""
+
+import hashlib
+import os
+from pathlib import Path
+
+import pytest
+
+from forgedl.database import DownloadDatabase
+from forgedl.downloader import DownloadManager
+from forgedl.models import Download, DownloadStatus
+from forgedl.service.download_handler import DownloadService
+from forgedl.service.lifecycle import ServiceLifecycle
+
+# SHA-256 of the empty input, used as a clearly-wrong checksum in tests.
+EMPTY_SHA = hashlib.sha256(b"").hexdigest()
+
+
+@pytest.fixture
+def svc(tmp_path: Path):
+    """Build a DownloadService wired to a fresh database, manager, and lock."""
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    lifecycle = ServiceLifecycle(str(runtime))
+    database = DownloadDatabase(runtime / "downloads.db")
+    database.connect()
+    manager = DownloadManager(database=database)
+    service = DownloadService(lifecycle=lifecycle)
+    service.database = database
+    service.download_manager = manager
+    return service
+
+
+def _sha(payload: bytes) -> str:
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _make_download(
+    service: DownloadService,
+    name: str,
+    payload: bytes,
+    status: DownloadStatus = DownloadStatus.FAILED,
+    error: str | None = None,
+    expected_sha256: str | None = None,
+    create_file: bool = True,
+    extra_output: Path | None = None,
+) -> Download:
+    """Create a destination file plus a download record.
+
+    ``payload=None`` with ``create_file=False`` leaves the destination absent;
+    an empty ``payload`` creates a zero-byte file. The original download failure
+    reason is recorded in ``error`` so the caller can verify it is preserved
+    separately from any verification result.
+    """
+    target = (extra_output or service.database.db_path.parent) / name
+    if create_file:
+        target.write_bytes(payload or b"")
+
+    size = len(payload) if create_file else 0
+    download = Download(
+        id=1,
+        url="https://example.com/test.bin",
+        output_path=target,
+        total_bytes=size,
+        downloaded_bytes=size,
+        status=status,
+        error=error,
+        expected_sha256=expected_sha256,
+    )
+    service.database.add_download(download)
+    return download
+
+
+# ---------------------------------------------------------------------------
+# 1. Verification of a valid existing file belonging to a failed download.
+# ---------------------------------------------------------------------------
+def test_verify_existing_file_for_failed_download(svc):
+    """A failed download whose file still exists on disk must be verified."""
+    payload = b"complete-file-content-bytes"
+    _make_download(
+        svc,
+        "failed_valid.bin",
+        payload,
+        status=DownloadStatus.FAILED,
+        error="collision on part04",
+    )
+
+    result = svc.verify_download({"download_id": 1})
+
+    assert result.get("error") is None
+    assert result.get("verified") is True
+    assert result["sha256"] == _sha(payload)
+    assert result["actual_size"] == len(payload)
+    assert result["expected_sha256"] is None
+    assert result["existing_download_error"] == "collision on part04"
+
+    # The download record is now VERIFIED; the original failure is preserved
+    # separately in the response (the download itself was not retried).
+    reloaded = svc.database.get_download(1)
+    assert reloaded.status == DownloadStatus.VERIFIED
+    assert reloaded.verified_at is not None
+    assert reloaded.verification_error is None
+    assert reloaded.actual_size == len(payload)
+    assert reloaded.downloaded_bytes == len(payload)
+
+
+# ---------------------------------------------------------------------------
+# 2. Verification when the destination does not exist.
+# ---------------------------------------------------------------------------
+def test_verify_missing_destination(svc):
+    """Verify reports a verification error but never marks the file verified."""
+    _make_download(
+        svc,
+        "absent.bin",
+        payload=b"",
+        status=DownloadStatus.FAILED,
+        error="collision on part04",
+        create_file=False,
+    )
+
+    result = svc.verify_download({"download_id": 1})
+
+    assert result.get("verified") is False
+    assert "does not exist" in result["verification_error"].lower()
+    assert result["existing_download_error"] == "collision on part04"
+    assert result["download_id"] == 1
+
+    # The failed download's original failure is preserved.
+    reloaded = svc.database.get_download(1)
+    assert reloaded.status == DownloadStatus.FAILED
+    assert reloaded.verification_error is not None
+
+
+# ---------------------------------------------------------------------------
+# 3. Verification when the destination is empty.
+# ---------------------------------------------------------------------------
+def test_verify_empty_destination(svc):
+    """An empty file is not a valid partial; we must not treat it as verified."""
+    _make_download(svc, "empty.bin", payload=b"", status=DownloadStatus.FAILED)
+
+    result = svc.verify_download({"download_id": 1})
+
+    assert result.get("verified") is False
+    assert "empty" in result["verification_error"].lower()
+    reloaded = svc.database.get_download(1)
+    assert reloaded.status == DownloadStatus.FAILED
+    assert reloaded.actual_size is None
+
+
+# ---------------------------------------------------------------------------
+# 4. Verification with a known expected SHA-256 (match).
+# ---------------------------------------------------------------------------
+def test_verify_with_matching_expected_sha256(svc):
+    """A correct expected checksum verifies successfully."""
+    payload = b"matching-checksum-content"
+    _make_download(
+        svc,
+        "matching.bin",
+        payload,
+        status=DownloadStatus.FAILED,
+        expected_sha256=_sha(payload),
+    )
+
+    result = svc.verify_download({"download_id": 1})
+
+    assert result.get("error") is None
+    assert result.get("verified") is True
+    assert result["sha256"] == _sha(payload)
+    assert result["expected_sha256"] == _sha(payload)
+    assert result["actual_size"] == len(payload)
+
+    reloaded = svc.database.get_download(1)
+    assert reloaded.status == DownloadStatus.VERIFIED
+    assert reloaded.verification_error is None
+
+
+# ---------------------------------------------------------------------------
+# 5. Verification with an incorrect expected SHA-256 (mismatch).
+# ---------------------------------------------------------------------------
+def test_verify_with_wrong_expected_sha256(svc):
+    """A wrong expected checksum fails verification and is persisted."""
+    payload = b"tampered-content-bytes"
+    _make_download(
+        svc,
+        "wrong.bin",
+        payload,
+        status=DownloadStatus.FAILED,
+        expected_sha256="0" * 64,
+    )
+
+    result = svc.verify_download({"download_id": 1})
+
+    assert result.get("verified") is False
+    assert result.get("error") is None
+    assert "checksum mismatch" in result["verification_error"].lower()
+    assert result["sha256"] == _sha(payload)
+    assert result["expected_sha256"] == "0" * 64
+
+    # The verification failure is preserved separately from the original
+    # download failure.
+    reloaded = svc.database.get_download(1)
+    assert reloaded.verification_error is not None
+    assert "checksum mismatch" in reloaded.verification_error.lower()
+
+
+# ---------------------------------------------------------------------------
+# 6. Verification without an expected checksum.
+# ---------------------------------------------------------------------------
+def test_verify_without_expected_sha256(svc):
+    """Without an expected checksum we only verify available integrity criteria."""
+    payload = b"content-verified-against-availability-only"
+    _make_download(
+        svc,
+        "no_expected.bin",
+        payload,
+        status=DownloadStatus.FAILED,
+    )
+
+    result = svc.verify_download({"download_id": 1})
+
+    assert result.get("error") is None
+    assert result.get("verified") is True
+    # The result must clearly state the verification only checked the
+    # available integrity criteria (readability + size), not a checksum.
+    assert result["verification_note"].lower().startswith("no expected sha-256")
+    assert result["sha256"] == _sha(payload)
+    assert result["expected_sha256"] is None
+
+    reloaded = svc.database.get_download(1)
+    assert reloaded.status == DownloadStatus.VERIFIED
+    # The note is in-memory only; the persisted failure field stays None.
+    assert reloaded.verification_error is None
+    # The stored expected_sha256 stays None (we did not invent one).
+    assert reloaded.expected_sha256 is None
+
+
+# ---------------------------------------------------------------------------
+# 7. Invalid download IDs.
+# ---------------------------------------------------------------------------
+def test_verify_invalid_download_id(svc):
+    result = svc.verify_download({"download_id": 99999})
+
+    assert result.get("error") is not None
+    assert result["error"]["code"] == 404
+    assert "not found" in result["error"]["message"].lower()
+
+
+def test_verify_missing_download_id(svc):
+    result = svc.verify_download({})
+
+    assert result.get("error") is not None
+    assert result["error"]["code"] == 400
+
+
+# ---------------------------------------------------------------------------
+# 8. IPC request rejection and execution failure.
+# ---------------------------------------------------------------------------
+def test_verify_rejects_active_download(svc):
+    """A download still in an in-progress state is rejected, not verified."""
+    _make_download(
+        svc,
+        "active.bin",
+        b"partial",
+        status=DownloadStatus.DOWNLOADING,
+    )
+
+    result = svc.verify_download({"download_id": 1})
+
+    assert result.get("error") is not None
+    assert result["error"]["code"] == 400
+    assert "downloading" in result["error"]["message"].lower()
+    # The download must not be transitioned to VERIFIED while downloading.
+    reloaded = svc.database.get_download(1)
+    assert reloaded.status == DownloadStatus.DOWNLOADING
+
+
+def test_verify_missing_download_manager(svc):
+    service = svc
+    service.download_manager = None
+    _make_download(svc, "nomgr.bin", b"content")
+
+    result = service.verify_download({"download_id": 1})
+
+    assert result.get("error") is not None
+    assert result["error"]["code"] == 500
+    assert "download manager" in result["error"]["message"].lower()
+
+
+def test_verify_malformed_expected_sha256(svc):
+    _make_download(svc, "malformed.bin", b"content")
+
+    result = svc.verify_download({"download_id": 1, "expected_sha256": "not-a-hash"})
+
+    assert result.get("error") is not None
+    assert result["error"]["code"] == 400
+    assert "hex" in result["error"]["message"].lower()
+    # The download must be untouched; not even expected_sha256 stored.
+    reloaded = svc.database.get_download(1)
+    assert reloaded.status == DownloadStatus.FAILED
+    assert reloaded.expected_sha256 is None
+
+
+def test_verify_unreadable_destination(svc):
+    """Execution failure reading the file is surfaced, not swallowed."""
+    _make_download(svc, "unreadable.bin", b"content")
+
+    download = svc.database.get_download(1)
+    download.output_path = Path("/proc/nonexistent-cannot-read")
+    svc.database.update_download(download)
+
+    result = svc.verify_download({"download_id": 1})
+
+    assert result.get("verified") is False
+    assert result["verification_error"] is not None
+    assert "read" in result["verification_error"].lower()
+
+
+def test_verify_rejects_non_downloads(svc):
+    """Only downloads may be verified."""
+    result = svc.verify_download({"download_id": 99999})
+
+    assert result.get("error") is not None
+    assert result["error"]["code"] == 404
+    assert "not found" in result["error"]["message"].lower()
+
+
+# ---------------------------------------------------------------------------
+# 9. Correct persistence of verification state.
+# ---------------------------------------------------------------------------
+def test_verification_state_persisted(svc):
+    payload = b"persisted-verification"
+    _make_download(svc, "persist.bin", payload, status=DownloadStatus.FAILED)
+
+    svc.verify_download({"download_id": 1})
+
+    reloaded = svc.database.get_download(1)
+    assert reloaded.status == DownloadStatus.VERIFIED
+    assert reloaded.verified_at is not None
+    assert reloaded.sha256 == _sha(payload)
+    assert reloaded.actual_size == len(payload)
+    assert reloaded.downloaded_bytes == len(payload)
+    assert reloaded.error is None
+
+
+def test_expected_sha256_persisted(svc):
+    payload = b"content-with-persisted-expected"
+    expected = _sha(payload)
+    _make_download(svc, "persist_expected.bin", payload, expected_sha256=expected)
+
+    svc.verify_download({"download_id": 1})
+
+    reloaded = svc.database.get_download(1)
+    assert reloaded.expected_sha256 == expected
+    assert reloaded.status == DownloadStatus.VERIFIED
+
+
+def test_download_failure_reason_preserved(svc):
+    """Verification results must not clobber the original download failure."""
+    payload = b"preserve-original-failure"
+    _make_download(
+        svc,
+        "preserve.bin",
+        payload,
+        status=DownloadStatus.FAILED,
+        error="original download collision",
+    )
+
+    svc.verify_download({"download_id": 1})
+
+    reloaded = svc.database.get_download(1)
+    # The download failed but the file was verified, so the original error
+    # remains recorded separately from the verification result.
+    assert reloaded.error == "original download collision"
+
+
+# ---------------------------------------------------------------------------
+# 10. Consistent list and info output after verification.
+# ---------------------------------------------------------------------------
+def test_list_and_info_consistent_after_verification(svc):
+    payload = b"consistent-output"
+    _make_download(svc, "consistent.bin", payload, status=DownloadStatus.FAILED)
+
+    svc.verify_download({"download_id": 1})
+
+    listing = svc.list_downloads({})
+    info = svc.get_download({"download_id": 1})
+
+    listed = next(d for d in listing["downloads"] if d["id"] == 1)
+    detailed = info["download"]
+
+    assert listed["status"] == "verified"
+    assert detailed["status"] == "verified"
+    assert listed["status"] == detailed["status"]
+    assert listed["sha256"] == detailed["sha256"] == _sha(payload)
+    assert listed["actual_size"] == detailed["actual_size"] == len(payload)
+    # Verified downloads report their size, not zero bytes.
+    assert listed["downloaded_bytes"] == len(payload)
+    assert detailed["downloaded_bytes"] == len(payload)
+    # Integrity field is populated.
+    assert listed["verified_at"]
+    assert detailed["verified_at"]
+
+
+# ---------------------------------------------------------------------------
+# 11. Repeated verification requests.
+# ---------------------------------------------------------------------------
+def test_repeated_verification_requests(svc):
+    payload = b"repeatable-content"
+    _make_download(svc, "repeat.bin", payload, status=DownloadStatus.FAILED)
+
+    first = svc.verify_download({"download_id": 1})
+    assert first.get("verified") is True
+    first_verified_at = first["verified_at"]
+    first_sha = first["sha256"]
+
+    # Re-verifying an already verified file should succeed again and be
+    # idempotent (the stored verified_at should not change).
+    second = svc.verify_download({"download_id": 1})
+    assert second.get("verified") is True
+    assert second["verified_at"] == first_verified_at
+    assert second["sha256"] == first_sha
+
+    reloaded = svc.database.get_download(1)
+    assert reloaded.status == DownloadStatus.VERIFIED
+    assert reloaded.verified_at == first_verified_at
+
+
+# ---------------------------------------------------------------------------
+# 12. Existing destination files remain untouched.
+# ---------------------------------------------------------------------------
+def test_destination_file_untouched(svc):
+    payload = b"pre-existing-content-bytes-not-touched"
+    _make_download(svc, "untouched.bin", payload, status=DownloadStatus.FAILED)
+
+    # Snapshot file bytes and mtime to prove we never write to the destination.
+    target = svc.database.db_path.parent / "untouched.bin"
+    before_bytes = target.read_bytes()
+    before_stat = target.stat()
+
+    svc.verify_download({"download_id": 1})
+
+    after_bytes = target.read_bytes()
+    after_stat = target.stat()
+
+    # File content is identical (not overwritten/truncated/deleted).
+    assert after_bytes == before_bytes == payload
+    assert target.exists()
+    # We must not have truncated the file to zero bytes.
+    assert after_stat.st_size == before_stat.st_size
+    assert after_stat.st_size == len(payload)
+
+
+def test_destination_file_untouched_on_failure(svc):
+    """A failing verification must not touch the existing file either."""
+    payload = b"untouched-on-failure"
+    _make_download(svc, "onfail.bin", payload, status=DownloadStatus.FAILED)
+
+    target = svc.database.db_path.parent / "onfail.bin"
+    before_bytes = target.read_bytes()
+    before_stat = target.stat()
+
+    # Wrong expected checksum fails verification.
+    svc.verify_download(
+        {"download_id": 1, "expected_sha256": "0" * 64}
+    )
+
+    after_bytes = target.read_bytes()
+    after_stat = target.stat()
+
+    assert after_bytes == before_bytes == payload
+    assert after_stat.st_size == before_stat.st_size
+
+
+def test_destination_file_untouched_on_empty(svc):
+    """An empty destination must not be created or truncated by verification."""
+    _make_download(svc, "empty_untouched.bin", b"", status=DownloadStatus.FAILED)
+
+    target = svc.database.db_path.parent / "empty_untouched.bin"
+    before_stat = target.stat()
+
+    svc.verify_download({"download_id": 1})
+
+    assert target.stat().st_size == before_stat.st_size == 0
+
+
+def test_no_unintended_files_created(svc):
+    """Verification must not create sibling files beyond infrastructure."""
+    _make_download(svc, "no_siblings.bin", b"content", status=DownloadStatus.FAILED)
+
+    parent = svc.database.db_path.parent
+    before = {p.name for p in parent.iterdir()}
+
+    svc.verify_download({"download_id": 1})
+
+    after = {p.name for p in parent.iterdir()}
+    # The only new file that may appear is the database coordination lock
+    # (``forgedl-db.lock``) that the service creates when it writes state.
+    # Every other directory entry must have already been present.
+    allowed_new = {"forgedl-db.lock"}
+    new_files = after - before
+    assert new_files <= allowed_new

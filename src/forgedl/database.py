@@ -9,7 +9,7 @@ from .models import Chunk, ChunkStatus, Download, DownloadStatus
 class DownloadDatabase:
     """Manage persistent download records using SQLite."""
 
-    SCHEMA_VERSION = 1
+    SCHEMA_VERSION = 2
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = Path(db_path)
@@ -72,7 +72,14 @@ class DownloadDatabase:
                 etag TEXT,
                 last_modified TEXT,
                 created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL
+                updated_at INTEGER NOT NULL,
+                -- Verification fields
+                actual_size INTEGER,
+                verified_size INTEGER,
+                sha256 TEXT,
+                expected_sha256 TEXT,
+                verified_at INTEGER,
+                verification_error TEXT
             )
             """
         )
@@ -102,6 +109,28 @@ class DownloadDatabase:
         # Migrate from version 0 to version 1
         if current_version == 0:
             connection.execute("PRAGMA user_version = 1")
+
+        # Migrate from version 1 to version 2 (add verification fields)
+        if current_version == 1:
+            # Add verification fields to downloads table (only if they don't exist)
+            # Check if columns exist before adding
+            cursor = connection.execute("PRAGMA table_info(downloads)")
+            columns = [row[1] for row in cursor.fetchall()]
+
+            if "actual_size" not in columns:
+                connection.execute("ALTER TABLE downloads ADD COLUMN actual_size INTEGER")
+            if "verified_size" not in columns:
+                connection.execute("ALTER TABLE downloads ADD COLUMN verified_size INTEGER")
+            if "sha256" not in columns:
+                connection.execute("ALTER TABLE downloads ADD COLUMN sha256 TEXT")
+            if "expected_sha256" not in columns:
+                connection.execute("ALTER TABLE downloads ADD COLUMN expected_sha256 TEXT")
+            if "verified_at" not in columns:
+                connection.execute("ALTER TABLE downloads ADD COLUMN verified_at INTEGER")
+            if "verification_error" not in columns:
+                connection.execute("ALTER TABLE downloads ADD COLUMN verification_error TEXT")
+
+            connection.execute("PRAGMA user_version = 2")
 
         connection.commit()
 
@@ -157,6 +186,12 @@ class DownloadDatabase:
             created_at=row["created_at"],
             updated_at=row["updated_at"],
             chunks=chunks if chunks is not None else [],
+            actual_size=row["actual_size"] if "actual_size" in row.keys() and row["actual_size"] else None,
+            verified_size=row["verified_size"] if "verified_size" in row.keys() and row["verified_size"] else None,
+            sha256=row["sha256"] if "sha256" in row.keys() else None,
+            expected_sha256=row["expected_sha256"] if "expected_sha256" in row.keys() else None,
+            verified_at=row["verified_at"] if "verified_at" in row.keys() and row["verified_at"] else None,
+            verification_error=row["verification_error"] if "verification_error" in row.keys() else None,
         )
 
     def add_download(self, download: Download) -> int:
@@ -170,9 +205,10 @@ class DownloadDatabase:
                 """
                 INSERT INTO downloads (
                     id, url, output_path, total_bytes, downloaded_bytes,
-                    status, error, etag, last_modified, created_at, updated_at
+                    status, error, etag, last_modified, created_at, updated_at,
+                    actual_size, verified_size, sha256, expected_sha256, verified_at, verification_error
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     download.id,
@@ -186,6 +222,12 @@ class DownloadDatabase:
                     download.last_modified,
                     download.created_at,
                     download.updated_at,
+                    download.actual_size,
+                    download.verified_size,
+                    download.sha256,
+                    download.expected_sha256,
+                    download.verified_at,
+                    download.verification_error,
                 ),
             )
 
@@ -227,7 +269,7 @@ class DownloadDatabase:
 
         # Get chunks for this download
         chunk_rows = connection.execute(
-            "SELECT * FROM chunks WHERE download_id = ?",
+            "SELECT * FROM chunks WHERE download_id = ? ORDER BY id",
             (download_id,),
         ).fetchall()
 
@@ -254,7 +296,8 @@ class DownloadDatabase:
         # Build parameterized query for chunks
         placeholders = ",".join("?" * len(download_ids))
         chunk_rows = connection.execute(
-            f"SELECT * FROM chunks WHERE download_id IN ({placeholders})",
+            f"SELECT * FROM chunks WHERE download_id IN ({placeholders}) "
+            "ORDER BY download_id, id",
             download_ids,
         ).fetchall()
 
@@ -271,6 +314,42 @@ class DownloadDatabase:
             self._row_to_download(row, chunks_by_download.get(row["id"], []))
             for row in rows
         ]
+
+    def find_resumable_download(
+        self,
+        url: str,
+        output_path: Path,
+    ) -> Download | None:
+        """Return the newest unfinished download for a URL and destination.
+
+        Completed downloads are never returned, so re-running a finished
+        download still triggers the "file already exists" protection.
+        """
+        connection = self._get_connection()
+
+        statuses = (
+            DownloadStatus.PENDING.value,
+            DownloadStatus.DOWNLOADING.value,
+            DownloadStatus.VERIFYING.value,
+            DownloadStatus.PAUSED.value,
+            DownloadStatus.FAILED.value,
+        )
+        placeholders = ",".join("?" * len(statuses))
+
+        row = connection.execute(
+            f"""
+            SELECT id FROM downloads
+            WHERE url = ? AND output_path = ? AND status IN ({placeholders})
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (url, str(output_path), *statuses),
+        ).fetchone()
+
+        if row is None:
+            return None
+
+        return self.get_download(row["id"])
 
     def update_download(self, download: Download) -> None:
         """Update an existing download record and synchronize its chunks atomically."""
@@ -292,7 +371,13 @@ class DownloadDatabase:
                     etag = ?,
                     last_modified = ?,
                     created_at = ?,
-                    updated_at = ?
+                    updated_at = ?,
+                    actual_size = ?,
+                    verified_size = ?,
+                    sha256 = ?,
+                    expected_sha256 = ?,
+                    verified_at = ?,
+                    verification_error = ?
                 WHERE id = ?
                 """,
                 (
@@ -306,6 +391,12 @@ class DownloadDatabase:
                     download.last_modified,
                     download.created_at,
                     download.updated_at,
+                    download.actual_size,
+                    download.verified_size,
+                    download.sha256,
+                    download.expected_sha256,
+                    download.verified_at,
+                    download.verification_error,
                     download.id,
                 ),
             )
@@ -342,12 +433,63 @@ class DownloadDatabase:
             connection.rollback()
             raise
 
+    def delete_downloads(self, download_ids: list[int]) -> int:
+        """Delete downloads and their chunk records; return the count removed."""
+        connection = self._get_connection()
+        ids = list(download_ids)
+        deleted = 0
+
+        try:
+            connection.execute("BEGIN TRANSACTION")
+
+            for start in range(0, len(ids), 500):
+                batch = ids[start:start + 500]
+                placeholders = ",".join("?" * len(batch))
+
+                cursor = connection.execute(
+                    f"DELETE FROM downloads WHERE id IN ({placeholders})",
+                    batch,
+                )
+                deleted += cursor.rowcount
+
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+
+        return deleted
+
+    def compact(self) -> tuple[int, int]:
+        """Flush the write-ahead log and shrink the file.
+
+        Returns the total on-disk size (database, WAL and shared-memory
+        files) before and after.
+        """
+        connection = self._get_connection()
+
+        def on_disk_size() -> int:
+            total = 0
+            for suffix in ("", "-wal", "-shm"):
+                path = Path(str(self.db_path) + suffix)
+                if path.exists():
+                    total += path.stat().st_size
+            return total
+
+        connection.commit()
+        before = on_disk_size()
+
+        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        connection.execute("VACUUM")
+        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+        return before, on_disk_size()
+
     def get_chunks(self, download_id: int) -> list[Chunk]:
         """Retrieve all chunks for a specific download."""
         connection = self._get_connection()
 
         rows = connection.execute(
-            "SELECT * FROM chunks WHERE download_id = ?",
+            "SELECT * FROM chunks WHERE download_id = ? ORDER BY id",
             (download_id,),
         ).fetchall()
 
@@ -515,7 +657,8 @@ class DownloadDatabase:
                 return []
 
             chunk_rows = connection.execute(
-                f"SELECT * FROM chunks WHERE download_id IN ({placeholders})",
+                f"SELECT * FROM chunks WHERE download_id IN ({placeholders}) "
+            "ORDER BY download_id, id",
                 download_ids,
             ).fetchall()
 

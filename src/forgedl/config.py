@@ -106,9 +106,9 @@ class ConfigManager:
             "max_redirects": config.max_redirects,
         }
 
-        # TOML has no native null value.
-        if config.bandwidth_limit is not None:
-            config_data["bandwidth_limit"] = config.bandwidth_limit
+        # Always include bandwidth_limit (even when None for clarity)
+        # Store as null or the actual value
+        config_data["bandwidth_limit"] = config.bandwidth_limit
 
         with self.config_file.open("w", encoding="utf-8") as file:
             toml.dump(config_data, file)

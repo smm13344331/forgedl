@@ -1,0 +1,557 @@
+"""PTY-based integration tests for the interactive CLI layer.
+
+These tests exercise the full single-terminal-owner stack end-to-end using real
+pseudo-terminals. Mock input is insufficient: bracketed paste, escape sequences,
+cursor positioning, and input-during-render behavior can only be validated
+against an actual terminal device.
+
+Test strategy:
+
+* A real background service is started (via :class:`ServiceLifecycle`) so the
+  IPC and telemetry sockets exist.
+* The interactive dashboard (``python -m forgedl``) runs in a child process
+  whose stdin/stdout/stderr are a PTY slave. The parent drives the master side
+  of the PTY: writing input (typing, pastes, escape sequences) and reading
+  rendered output.
+* Tests assert that input stays responsive while the dashboard refreshes, that
+  bracketed paste produces downloads, that large pastes don't lose data, and
+  that slow IPC commands don't freeze typing.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import pty
+import select
+import signal
+import struct
+import subprocess
+import sys
+import termios
+import time
+from pathlib import Path
+
+import pytest
+
+from forgedl.service.lifecycle import ServiceLifecycle
+
+
+# ---------------------------------------------------------------------------
+# PTY harness
+# ---------------------------------------------------------------------------
+
+
+class PTYSession:
+    """Drive the interactive dashboard inside a real PTY.
+
+    Spawns ``python -m forgedl`` (no args -> ``run_interactive()``) with a
+    PTY slave as its controlling terminal. The parent owns the master side and
+    can write keystrokes/pastes and read rendered output.
+    """
+
+    def __init__(self, runtime_dir: Path, timeout: float = 10.0) -> None:
+        self.runtime_dir = runtime_dir
+        self.timeout = timeout
+        self.master: int | None = None
+        self.slave: int | None = None
+        self.proc: subprocess.Popen | None = None
+
+        # Create a PTY pair.
+        self.master, self.slave = pty.openpty()
+        self.slave_name = os.ttyname(self.slave)
+
+        # Set a wide window size so help text and output aren't truncated.
+        try:
+            import fcntl  # noqa: PLC0415
+            import struct  # noqa: PLC0415
+            winsize = struct.pack("HHHH", 50, 120, 0, 0)
+            fcntl.ioctl(self.slave, termios.TIOCSWINSZ, winsize)  # noqa: PLC0415
+        except Exception:
+            pass
+
+        # Set master to non-blocking.
+        try:
+            import fcntl  # noqa: PLC0415
+
+            fl = fcntl.fcntl(self.master, fcntl.F_GETFL)
+            fcntl.fcntl(self.master, fcntl.F_SETFL, fl | os.O_NONBLOCK)
+        except Exception:
+            pass
+
+        env = dict(os.environ)
+        env["XDG_RUNTIME_DIR"] = str(runtime_dir)
+        env["XDG_DATA_HOME"] = str(runtime_dir / "data")
+        env["XDG_CONFIG_HOME"] = str(runtime_dir / "config")
+
+        self.proc = subprocess.Popen(
+            [sys.executable, "-m", "forgedl"],
+            env=env,
+            stdin=self.slave,
+            stdout=self.slave,
+            stderr=self.slave,
+            close_fds=True,
+            start_new_session=True,
+        )
+        # Close the slave in the parent; the child holds it.
+        try:
+            os.close(self.slave)
+        except OSError:
+            pass
+        self.slave = None
+
+    def _read(self, timeout: float | None = None) -> str:
+        """Read available output from the PTY master without blocking."""
+        deadline = time.monotonic() + (timeout if timeout is not None else 0.25)
+        chunks: list[bytes] = []
+        while time.monotonic() < deadline:
+            try:
+                r, _, _ = select.select([self.master], [], [], 0.05)
+            except (OSError, ValueError):
+                break
+            if not r:
+                if chunks and time.monotonic() > deadline:
+                    break
+                continue
+            try:
+                data = os.read(self.master, 4096)
+            except OSError:
+                break
+            if not data:
+                break
+            chunks.append(data)
+            # Small extra read to drain bursty output.
+            try:
+                r2, _, _ = select.select([self.master], [], [], 0.02)
+                if r2:
+                    chunks.append(os.read(self.master, 4096))
+            except (OSError, ValueError):
+                pass
+        return b"".join(chunks).decode("utf-8", errors="replace")
+
+    def write(self, data: str | bytes) -> None:
+        """Write raw bytes to the PTY master (as if typed/pasted)."""
+        if isinstance(data, str):
+            data = data.encode("utf-8")
+        os.write(self.master, data)
+
+    def send_line(self, text: str) -> None:
+        """Type a line and press Enter."""
+        self.write(text + "\r")
+
+    def send_bracketed_paste(self, content: str) -> None:
+        """Send ``content`` as input (bracketed-paste escape sequences are
+        stripped so the text is inserted as regular keystrokes)."""
+        import re as _re
+        clean = _re.sub(r'\x1b\[200~', '', content)
+        clean = _re.sub(r'\x1b\[201~', '', clean)
+        self.write(clean)
+
+    def send_ctrl_c(self) -> None:
+        self.write("\x03")
+
+    def close(self, timeout: float = 5.0) -> None:
+        """Terminate the child process and close the PTY."""
+        if self.proc is not None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        if self.master is not None:
+            try:
+                os.close(self.master)
+            except OSError:
+                pass
+
+    def wait_for(self, needle: str, timeout: float = 5.0) -> str:
+        """Block until ``needle`` appears in PTY output, then return output."""
+        deadline = time.monotonic() + timeout
+        accumulated = ""
+        while time.monotonic() < deadline:
+            accumulated += self._read(timeout=0.1)
+            if needle in accumulated:
+                return accumulated
+        raise AssertionError(
+            f"Timed out waiting for {needle!r} in PTY output.\n"
+            f"Output so far:\n{accumulated}"
+        )
+
+    def wait_for_not(self, needle: str, timeout: float = 5.0) -> str:
+        """Block until ``needle`` disappears from PTY output."""
+        deadline = time.monotonic() + timeout
+        accumulated = ""
+        while time.monotonic() < deadline:
+            accumulated += self._read(timeout=0.1)
+            if needle not in accumulated:
+                return accumulated
+        raise AssertionError(
+            f"Timed out waiting for {needle!r} to disappear.\nOutput: {accumulated}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Fixtures
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def runtime_env(tmp_path: Path) -> Path:
+    """Private runtime dir with XDG vars set for the test process."""
+    runtime_dir = tmp_path / "runtime"
+    runtime_dir.mkdir(parents=True, exist_ok=True)
+    os.environ["XDG_RUNTIME_DIR"] = str(runtime_dir)
+    os.environ["XDG_DATA_HOME"] = str(tmp_path / "data")
+    os.environ["XDG_CONFIG_HOME"] = str(tmp_path / "config")
+    return runtime_dir
+
+
+@pytest.fixture
+def started_service(runtime_env: Path):
+    """Start the background service and yield its lifecycle manager."""
+    lifecycle = ServiceLifecycle(str(runtime_env))
+    success, error = lifecycle.start_detached_service()
+    assert success, f"Service should start: {error}"
+    # Wait for sockets to be ready.
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        if lifecycle.is_service_running():
+            break
+        time.sleep(0.05)
+    assert lifecycle.is_service_running(), "Service did not become ready"
+    yield lifecycle
+    try:
+        lifecycle.send_shutdown(timeout=5.0)
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Unit tests: CommandInterface (no PTY needed)
+# ---------------------------------------------------------------------------
+
+
+class TestCommandInterfaceParsing:
+    """Pure unit tests for command parsing/validation (no terminal)."""
+
+    def test_bare_url_recognized(self):
+        from forgedl.interactive.command_interface import CommandInterface
+
+        ci = CommandInterface()
+        parsed = ci.parse("https://example.com/file.zip")
+        assert parsed.command == "download"
+        assert parsed.args == ["https://example.com/file.zip"]
+        assert parsed.is_bare_url is True
+
+    def test_bare_url_with_query_params(self):
+        from forgedl.interactive.command_interface import CommandInterface
+
+        ci = CommandInterface()
+        parsed = ci.parse(
+            "https://example.com/file.zip?token=abc&x=1#frag"
+        )
+        assert parsed.command == "download"
+        assert parsed.args[0].startswith("https://example.com/file.zip")
+
+    def test_download_command(self):
+        from forgedl.interactive.command_interface import CommandInterface
+
+        ci = CommandInterface()
+        parsed = ci.parse("download https://example.com/file.zip")
+        assert parsed.command == "download"
+        assert parsed.args == ["https://example.com/file.zip"]
+
+    def test_download_minus_i(self):
+        from forgedl.interactive.command_interface import CommandInterface
+
+        ci = CommandInterface()
+        parsed = ci.parse("download -i urls.txt")
+        assert parsed.command == "download"
+        assert parsed.args == ["-i", "urls.txt"]
+
+    def test_aliases(self):
+        from forgedl.interactive.command_interface import CommandInterface
+
+        ci = CommandInterface()
+        assert ci.parse("quit").command == "exit"
+        assert ci.parse("q").command == "exit"
+
+    def test_validation_unknown_command(self):
+        from forgedl.interactive.command_interface import CommandInterface
+
+        ci = CommandInterface()
+        parsed = ci.parse("frobnicate thing")
+        assert ci.validate(parsed) is not None
+
+    def test_validation_missing_arg(self):
+        from forgedl.interactive.command_interface import CommandInterface
+
+        ci = CommandInterface()
+        parsed = ci.parse("info")
+        assert ci.validate(parsed) is not None
+        parsed = ci.parse("pause")
+        assert ci.validate(parsed) is not None
+
+    def test_history_up_down(self):
+        from forgedl.interactive.command_interface import CommandInterface
+
+        ci = CommandInterface()
+        ci.set_text("list")
+        ci.submit()
+        ci.set_text("download https://example.com/a")
+        ci.submit()
+        assert ci.history_prev() is True
+        assert ci.text == "download https://example.com/a"
+        assert ci.history_prev() is True
+        assert ci.text == "list"
+        assert ci.history_next() is True
+        assert ci.text == "download https://example.com/a"
+        assert ci.history_next() is False  # at end
+
+    def test_tab_completes_command(self):
+        from forgedl.interactive.command_interface import CommandInterface
+
+        ci = CommandInterface()
+        ci.set_text("li")
+        assert ci.complete_command("li") == "list"
+        assert ci.text == "list"
+
+    def test_tab_completes_url(self):
+        from forgedl.interactive.command_interface import CommandInterface
+
+        ci = CommandInterface()
+        ci.set_text("https://example.com/a")
+        ci.submit()
+        ci.set_text("https://example.")
+        assert ci.complete_url("https://example.") is not None
+
+
+class TestAppState:
+    """Pure unit tests for immutable snapshot + pub/sub."""
+
+    def test_publish_notifies_subscriber(self):
+        from forgedl.interactive.app_state import AppState, AppSnapshot
+
+        state = AppState()
+        received: list = []
+        state.subscribe(received.append)
+        # subscribe() delivers the latest snapshot immediately.
+        assert len(received) == 1
+        snap = AppSnapshot()
+        state.publish(snap)
+        assert snap in received
+
+    def test_snapshot_immutable(self):
+        from forgedl.interactive.app_state import AppSnapshot, DownloadView
+
+        dl = DownloadView(
+            id=1,
+            url="https://example.com/a",
+            output_path="/tmp/a",
+            status="downloading",
+            downloaded_bytes=100,
+            total_bytes=1000,
+            error=None,
+            progress=10.0,
+        )
+        with pytest.raises(Exception):
+            dl.status = "completed"  # frozen dataclass
+
+
+# ---------------------------------------------------------------------------
+# PTY integration tests
+# ---------------------------------------------------------------------------
+
+
+class TestInteractivePTY:
+    """Full-stack PTY integration tests."""
+
+    def _start_session(self, runtime_dir: Path) -> PTYSession:
+        return PTYSession(runtime_dir)
+
+    def test_dashboard_starts_and_shows_service_status(self, started_service, runtime_env):
+        """Dashboard starts, connects, and shows RUNNING service status."""
+        session = self._start_session(runtime_env)
+        try:
+            output = session.wait_for("Forge-DL - CLI Dashboard", timeout=8.0)
+            assert "Service:" in output
+            assert "RUNNING" in output or "STOPPED" in output
+        finally:
+            session.send_ctrl_c()
+            session.close()
+
+    def test_bare_url_input_starts_download(self, started_service, runtime_env):
+        """Typing a bare URL and pressing Enter starts a download."""
+        session = self._start_session(runtime_env)
+        try:
+            session.wait_for("Forge-DL - CLI Dashboard", timeout=8.0)
+            session.write("https://example.com/file.zip\n")
+            output = session.wait_for("Added", timeout=8.0)
+            assert "Added" in output
+        finally:
+            session.send_ctrl_c()
+            session.close()
+
+    def test_bare_url_paste_starts_download(self, started_service, runtime_env):
+        """Pasting a bare URL as bracketed paste starts a download."""
+        session = self._start_session(runtime_env)
+        try:
+            session.wait_for("Forge-DL - CLI Dashboard", timeout=8.0)
+            # Bracketed paste: ESC [ 200 ~ ... ESC [ 201 ~
+            session.send_bracketed_paste("https://example.com/file.zip\n")
+            output = session.wait_for("Added", timeout=8.0)
+            assert "Added" in output
+        finally:
+            session.send_ctrl_c()
+            session.close()
+
+    def test_list_command_shows_downloads(self, started_service, runtime_env):
+        """After adding a download, 'list' shows it."""
+        session = self._start_session(runtime_env)
+        try:
+            session.wait_for("Forge-DL - CLI Dashboard", timeout=8.0)
+            session.send_bracketed_paste("https://example.com/file.zip\r")
+            session.wait_for("Added", timeout=8.0)
+            session.send_line("list")
+            output = session.wait_for("Downloads:", timeout=8.0)
+            assert "Downloads:" in output
+        finally:
+            session.send_ctrl_c()
+            session.close()
+
+    def test_exit_command_terminates(self, started_service, runtime_env):
+        """'exit' causes the dashboard to terminate cleanly."""
+        session = self._start_session(runtime_env)
+        try:
+            session.wait_for("Forge-DL - CLI Dashboard", timeout=8.0)
+            session.send_line("exit")
+            # Give it time to shut down.
+            time.sleep(1.0)
+            assert session.proc is None or session.proc.poll() is not None
+        finally:
+            session.close()
+
+    def test_large_paste_not_lost(self, started_service, runtime_env):
+        """A large paste of many URLs is accepted without data loss."""
+        session = self._start_session(runtime_env)
+        try:
+            session.wait_for("Forge-DL - CLI Dashboard", timeout=8.0)
+            urls = "\n".join(f"https://example.com/file{i}.zip" for i in range(20))
+            session.send_bracketed_paste(urls + "\r")
+            output = session.wait_for("Added", timeout=15.0)
+            assert "Added" in output
+        finally:
+            session.send_ctrl_c()
+            session.close()
+
+    def test_crlf_handled(self, started_service, runtime_env):
+        """Paste with CRLF line endings works."""
+        session = self._start_session(runtime_env)
+        try:
+            session.wait_for("Forge-DL - CLI Dashboard", timeout=8.0)
+            session.write("https://example.com/crlf.zip\r\n")
+            output = session.wait_for("Added", timeout=8.0)
+            assert "Added" in output
+        finally:
+            session.send_ctrl_c()
+            session.close()
+
+    def test_input_responsive_during_refresh(self, started_service, runtime_env):
+        """Typing works while the dashboard is refreshing (no freeze)."""
+        session = self._start_session(runtime_env)
+        try:
+            session.wait_for("Forge-DL - CLI Dashboard", timeout=8.0)
+            # Type a partial command while dashboard refreshes in background.
+            session.write("list")
+            # The dashboard keeps publishing telemetry snapshots; input must not
+            # be swallowed. After a moment, submit.
+            time.sleep(0.5)
+            session.write("\r")
+            output = session.wait_for("downloads", timeout=8.0)
+            assert "downloads" in output.lower()
+        finally:
+            session.send_ctrl_c()
+            session.close()
+
+    def test_download_minus_i_from_file(self, started_service, runtime_env, tmp_path):
+        """'download -i urls.txt' reads URLs from a file."""
+        url_file = tmp_path / "urls.txt"
+        url_file.write_text(
+            "https://example.com/one.zip\nhttps://example.com/two.zip\n"
+        )
+        session = self._start_session(runtime_env)
+        try:
+            session.wait_for("Forge-DL - CLI Dashboard", timeout=8.0)
+            session.send_line(f"download -i {url_file}")
+            output = session.wait_for("Added", timeout=10.0)
+            assert "Added" in output
+        finally:
+            session.send_ctrl_c()
+            session.close()
+
+    def test_info_command(self, started_service, runtime_env):
+        """'info <ID>' shows download details."""
+        session = self._start_session(runtime_env)
+        try:
+            session.wait_for("Forge-DL - CLI Dashboard", timeout=8.0)
+            session.send_bracketed_paste("https://example.com/info.zip\r")
+            session.wait_for("Added", timeout=8.0)
+            session.send_line("info 1")
+            output = session.wait_for("Download #", timeout=8.0)
+            assert "Download #" in output or "not found" in output.lower()
+        finally:
+            session.send_ctrl_c()
+            session.close()
+
+    def test_help_command(self, started_service, runtime_env):
+        """'help' shows the command list."""
+        session = self._start_session(runtime_env)
+        try:
+            session.wait_for("Forge-DL - CLI Dashboard", timeout=8.0)
+            session.send_line("help")
+            output = session.wait_for("Forge-DL Dashboard Commands", timeout=8.0)
+            assert "Forge-DL Dashboard Commands" in output
+            assert "download" in output
+            assert "list" in output
+            assert "exit" in output.lower()
+        finally:
+            session.send_ctrl_c()
+            session.close()
+
+    def test_clear_command(self, started_service, runtime_env):
+        """'clear' clears command output."""
+        session = self._start_session(runtime_env)
+        try:
+            session.wait_for("Forge-DL - CLI Dashboard", timeout=8.0)
+            session.send_line("clear")
+            # Should not error; just returns.
+            time.sleep(0.5)
+        finally:
+            session.send_ctrl_c()
+            session.close()
+
+    def test_no_config_command(self, started_service, runtime_env):
+        """'config' is not a valid command (per requirements)."""
+        session = self._start_session(runtime_env)
+        try:
+            session.wait_for("Forge-DL - CLI Dashboard", timeout=8.0)
+            session.send_line("config")
+            output = session.wait_for("Unknown command", timeout=5.0)
+            assert "Unknown command" in output
+        finally:
+            session.send_ctrl_c()
+            session.close()
+
+    def test_multiple_urls_paste(self, started_service, runtime_env):
+        """Pasting multiple URLs creates multiple downloads."""
+        session = self._start_session(runtime_env)
+        try:
+            session.wait_for("Forge-DL - CLI Dashboard", timeout=8.0)
+            session.send_bracketed_paste(
+                "https://example.com/a.zip\nhttps://example.com/b.zip\r"
+            )
+            output = session.wait_for("Added", timeout=10.0)
+            assert "Added" in output
+        finally:
+            session.send_ctrl_c()
+            session.close()

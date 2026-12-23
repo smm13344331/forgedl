@@ -9,13 +9,14 @@ version = "0.1.0"
 description = "A simple and reliable command-line download manager for Linux"
 readme = "README.md"
 requires-python = ">=3.10"
-license = "MIT"
+license = "Apache-2.0"
 
 dependencies = [
     "typer>=0.12",
     "rich>=13.0",
     "toml>=0.10",
     "aiohttp>=3.9",
+    "prompt_toolkit>=3.0",
 ]
 
 [project.optional-dependencies]
@@ -26,7 +27,7 @@ dev = [
 ]
 
 [project.scripts]
-forgedl = "forgedl.cli:app"
+forgedl = "forgedl.__main__:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -35,6 +36,7 @@ where = ["src"]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 
 [tool.ruff]
 line-length = 88

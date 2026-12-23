@@ -183,6 +183,13 @@ class Download:
     chunks: list[Chunk] = field(default_factory=list)
     created_at: int = field(default_factory=lambda: int(time.time()))
     updated_at: int = field(default_factory=lambda: int(time.time()))
+    # Verification fields
+    actual_size: int | None = None
+    verified_size: int | None = None
+    sha256: str | None = None
+    expected_sha256: str | None = None
+    verified_at: int | None = None
+    verification_error: str | None = None
 
     def __post_init__(self) -> None:
         self.output_path = Path(self.output_path)
