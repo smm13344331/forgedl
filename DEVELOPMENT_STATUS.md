@@ -259,6 +259,18 @@
   selection; the CLI's exit code and message and the app's message, the issue's
   case among them)
 
+### ✅ COMPLETED - The App's Bar and Speed (#16)
+- A row of the interactive app drew its filled cells and then a full 20 blank
+  ones, so the bar was 40 cells and only half full at 100%. It is 20 cells in
+  all: the filled ones are the percentage's share of 20, rounded down (none at
+  0%, 10 at 50%, all 20 at 100.0%), and the rest are blank. The bar is drawn from
+  the percentage as shown, so a row that shows 100.0% has a full bar
+- Only a downloading download shows a speed; a pending, verifying, verified,
+  completed, paused, failed or cancelled one shows none, whatever speed the
+  service last sent
+- Tests: `tests/test_dashboard_row.py` (rows at 0, 50 and 100%, rounding down, and
+  a row in each of the eight states with a speed above zero)
+
 ### ⚠️ PENDING - Verification
 - Chunk verification methods implemented
 - State transition infrastructure available

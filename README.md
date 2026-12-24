@@ -39,7 +39,8 @@ Running `forgedl` without arguments launches an interactive CLI dashboard that:
 - Allows download management through typed commands; each command's answer shows
   when it comes, and typing and the display go on while a command waits for the
   service
-- Shows download status, progress, and speed
+- Shows each download's status, a 20-cell progress bar and its percentage, and,
+  while it is downloading, its speed
 - Shows when the service is gone (`DISCONNECTED`), reconnects by itself when it
   is back, and rebuilds the list from the service's new snapshot
 
