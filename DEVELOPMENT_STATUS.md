@@ -16,8 +16,6 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
 - The expected failure is `test_successful_assembly_removes_temp_storage_variant1` in
   `tests/test_downloader.py`: a copy of another test that fails, marked `xfail`
   (strict). Its reason names #19, which closed with it still failing.
-- `test_a_change_reaches_the_client_within_250_ms` is flaky on shared CI runners
-  (#52).
 - ruff passes on the whole tree, with the rules pinned in `pyproject.toml`.
 
 ## What works
@@ -156,7 +154,6 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
 | #45 | `pause --all` skips every running download and pauses none. |
 | #48 | The interactive app drops text in square brackets: its `list` shows no status, and a file name or error text loses its `[..]` parts. |
 | #50 | `flush` and the `--all` commands never ask for confirmation; `flush --all` leaves running downloads without their records. |
-| #52 | `test_a_change_reaches_the_client_within_250_ms` is flaky on shared CI runners. |
 | #53 | The interactive app's `download` without `-o` always fails: the service names the file `.`. |
 
 ### Found while these docs were brought up to the code
