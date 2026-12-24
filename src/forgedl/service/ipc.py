@@ -1,32 +1,38 @@
 """IPC protocol implementation for the Forge-DL service.
 
-Handles Unix domain socket communication between TUI and service.
+Handles Unix domain socket communication between the clients (the interactive
+app and the CLI) and the service. The frame format lives in
+:mod:`forgedl.service.framing`; the client is :mod:`forgedl.service.client`.
 """
 
 import asyncio
 import json
 import os
-import socket
-import struct
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+
+from .framing import (
+    FRAME_HEADER_SIZE,
+    MAX_FRAME_SIZE,
+    FrameError,
+    decode_header,
+    decode_payload,
+    encode_frame,
+    read_frame_async,
+)
 
 # IPC message types
 IPC_TYPE_REQUEST = 1
 IPC_TYPE_RESPONSE = 2
 IPC_TYPE_EVENT = 3
 
-# Maximum frame size (1 MB)
-MAX_FRAME_SIZE = 1048576
-
 # Request timeout defaults
 DEFAULT_TIMEOUT = 30.0
 
-
-class IPCProtocolError(Exception):
-    """Raised when IPC protocol errors occur."""
-    pass
+# Raised when IPC protocol errors occur (a frame too long, cut short or not
+# JSON). One name for the frame code's error, kept for existing callers.
+IPCProtocolError = FrameError
 
 
 @dataclass
@@ -40,7 +46,7 @@ class IPCFrame:
 class IPCProtocol:
     """Handles framing and encoding/decoding of IPC messages."""
 
-    FRAME_HEADER_SIZE = 8  # 4 bytes length + 4 bytes type
+    FRAME_HEADER_SIZE = FRAME_HEADER_SIZE
 
     @staticmethod
     def encode_request(
@@ -58,72 +64,43 @@ class IPCProtocol:
             "method": method,
             "params": params
         }
-        payload = json.dumps(request).encode("utf-8")
+        return encode_frame(IPC_TYPE_REQUEST, request, max_size=MAX_FRAME_SIZE)
 
-        if len(payload) > MAX_FRAME_SIZE:
-            raise ValueError(f"Payload too large: {len(payload)} bytes")
-
-        return (
-            struct.pack(">I", len(payload)) +
-            struct.pack("<I", IPC_TYPE_REQUEST) +
-            payload
-        )
+    @staticmethod
+    def encode_response(response: dict) -> bytes:
+        """Encode a reply (``id``, ``result``, ``error``) into a binary frame."""
+        return encode_frame(IPC_TYPE_RESPONSE, response)
 
     @staticmethod
     def decode_frame(frame: bytes) -> IPCFrame:
         """Decode a binary frame into IPCFrame."""
-        if len(frame) < IPCProtocol.FRAME_HEADER_SIZE:
+        if len(frame) < FRAME_HEADER_SIZE:
             raise IPCProtocolError(
-                f"Frame too short: {len(frame)} bytes, minimum {IPCProtocol.FRAME_HEADER_SIZE}"
+                f"Frame too short: {len(frame)} bytes, minimum {FRAME_HEADER_SIZE}"
             )
 
-        length = struct.unpack(">I", frame[:4])[0]
-        msg_type = struct.unpack("<I", frame[4:8])[0]
+        length, msg_type = decode_header(frame)
 
         if length > MAX_FRAME_SIZE:
             raise IPCProtocolError(f"Length exceeds maximum: {length}")
 
-        total_expected = IPCProtocol.FRAME_HEADER_SIZE + length
+        total_expected = FRAME_HEADER_SIZE + length
 
         if len(frame) < total_expected:
             raise IPCProtocolError(
                 f"Incomplete frame: {len(frame)} bytes, expected {total_expected}"
             )
 
-        payload_bytes = frame[IPCProtocol.FRAME_HEADER_SIZE:total_expected]
-
-        if length == 0:
-            payload = {}
-        else:
-            try:
-                payload = json.loads(payload_bytes.decode("utf-8"))
-            except json.JSONDecodeError as e:
-                raise IPCProtocolError(f"Invalid JSON: {e}") from e
-
+        payload = decode_payload(frame[FRAME_HEADER_SIZE:total_expected])
         return IPCFrame(length=length, msg_type=msg_type, payload=payload)
 
     @staticmethod
     async def read_frame(reader: asyncio.StreamReader) -> IPCFrame:
         """Read and decode a complete frame from stream."""
-        header = await reader.readexactly(IPCProtocol.FRAME_HEADER_SIZE)
-
-        length = struct.unpack(">I", header[:4])[0]
-        msg_type = struct.unpack("<I", header[4:8])[0]
-
-        if length > MAX_FRAME_SIZE:
-            raise IPCProtocolError(f"Length exceeds maximum: {length}")
-
-        if length > 0:
-            payload_bytes = await reader.readexactly(length)
-        else:
-            payload_bytes = b"{}"
-
-        try:
-            payload = json.loads(payload_bytes.decode("utf-8"))
-        except json.JSONDecodeError as e:
-            raise IPCProtocolError(f"Invalid JSON: {e}") from e
-
-        return IPCFrame(length=length, msg_type=msg_type, payload=payload)
+        msg_type, payload = await read_frame_async(reader, max_size=MAX_FRAME_SIZE)
+        return IPCFrame(
+            length=len(payload), msg_type=msg_type, payload=decode_payload(payload)
+        )
 
     @staticmethod
     def encode_event(event: str, data: dict, seq: int | None = None) -> bytes:
@@ -136,115 +113,7 @@ class IPCProtocol:
         message = {"event": event, "data": data}
         if seq is not None:
             message["seq"] = seq
-        payload = json.dumps(message).encode("utf-8")
-
-        return (
-            struct.pack(">I", len(payload)) +
-            struct.pack("<I", IPC_TYPE_EVENT) +
-            payload
-        )
-
-
-class IPCClient:
-    """Client for IPC communication with the service."""
-
-    def __init__(self, socket_path: Path) -> None:
-        self.socket_path = socket_path
-        self._socket: socket.socket | None = None
-        self._connected = False
-
-    def connect(self, timeout: float = 5.0) -> bool:
-        """Connect to the service."""
-        if not self.socket_path.exists():
-            return False
-
-        self._socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self._socket.settimeout(timeout)
-
-        try:
-            self._socket.connect(str(self.socket_path))
-            self._connected = True
-            return True
-        except (ConnectionRefusedError, OSError, FileNotFoundError):
-            self._connected = False
-            self._close_socket()
-            return False
-
-    def _close_socket(self) -> None:
-        """Close the socket."""
-        if self._socket is not None:
-            try:
-                self._socket.close()
-            except OSError:
-                pass
-            self._socket = None
-        self._connected = False
-
-    def send_request(
-        self,
-        method: str,
-        params: dict,
-        timeout: float = DEFAULT_TIMEOUT
-    ) -> tuple[dict | None, str | None]:
-        """Send a request and wait for response."""
-        if not self._connected or self._socket is None:
-            return None, "Not connected"
-
-        try:
-            frame = IPCProtocol.encode_request(method, params)
-            self._socket.sendall(frame)
-
-            header = self._read_exact(IPCProtocol.FRAME_HEADER_SIZE, timeout)
-            if not header:
-                return None, "Connection closed"
-
-            length = struct.unpack(">I", header[:4])[0]
-            msg_type = struct.unpack("<I", header[4:8])[0]
-
-            if msg_type != IPC_TYPE_RESPONSE:
-                return None, f"Unexpected message type: {msg_type}"
-
-            payload = self._read_exact(length, timeout)
-            if payload is None:
-                return None, "Connection closed"
-
-            response = json.loads(payload.decode("utf-8"))
-            return response, None
-
-        except (json.JSONDecodeError, struct.error) as e:
-            return None, str(e)
-        except TimeoutError:
-            return None, "Request timeout"
-        except OSError:
-            self._connected = False
-            return None, "Connection error"
-
-    def _read_exact(self, size: int, timeout: float) -> bytes | None:
-        """Read exactly size bytes from socket."""
-        if self._socket is None:
-            return None
-
-        self._socket.settimeout(timeout)
-        data = b""
-
-        while len(data) < size:
-            try:
-                chunk = self._socket.recv(size - len(data))
-                if not chunk:
-                    return None
-                data += chunk
-            except TimeoutError:
-                return None
-            except OSError:
-                return None
-
-        return data
-
-    def is_connected(self) -> bool:
-        return self._connected and self._socket is not None
-
-    def disconnect(self) -> None:
-        self._close_socket()
+        return encode_frame(IPC_TYPE_EVENT, message)
 
 
 class IPCServer:
@@ -558,13 +427,7 @@ class IPCServer:
         response: dict
     ) -> None:
         """Send a response to the client."""
-        payload = json.dumps(response).encode("utf-8")
-        frame = (
-            struct.pack(">I", len(payload)) +
-            struct.pack("<I", IPC_TYPE_RESPONSE) +
-            payload
-        )
-        writer.write(frame)
+        writer.write(IPCProtocol.encode_response(response))
         await writer.drain()
 
     async def run(self) -> None:

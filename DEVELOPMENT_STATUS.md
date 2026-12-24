@@ -66,6 +66,26 @@
 - Tests: a local fake server that gzips unless asked for identity, and one that
   gzips even when asked (as a proxy may), in `tests/test_downloader.py`
 
+### ✅ COMPLETED - Legacy Dashboard Removed, One IPC Client (#3)
+- `src/forgedl/dashboard.py` (the Rich Live dashboard that `forgedl` no longer
+  started) and `tests/test_dashboard.py` are deleted. `forgedl` with no
+  arguments opens the interactive app (`src/forgedl/interactive/`)
+- One client for the service's IPC socket, `forgedl.service.client.IPCClient`:
+  requests matched to their replies by id, and pushed events in a queue, read
+  by one reader thread. The interactive app, `download --watch`
+  (`WatchProgressHandler`) and `ServiceLifecycle.send_ipc_request` /
+  `send_shutdown` (every CLI command that talks to the service) use it; none
+  of them opens a socket of its own
+- The frame code (length prefix, read-exact with a timeout) is in one module,
+  `forgedl.service.framing`, used by the IPC server and client and by the
+  telemetry server and client. A frame cut short no longer leaves a reader out
+  of step, and a service that closes the connection fails a waiting request at
+  once instead of after its timeout
+- `download --watch` stops, saying so, when the service closes its connection
+  (it used to spin with frozen progress bars until Ctrl+C)
+- Tests: `tests/test_ipc_client.py` (connect, a request and its reply, pushed
+  events, a timeout, a disconnect, the frame code, and the client's users)
+
 ### ⚠️ PENDING - Verification
 - Chunk verification methods implemented
 - State transition infrastructure available
@@ -595,7 +615,8 @@ fixture (`tests/conftest.py`) that redirects `XDG_DATA_HOME`.
 - `src/forgedl/cli.py`:
   - Added `WatchProgressHandler` class
   - Added `--watch` flag to download command
-  - Added imports for `socket`, `struct`, `json`
+  - Added imports for `socket`, `struct`, `json` (gone since #3: the handler
+    reads events through `forgedl.service.client.IPCClient`)
 
 ### Parallel Download Progress Tracking Fix
 
@@ -705,7 +726,13 @@ tuned for terminal rendering; extremely fast local transfers may still emit
 fewer events than that (that is correct — nothing to report faster than
 reality).
 
-## CLI Dashboard Implementation (COMPLETED - December 2026)
+## CLI Dashboard Implementation (REMOVED in #3)
+
+This section is history. The Rich Live dashboard it describes
+(`src/forgedl/dashboard.py`, `tests/test_dashboard.py`) was replaced by the
+interactive app (`src/forgedl/interactive/`) and deleted in #3; its
+`AsyncIPCClient` became `forgedl.service.client.IPCClient`. See "Legacy
+Dashboard Removed, One IPC Client (#3)" above.
 
 ### Summary
 
