@@ -3,6 +3,7 @@
 import asyncio
 import gzip
 import hashlib
+import socket
 from pathlib import Path
 
 import pytest
@@ -27,6 +28,7 @@ from forgedl.progress import (
     ProgressCallbacks,
     ProgressTracker,
 )
+from forgedl.utils import get_data_dir
 
 # ---------------------------------------------------------------------------
 # Test helpers: aiohttp-compatible mock objects
@@ -1038,6 +1040,213 @@ async def test_parallel_retry_does_not_double_count_aggregate(
     )
     assert aggregate[-1] == total
     assert download.downloaded_bytes == total
+
+
+class _CappedServer:
+    """Serve byte ranges, closing every answer after ``cap`` bytes, as a link
+    that drops every few hundred kilobytes does."""
+
+    def __init__(self, data: bytes, cap: int, etag: str | None) -> None:
+        self.data = data
+        self.cap = cap
+        self.etag = etag
+        self.ranges: list[str] = []
+
+    async def handler(self, request: web.Request) -> web.StreamResponse:
+        validator = {"ETag": self.etag} if self.etag else {}
+        rng = request.headers.get("Range")
+        if rng is None:
+            return web.Response(body=self.data, headers=validator)
+
+        self.ranges.append(rng)
+        start_text, end_text = rng.removeprefix("bytes=").split("-")
+        start, end = int(start_text), int(end_text)
+        body = self.data[start:end + 1]
+        resp = web.StreamResponse(
+            status=206,
+            headers={
+                "Content-Length": str(len(body)),
+                "Content-Range": f"bytes {start}-{end}/{len(self.data)}",
+                **validator,
+            },
+        )
+        await resp.prepare(request)
+        await resp.write(body[:self.cap])
+        if len(body) <= self.cap:
+            return resp
+        await asyncio.sleep(0.05)  # the client takes the bytes sent
+        raise ConnectionResetError("the link drops")
+
+
+async def _run_capped(
+    tmp_path: Path,
+    server: _CappedServer,
+    retry_attempts: int,
+) -> Download:
+    app = web.Application()
+    app.router.add_get("/file", server.handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+
+    download = make_download(
+        f"http://127.0.0.1:{port}/file", tmp_path / "capped.bin"
+    )
+    manager = DownloadManager()
+    config = DownloadConfig(
+        chunk_size=50_000,
+        min_chunk_size=10_000,
+        max_concurrent_chunks_per_file=2,
+        retry_attempts=retry_attempts,
+        retry_backoff_max=0.01,
+    )
+    try:
+        await manager.download_parallel(download, config)
+    finally:
+        await runner.cleanup()
+    return download
+
+
+@pytest.mark.asyncio
+async def test_dropped_chunk_resumes_after_its_kept_bytes(
+    tmp_path: Path,
+) -> None:
+    """Each retry asks only for the bytes a chunk lacks, and a retry that kept
+    new bytes does not use up the retries: the download completes."""
+
+    payload = bytes((j * 7 + 3) % 251 for j in range(100_000))
+    server = _CappedServer(payload, cap=15_000, etag='"capped"')
+
+    download = await _run_capped(tmp_path, server, retry_attempts=1)
+
+    assert download.status == DownloadStatus.COMPLETED, download.error
+    assert download.output_path.read_bytes() == payload
+    assert [r for r in server.ranges if r.endswith("-49999")] == [
+        "bytes=0-49999",
+        "bytes=15000-49999",
+        "bytes=30000-49999",
+        "bytes=45000-49999",
+    ]
+    assert [r for r in server.ranges if r.endswith("-99999")] == [
+        "bytes=50000-99999",
+        "bytes=65000-99999",
+        "bytes=80000-99999",
+        "bytes=95000-99999",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_dropped_chunk_without_validator_starts_over(
+    tmp_path: Path,
+) -> None:
+    """With no ETag or Last-Modified to guard a resume, a chunk restarts from
+    its first byte, and a link that keeps dropping ends the download."""
+
+    payload = bytes(100_000)
+    server = _CappedServer(payload, cap=15_000, etag=None)
+
+    download = await _run_capped(tmp_path, server, retry_attempts=1)
+
+    assert download.status == DownloadStatus.FAILED
+    chunk_ranges = [r for r in server.ranges if r != "bytes=0-0"]
+    assert chunk_ranges
+    assert set(chunk_ranges) <= {"bytes=0-49999", "bytes=50000-99999"}
+
+
+@pytest.mark.asyncio
+async def test_new_chunk_plan_ignores_files_left_on_disk(
+    tmp_path: Path,
+) -> None:
+    """A new download never resumes a chunk file left by an earlier download
+    with the same id and path: its bytes may be another file's."""
+
+    payload = bytes((j * 5 + 1) % 251 for j in range(100_000))
+    server = _CappedServer(payload, cap=len(payload), etag='"fresh"')
+    download = make_download("http://unused/file", tmp_path / "capped.bin")
+    left = Path(DownloadManager()._get_chunk_temp_dir(download))
+    (left / "chunk_0_50000.tmp").write_bytes(b"stale bytes")
+
+    download = await _run_capped(tmp_path, server, retry_attempts=0)
+
+    assert download.status == DownloadStatus.COMPLETED, download.error
+    assert download.output_path.read_bytes() == payload
+    assert "bytes=0-49999" in server.ranges
+
+
+@pytest.mark.asyncio
+async def test_unfinished_chunks_are_kept_under_xdg_data_home(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A download's unfinished chunk files go to $XDG_DATA_HOME/forgedl/chunks,
+    beside the database, never to ~/.local/share."""
+
+    data_home = tmp_path / "xdg-data"
+    monkeypatch.setenv("XDG_DATA_HOME", str(data_home))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    server = _CappedServer(bytes(100_000), cap=15_000, etag='"kept"')
+
+    download = await _run_capped(tmp_path, server, retry_attempts=0)
+
+    assert download.status == DownloadStatus.FAILED
+    [chunk_dir] = (data_home / "forgedl" / "chunks").glob("download_1_*")
+    assert sorted(p.name for p in chunk_dir.iterdir()) == [
+        "chunk_0_50000.tmp",
+        "chunk_50000_100000.tmp",
+    ]
+    assert not (tmp_path / "home").exists()
+
+
+def _closed_port() -> int:
+    """A local port nothing listens on."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chunks", [1, 4])
+async def test_a_refused_connection_names_no_tls_setting(
+    tmp_path: Path,
+    chunks: int,
+) -> None:
+    """A plain http URL whose host refuses the connection says so, without
+    aiohttp's 'ssl:default', in one stream and in chunks alike."""
+
+    port = _closed_port()
+    manager = DownloadManager()
+    manager.set_max_concurrent_chunks(chunks)
+    download = make_download(
+        f"http://127.0.0.1:{port}/x.bin", tmp_path / "x.bin"
+    )
+
+    await manager.download(download, DownloadConfig(retry_attempts=0))
+
+    assert download.status == DownloadStatus.FAILED
+    assert download.error == (
+        "Download failed after 1 attempts: "
+        f"Cannot connect to host 127.0.0.1:{port}: Connection refused"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_host_that_does_not_resolve_names_no_tls_setting(
+    tmp_path: Path,
+) -> None:
+    download = make_download(
+        "http://no-such-host.invalid/x.bin", tmp_path / "x.bin"
+    )
+
+    await DownloadManager().download(download, DownloadConfig(retry_attempts=0))
+
+    assert download.status == DownloadStatus.FAILED
+    assert download.error.startswith(
+        "Download failed after 1 attempts: "
+        "Cannot connect to host no-such-host.invalid:80: "
+    )
+    assert "ssl" not in download.error
 
 
 # ---------------------------------------------------------------------------
@@ -2217,7 +2426,7 @@ async def test_completed_chunks_survive_cancellation(
             pass
 
         # Verify chunk files still exist
-        chunk_dir = Path.home() / ".local" / "share" / "forgedl" / "chunks"
+        chunk_dir = get_data_dir() / "chunks"
         chunk_dirs = list(chunk_dir.glob(f"download_{download.id}_*"))
 
         if chunk_dirs:
@@ -2437,7 +2646,8 @@ async def test_server_receives_only_missing_chunk_requests(
 async def test_incomplete_chunks_restarted_from_beginning(
     tmp_path: Path,
 ) -> None:
-    """Verify incomplete chunks are restarted from their beginning."""
+    """Verify a new download asks each chunk from its own first byte (a
+    resumed one: test_dropped_chunk_resumes_after_its_kept_bytes)."""
 
     payload = b"0123456789" * 10  # 100 bytes
     request_ranges = []
@@ -3019,7 +3229,7 @@ async def test_truncated_chunk_files_redownloaded(
 async def test_incomplete_chunks_restart_from_zero(
     tmp_path: Path,
 ) -> None:
-    """Verify incomplete chunks restart from byte zero."""
+    """Verify a new download's chunks start at their own first bytes."""
 
     payload = b"0123456789" * 10  # 100 bytes
     request_ranges = []
@@ -4836,10 +5046,8 @@ async def test_one_missing_chunk_redownloaded(
             database.close()
     finally:
         await runner.cleanup()
-@pytest.mark.xfail(
-    strict=True,
-    reason="renamed copy that main never ran; fails, to be fixed in #19",
-)
+
+
 @pytest.mark.asyncio
 async def test_successful_assembly_removes_temp_storage_variant4(
     tmp_path: Path,
@@ -4885,7 +5093,7 @@ async def test_successful_assembly_removes_temp_storage_variant4(
         assert download.status == DownloadStatus.COMPLETED
 
         # Verify chunk directory is cleaned up
-        chunk_dir = Path.home() / ".local" / "share" / "forgedl" / "chunks"
+        chunk_dir = get_data_dir() / "chunks"
         chunk_dirs = list(chunk_dir.glob(f"download_{download.id}_*"))
 
         # The directory should not exist after successful assembly

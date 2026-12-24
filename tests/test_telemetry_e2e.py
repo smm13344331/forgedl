@@ -12,6 +12,7 @@ started again under the app's producer.
 import asyncio
 import io
 import json
+import os
 import shutil
 import socket
 import struct
@@ -490,6 +491,44 @@ async def test_get_download_request(isolated_service, slow_stream_server, tmp_pa
     assert "download" in response["result"]
     dl = response["result"]["download"]
     assert dl["id"] == dl_id
+
+
+@pytest.fixture
+def no_retries():
+    """The service's config: a failed download is not retried. It is written
+    before the service starts, so list it before ``isolated_service``."""
+    config = Path(os.environ["XDG_CONFIG_HOME"]) / "forgedl" / "config.toml"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text("retry_attempts = 0\n")
+
+
+async def test_a_refused_connection_names_no_tls_setting(
+    no_retries, isolated_service, tmp_path
+):
+    """The error `forgedl info` shows for a plain http URL whose host refuses
+    the connection says so, without aiohttp's 'ssl:default'."""
+    lifecycle = isolated_service
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    dl_id = await _add_download(
+        lifecycle, f"http://127.0.0.1:{port}/x.bin", tmp_path
+    )
+
+    for _ in range(100):
+        response = await _request(
+            lifecycle, "get", "GET_DOWNLOAD", {"download_id": dl_id}
+        )
+        dl = response["result"]["download"]
+        if dl["status"] == "failed":
+            break
+        await asyncio.sleep(0.1)
+
+    assert dl["status"] == "failed"
+    assert dl["error"] == (
+        "Download failed after 1 attempts: "
+        f"Cannot connect to host 127.0.0.1:{port}: Connection refused"
+    )
 
 
 # ---------------------------------------------------------------------------

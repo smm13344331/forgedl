@@ -1,9 +1,40 @@
 
 """Tests for Forge-DL utility functions."""
 
+from pathlib import Path
+
 import pytest
 
-from forgedl.utils import calculate_progress, format_bytes
+from forgedl.utils import (
+    calculate_progress,
+    format_bytes,
+    get_data_dir,
+    get_database_path,
+)
+
+
+@pytest.mark.parametrize(
+    ("data_home", "expected"),
+    [
+        ("/srv/xdg", "/srv/xdg/forgedl"),
+        ("relative/xdg", "~/.local/share/forgedl"),
+        (None, "~/.local/share/forgedl"),
+    ],
+)
+def test_data_dir_honours_xdg_data_home(
+    monkeypatch: pytest.MonkeyPatch,
+    data_home: str | None,
+    expected: str,
+) -> None:
+    """The database and the chunk files share one data folder; a relative
+    XDG_DATA_HOME is ignored, as the XDG spec says."""
+    if data_home is None:
+        monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    else:
+        monkeypatch.setenv("XDG_DATA_HOME", data_home)
+
+    assert get_data_dir() == Path(expected).expanduser()
+    assert get_database_path() == get_data_dir() / "downloads.db"
 
 
 @pytest.mark.parametrize(

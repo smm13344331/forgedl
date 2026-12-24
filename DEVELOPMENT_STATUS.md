@@ -259,6 +259,31 @@
   selection; the CLI's exit code and message and the app's message, the issue's
   case among them)
 
+### ✅ COMPLETED - QA Findings on Main at 2821ce3 (#43)
+- An unfinished chunk resumed from its first byte: after a pause and on each retry
+  after a dropped connection, its bytes on disk were discarded, so a server that
+  closed every answer after 200,000 bytes made a 5 MB download fail. A chunk now
+  keeps its bytes and asks only for the rest when an `If-Range` validator guards
+  the request, and an attempt that kept new bytes does not use up the retries
+  (ARCHITECTURE.md 6, "Resuming an Unfinished Chunk"). Tests:
+  `tests/test_downloader.py` (a link that drops every 15,000 bytes, with and
+  without a validator; a file left by an earlier download is not resumed) and
+  `tests/test_persistent_resume.py` (a paused chunk's request after a resume)
+- Chunk files ignored `XDG_DATA_HOME`: they went to `~/.local/share/forgedl/chunks`
+  while the database honoured it. Both now use one data folder,
+  `utils.get_data_dir()`, and the tests' chunk files stay in their own sandbox
+  (`test_successful_assembly_removes_temp_storage_variant4`, which failed on the
+  chunk folders other tests left in the home folder, passes and is no longer
+  expected to fail). Tests: `tests/test_utils.py` (the folder with and without
+  `XDG_DATA_HOME`) and `tests/test_downloader.py` (a download's chunks under
+  `XDG_DATA_HOME`)
+- A connection error on a plain http URL named ssl: aiohttp's text, `Cannot
+  connect to host 127.0.0.1:1 ssl:default [Connect call failed ...]`, was passed
+  through. It now reads `Cannot connect to host 127.0.0.1:1: Connection refused`
+  (ARCHITECTURE.md 4, "Error Handling"). Tests: `tests/test_downloader.py` (a
+  refused connection in one stream and in chunks, a host that does not resolve)
+  and `tests/test_telemetry_e2e.py` (the error the service keeps for `info`)
+
 ### ⚠️ PENDING - Verification
 - Chunk verification methods implemented
 - State transition infrastructure available
