@@ -1,0 +1,19 @@
+/* Layout only: the controls are the browser's own; the one colour is the CSS system colour GrayText. */
+body {
+  margin: 0;
+  font: 14px system-ui, sans-serif;
+}
+main {
+  max-width: 640px;
+  padding: 16px 32px 24px;
+}
+h1 { font-size: 20px; margin: 0 0 16px; }
+h2 { font-size: 15px; margin: 20px 0 8px; }
+label { display: block; margin: 6px 0; }
+label.main { font-weight: 600; }
+.hint { color: GrayText; font-size: 13px; margin: 2px 0 10px 24px; }
+fieldset { margin: 4px 0 8px 24px; padding: 6px 12px 8px; }
+legend { padding: 0 4px; }
+.or { margin: 10px 0 2px; }
+#size { width: 4em; }
+code { font-size: 13px; }

@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ForgeDL settings</title>
+<link rel="stylesheet" href="options.css">
+</head>
+<body>
+<main>
+<h1>ForgeDL settings</h1>
+
+<section id="catch">
+  <h2>The browser's own downloads</h2>
+  <label class="main">
+    <input type="checkbox" id="take-over">
+    Send the browser's own downloads to ForgeDL
+  </label>
+  <p class="hint">Off at install. The right-click entry “Download with ForgeDL” works either way.</p>
+  <fieldset id="filters">
+    <legend>When on, ForgeDL takes a download the browser starts when it is</legend>
+    <label class="size">
+      larger than <input type="number" id="size" value="5" min="0" step="1"> MB
+    </label>
+    <p class="or">or, at any size, one of these types:</p>
+    <div id="types"></div>
+    <label class="other">Other types <input type="text" id="other" placeholder=".pdf, .epub" size="24"></label>
+  </fieldset>
+  <p class="hint">When ForgeDL cannot take or fetch a download, the browser downloads it as before.</p>
+</section>
+
+<section id="folder">
+  <h2>Where files are saved</h2>
+  <label class="main">
+    <input type="radio" name="folder" value="forgedl" id="folder-forgedl">
+    ForgeDL's folder: <code id="forgedl-folder">its output-dir setting</code>
+  </label>
+  <p class="hint">Nothing is asked: each download goes straight to the folder set in ForgeDL (its <code>output-dir</code> setting).</p>
+  <label class="main">
+    <input type="radio" name="folder" value="ask" id="folder-ask">
+    Ask each time
+  </label>
+  <p class="hint">A small ForgeDL window asks for the folder before each download starts.</p>
+</section>
+
+<section id="logins">
+  <h2>Sites' logins</h2>
+  <label class="main">
+    <input type="checkbox" id="cookies">
+    Pass a site's login (its cookies) to ForgeDL with each download
+  </label>
+  <p class="hint" id="cookies-hint">Without it, a file that needs you to be signed in cannot be downloaded by ForgeDL. The cookies go only to ForgeDL on this computer, for that one download, and ForgeDL keeps them in memory, never on disk.</p>
+</section>
+
+<p class="hint" id="problem" hidden></p>
+</main>
+<script type="module" src="options.js"></script>
+</body>
+</html>

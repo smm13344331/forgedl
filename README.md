@@ -16,6 +16,8 @@ that runs the downloads and a live terminal app to watch and manage them.
 - A SQLite record of every download
 - An interactive terminal app, and `download --watch`, that show progress live
 - TOML configuration
+- A browser extension: Firefox and the Chrome family send their downloads to the
+  service (see [Browser Extension](#browser-extension))
 
 ## Installation
 
@@ -102,6 +104,8 @@ command and option in full.
 | `forgedl service stop` | `-t`/`--timeout SECONDS` | Stop it |
 | `forgedl service restart` | `-t`/`--timeout SECONDS`, `--log-level LEVEL` | Stop it and start it again |
 | `forgedl service status` | | Say whether it runs, and how it is |
+| `forgedl browser install` | `-b`/`--browser NAME`, `--no-open`, `--xpi FILE` | Register the browser extension's helper with each installed browser, and open the extension in it (see [Browser Extension](#browser-extension)) |
+| `forgedl browser uninstall` | | Remove the helper from every browser |
 
 `forgedl` itself takes `--version`, which prints the installed version;
 `--install-completion`, which installs tab completion for your shell;
@@ -123,6 +127,83 @@ forgedl info 1
 forgedl flush --yes
 ```
 
+## Browser Extension
+
+ForgeDL's extension for Firefox and the Chrome family (Chrome, Chromium, Brave, Edge and
+Vivaldi) on Linux sends downloads from the browser to ForgeDL's background service, which
+downloads and manages them: resume, retries, the dashboard.
+
+### Installing It
+
+```bash
+forgedl browser install
+```
+
+The command does two things, in each browser it finds installed (`--browser NAME` for one
+of them):
+
+1. It registers ForgeDL's helper with the browser. The helper is a small program the
+   browser starts for the extension, and only for it; it passes the downloads to the
+   service. No network port is opened, so web pages and other programs cannot send
+   downloads to ForgeDL.
+2. It opens the extension:
+   - **Firefox** opens the extension signed by Mozilla (unlisted on addons.mozilla.org:
+     signed, but not shown on the site). Click **Add**. The signed file comes with each
+     forgedl release, which `forgedl browser install` fetches from the release's assets
+     when the installed package does not carry it (`--xpi FILE` names one).
+   - **The Chrome family** opens its extensions page. Once: turn on **Developer mode**,
+     click **Load unpacked**, and choose the folder the command names: the extension's
+     folder in the installed forgedl.
+
+`--no-open` only registers the helper. Firefox's install prompt says the extension can read
+your data on all websites: it needs that to read a site's cookies (see below).
+
+New versions of the extension come with forgedl's own updates. After an update, run
+`forgedl browser install` again; in the Chrome family it is enough to click the
+extension's reload button on the extensions page, or to restart the browser. The popup
+says when the extension and forgedl differ. `forgedl browser uninstall` removes the helper
+from every browser; the extension itself is removed in each browser's add-ons or
+extensions page.
+
+### Using It
+
+- **Right-click a link, then "Download with ForgeDL"**: ForgeDL downloads it.
+- **The browser's own downloads.** A switch on the extension's settings page, off at
+  install, sends them to ForgeDL too: those larger than a size you set (5 MB at first),
+  or of the types you pick (disk images, archives, videos, Linux packages, or others you
+  name). Some downloads only the browser can fetch, such as a file made by a form or a
+  link that works once: when ForgeDL cannot take or fetch one, the browser downloads it
+  as before. The ones ForgeDL takes leave the browser's own downloads list, and keep the
+  name the browser gave them when ForgeDL saves in the browser's folder (as it does by
+  default: both use the desktop's Downloads folder). When the browser finishes one
+  before ForgeDL could start, the browser's file is kept and ForgeDL's copy dropped.
+- **The ForgeDL button** in the toolbar opens a popup of ForgeDL's downloads, live, with
+  their progress, **Pause** and **Resume**, and the last hand-overs: added, or the error.
+- **Where files are saved.** In ForgeDL's folder, its `output-dir` setting (`download_dir`
+  in `config.toml`, see [Configuration](#configuration); when it is not set, the desktop's
+  Downloads folder). The settings page's other choice is **Ask each time**: a small
+  ForgeDL window asks before each download, with ForgeDL's folder filled in, the recent
+  folders, and **Choose…** for the desktop's folder dialog (zenity or kdialog). **Cancel**
+  in that window sends nothing to ForgeDL; a browser download the switch took over stays
+  the browser's, which goes on downloading it.
+- **When the service is not running**, the helper starts it, as `forgedl service start`
+  does, then hands the download over. The first download after a reboot takes a second
+  longer.
+
+### Downloads Behind a Login
+
+Each hand-over passes the site's cookies, the page the link was on and the browser's name
+(its user agent), for that one download only, so a file that needs you to be signed in can
+be downloaded. Before the first hand-over that would pass a site's login, the extension
+asks you once, and without a yes it passes no cookies; the settings page changes the answer
+later. The cookies go only to ForgeDL on this computer. ForgeDL keeps them in memory while
+it downloads and never writes them to its history or its logs.
+
+**A resume after a service restart may need one more hand-over.** When the service stops,
+it forgets the logins it held, so a download that needs one cannot resume after a restart.
+Choose "Download with ForgeDL" on the same link again: that gives the download its login
+back, and it resumes where it stopped.
+
 ## Configuration
 
 The configuration is `config.toml` in `$XDG_CONFIG_HOME/forgedl`, by default
@@ -138,6 +219,7 @@ max_http_requests = 8                # HTTP requests at once, all downloads toge
 timeout = 30.0                       # Seconds to wait to connect, and for the next bytes
 retry_attempts = 3                   # Retries after a failure
 progress_interval_ms = 100           # Time between two progress updates, 100 to 200
+download_dir = "~/Downloads"         # output-dir: where the browser extension saves
 ```
 
 | Key | Default | What it does |
@@ -155,6 +237,12 @@ progress_interval_ms = 100           # Time between two progress updates, 100 to
 | `max_concurrent_files` | 4 | Not applied yet: the service starts every download it is given at once. |
 | `min_file_size` | 1048576 | Not used yet. |
 | `max_redirects` | 5 | Not used yet: a redirect is followed up to aiohttp's own limit, 10. |
+| `download_dir` | none | ForgeDL's folder (its `output-dir` setting), where the browser extension saves. |
+
+`download_dir` is ForgeDL's folder (its `output-dir` setting): the browser extension's
+downloads are saved there unless its settings say "Ask each time". When it is not set, they
+go to the desktop's Downloads folder (`XDG_DOWNLOAD_DIR`, else `~/Downloads`). The CLI's
+`download` command saves in the current folder unless `-o` says otherwise.
 
 Each number must be positive (`retry_attempts` and `max_redirects` may be 0),
 `chunk_size` and `min_file_size` must not be less than

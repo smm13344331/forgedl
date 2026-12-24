@@ -16,6 +16,9 @@ else:
 
 logger = logging.getLogger(__name__)
 
+# The download folder's key in config.toml (settings.py's ``output-dir``).
+DOWNLOAD_DIR_KEY = "download_dir"
+
 
 class ConfigManager:
     """Manage application configuration."""
@@ -55,6 +58,29 @@ class ConfigManager:
         """Get the configuration file path."""
 
         return self.config_file
+
+    def _read(self) -> dict:
+        """The file's settings, or none when it is missing or cannot be read."""
+
+        if not self.config_file.exists():
+            return {}
+
+        try:
+            with self.config_file.open("rb") as file:
+                return tomllib.load(file)
+        except (tomllib.TOMLDecodeError, OSError) as exc:
+            logger.error("Error reading config %s: %s", self.config_file, exc)
+            return {}
+
+    def load_download_dir(self) -> Path | None:
+        """The ``download_dir`` setting (``output-dir``, settings.py): the
+        folder the browser extension's downloads are saved in (#22). None when
+        it is not set, or not text."""
+
+        value = self._read().get(DOWNLOAD_DIR_KEY)
+        if not isinstance(value, str) or not value.strip():
+            return None
+        return Path(value.strip()).expanduser()
 
     def load_config(self) -> DownloadConfig:
         """Load configuration from file or return defaults."""
@@ -127,6 +153,12 @@ class ConfigManager:
         # package did before, and loading then gives the default (None).
         if config.bandwidth_limit is not None:
             config_data["bandwidth_limit"] = config.bandwidth_limit
+
+        # The download folder is not a DownloadConfig field: a change of the
+        # other settings keeps it as it was written.
+        download_dir = self._read().get(DOWNLOAD_DIR_KEY)
+        if isinstance(download_dir, str):
+            config_data[DOWNLOAD_DIR_KEY] = download_dir
 
         # tomli_w writes bytes, UTF-8 encoded.
         with self.config_file.open("wb") as file:

@@ -19,9 +19,26 @@ from .models import (
     DownloadStatus,
 )
 from .progress import ProgressCallbacks, ProgressTracker
+from .site_request import SiteRequest
 from .utils import get_data_dir
 
 logger = logging.getLogger(__name__)
+
+
+def http_session(
+    timeout: aiohttp.ClientTimeout, site: SiteRequest | None = None
+) -> aiohttp.ClientSession:
+    """The HTTP session of one download.
+
+    With ``site`` (a browser's hand-over, #22) every request sends its referer
+    and user agent, and its cookies each to the domain and path they belong
+    to. Call it on the download's event loop.
+    """
+    if not site:
+        return aiohttp.ClientSession(timeout=timeout)
+    return aiohttp.ClientSession(
+        timeout=timeout, headers=site.headers(), cookie_jar=site.cookie_jar()
+    )
 
 # Every request of a download asks for the file's own bytes. A server that
 # compresses its answers otherwise reports the compressed size and a weak ETag,
@@ -192,8 +209,13 @@ class DownloadManager:
         self,
         download: Download,
         config: DownloadConfig,
+        site: SiteRequest | None = None,
     ) -> None:
-        """Download one file with retries and safe resume support."""
+        """Download one file with retries and safe resume support.
+
+        ``site`` is what a browser handed over with it (its cookies, referer
+        and user agent), sent with each of its requests.
+        """
 
         self._validate_config(config)
         self._ensure_http_semaphore(config.max_http_requests)
@@ -219,7 +241,7 @@ class DownloadManager:
         # planned), which is what broke live chunk telemetry. This keeps a single
         # public entrypoint for both the serial and parallel download strategies.
         if self._max_concurrent_chunks > 1:
-            await self.download_parallel(download, config)
+            await self.download_parallel(download, config, site)
             return
 
         timeout = aiohttp.ClientTimeout(
@@ -240,7 +262,7 @@ class DownloadManager:
                 self._database.add_download(download)
 
         try:
-            async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with http_session(timeout, site) as session:
                 while True:
                     try:
                         await self._download_with_session(
@@ -564,8 +586,10 @@ class DownloadManager:
         self,
         download: Download,
         config: DownloadConfig,
+        site: SiteRequest | None = None,
     ) -> None:
-        """Download a file using parallel chunk downloads."""
+        """Download a file using parallel chunk downloads (``site``: as
+        :meth:`download`)."""
 
         self._validate_config(config)
         self._ensure_http_semaphore(config.max_http_requests)
@@ -597,7 +621,7 @@ class DownloadManager:
         download.error = None
 
         try:
-            async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with http_session(timeout, site) as session:
                 while True:
                     try:
                         await self._download_parallel_with_session(

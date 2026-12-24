@@ -21,6 +21,11 @@ is made.
 - `forgedl --version` prints the installed version, written only in `pyproject.toml`;
   this changelog and `RELEASING.md`; dependencies as ranges whose lower bounds a CI
   job tests; weekly Dependabot updates of `uv.lock` and the GitHub Actions (#18).
+- A browser extension for Firefox and the Chrome family sends downloads to the
+  service through a native messaging helper that `forgedl browser install` registers:
+  a right-click "Download with ForgeDL", a switch for the browser's own downloads, a
+  popup with Pause and Resume, the site's login passed after a one-time yes and kept
+  in memory only, and each release signed for Firefox by CI (#22).
 
 ### Changed
 

@@ -8,3 +8,6 @@ build/
 dist/
 *.rar
 .aider*
+# The browser extension's builds (web-ext) and a release's signed file
+web-ext-artifacts/
+src/forgedl/browser/*.xpi

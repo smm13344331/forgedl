@@ -39,6 +39,7 @@ ForgeDL is two front ends and one background service:
 | `forgedl` | `forgedl.__main__:main` (`[project.scripts]` in `pyproject.toml`) | With no arguments, the interactive app (`interactive.run_interactive`); with any, the Typer app (`cli.app`). |
 | `python -m forgedl` | `forgedl/__main__.py` | The same. |
 | `python -m forgedl.service [--runtime-dir DIR] [--log-level LEVEL]` | `forgedl/service/__main__.py` | The background service (section 6). The launcher starts it (section 11.1); it is not meant to be run by hand. |
+| The browser extension's helper | `forgedl.browser.host:main` | The native messaging helper (section 8, "The browser extension"). A browser starts it, through the script `forgedl browser install` writes; it is not meant to be run by hand. |
 
 ## 3. Modules
 
@@ -47,7 +48,12 @@ src/forgedl/
 ├── __main__.py         The entry point (section 2)
 ├── cli.py              The commands: parse the arguments, call the client API, print (Typer, Rich)
 ├── api.py              The client API: the front ends' one way to the service (section 8)
+├── browser/            The browser extension's side in Python (section 8, "The browser extension")
+│   ├── __init__.py         The extension's ids and folder (the wheel carries it as browser/extension/)
+│   ├── host.py             The native messaging helper the browser starts
+│   └── install.py          forgedl browser install: registers the helper, opens the extension
 ├── markup.py           escape: the front ends' outside text as Rich markup that prints as written
+├── site_request.py     SiteRequest: a browser's cookies, referer and user agent for one download
 ├── interactive/        The interactive app (section 9)
 │   ├── app.py              InteractiveDashboard (the terminal's one owner), CommandExecutor, run_interactive
 │   ├── app_state.py        AppState: the downloads as the app shows them, with publish and subscribe
@@ -302,8 +308,8 @@ lower-cased, names the `ServiceHandler` method that answers it, which hands it t
 | `HEALTH` | Running, pid, lock held, how many downloads run | `service status` |
 | `LIST_DOWNLOADS` | Every download record, or those of some states | `list`, `flush --all`, the app's `list` and `flush` |
 | `GET_DOWNLOAD` | One download record | `info`, the app's `info` |
-| `ADD_DOWNLOAD` | Record a download and start it | `download`, the app's `download` |
-| `PAUSE_DOWNLOAD`, `RESUME_DOWNLOAD`, `CANCEL_DOWNLOAD`, `RETRY_DOWNLOAD` | The commands of section 4 | `pause`, `resume`, `cancel`, `retry`, and the app's |
+| `ADD_DOWNLOAD` | Record a download and start it; an optional `site` (section 8, "The browser extension") | `download`, the app's `download`, the browser extension's helper |
+| `PAUSE_DOWNLOAD`, `RESUME_DOWNLOAD`, `CANCEL_DOWNLOAD`, `RETRY_DOWNLOAD` | The commands of section 4; `RESUME_DOWNLOAD` and `RETRY_DOWNLOAD` take an optional `site` | `pause`, `resume`, `cancel`, `retry`, and the app's; the helper |
 | `VERIFY_DOWNLOAD` | Verify one download's file (section 6.4) | `verify`, the app's `verify` |
 | `BULK_PAUSE_DOWNLOADS`, `BULK_RESUME_DOWNLOADS`, `BULK_RETRY_DOWNLOADS`, `BULK_VERIFY_DOWNLOADS` | The `--all` forms | `pause --all`, `resume --all`, `retry --all`, `verify --all` |
 | `GET_HISTORY` | The records of some states (by default completed, failed, cancelled) | `flush` without `--all` |
@@ -540,6 +546,77 @@ when it completes, fails, is cancelled or is removed; the watch ends when every 
 has, when the service closes the connection, or on Ctrl+C. It subscribes again after a
 gap.
 
+### The browser extension
+
+Firefox and the Chrome family send downloads to the service through a browser
+extension (`browser/`, `src/forgedl/browser/`; #22). A web extension cannot open a
+Unix socket, so it talks to a helper program that the browser starts through native
+messaging, and the helper talks to the service through the client API.
+
+```
+extension (browser/extension/)  --native messaging (stdin/stdout)-->  helper
+  (forgedl.browser.host)  --client API, IPC socket (section 7)-->  service
+```
+
+- **The extension** (`browser/extension/`, one Manifest V3 manifest for both
+  families; `browser/README.md`). Its background hands a download over from the
+  right-click entry "Download with ForgeDL", and, with the settings' switch on,
+  each browser download over a size or of a type picked. Its pages: the toolbar
+  popup (the downloads, live, with Pause and Resume, and the last hand-overs), the
+  settings, the "Ask each time" folder window, and the one-time question before a
+  site's login (its cookies) is first passed. A hand-over waiting for one of those
+  windows is kept in `storage.session`, so it goes on when the browser stopped the
+  background meanwhile. The wheel carries the folder as
+  `forgedl/browser/extension/` (`pyproject.toml`), and its manifest's version is
+  the package's.
+- **The helper** (`forgedl.browser.host`). Each message is a 32-bit length in the
+  machine's byte order, then UTF-8 JSON. Its commands: `hello`, `add`, `pause`,
+  `resume` (a failed download is retried), `downloads`, `watch` (the downloads,
+  then again on each change of the service's event stream, at most five times a
+  second), `choose_folder` (zenity or kdialog) and `withdraw`. Each command that
+  needs the service starts it first when it is not running
+  (`api.start_service`). `add` picks the path: the folder given, else ForgeDL's
+  `output-dir` (`download_dir` in `config.toml`, else the desktop's Downloads
+  folder), the name the browser suggests or the URL's, numbered when taken. A
+  browser download the switch took names its file (`browser_path`); saved in
+  that file's folder (as by default, when ForgeDL's folder and the browser's
+  are the desktop's Downloads folder), ForgeDL takes that very path while
+  nothing is there yet (the Chrome family writes `NAME.crdownload`) or only
+  Firefox's empty placeholder (beside `NAME.part`), so the file keeps the
+  browser's name. A paused, failed or cancelled download of the same URL in the
+  same folder is resumed with the new `site` instead of added again. With
+  `confirm` (a browser download the switch took), it waits on the event stream
+  until ForgeDL fetches the file; when the download fails, or its size is not
+  the browser's, it takes the download back (cancelled, its record deleted; an
+  older one it resumed is paused again instead) and says why, and the browser
+  goes on with its own. When the browser finishes first, the extension sends
+  `withdraw` with the hand-over's `result`: a download it `added` is taken back
+  the same way, an older one it `resumed` is paused again, and one that was
+  `active` already is left alone. Either removes only a file ForgeDL began at a
+  path of its own: a
+  file at the browser's path is the browser's (it moves its finished file
+  there), whatever ForgeDL wrote before, and without `browser_path` no file is
+  removed.
+- **Its registration** (`forgedl.browser.install`, `forgedl browser install`): a
+  manifest in each installed browser's folder for native messaging hosts names
+  the helper (a script in the data folder that runs this forgedl's Python) and
+  allows only the extension's id (`forgedl.browser.GECKO_ID`, and `CHROME_ID`,
+  which the manifest's `key` fixes). No network port is opened. The command then
+  opens the extension: the signed file in Firefox (from the wheel, the data
+  folder, or the release's assets), the extensions page in the Chrome family.
+- **The site request** (`forgedl.site_request.SiteRequest`): the site's cookies,
+  the referring page and the user agent of one download. `ADD_DOWNLOAD`,
+  `RESUME_DOWNLOAD` and `RETRY_DOWNLOAD` take it as `site`; a malformed one is
+  refused with 400 and changes nothing. The service keeps it in memory by
+  download id (`DownloadService._sites`), never in the database or the log, and
+  drops it when the download completes, is cancelled or deleted; a resume or
+  retry without one uses the one held. The download's HTTP session
+  (`downloader.http_session`) sends the referer and user agent with every
+  request, and the cookies from a cookie jar of their own, each to the domain
+  and path the browser keeps it for, so a redirect to another host gets none.
+  Its `repr` names no value. After a service restart the logins are gone, so a
+  download that needs one resumes after one more hand-over.
+
 ## 9. The interactive app (`src/forgedl/interactive/`)
 
 The interactive app is what `forgedl` opens with no arguments. It runs on one asyncio
@@ -664,7 +741,8 @@ the current one.
 `max_concurrent_files`. A file it cannot read, or a value `DownloadConfig` refuses, is
 logged as an error and every default applies. The service reads it once, at its
 start. `SET_CONFIG` writes it, leaving out `bandwidth_limit` when there is none (TOML
-has no null).
+has no null), and keeping `download_dir`, ForgeDL's folder (its `output-dir`
+setting), which the browser extension's helper reads (`load_download_dir`).
 
 ## 11. Lifecycle
 
@@ -796,6 +874,11 @@ push to `main` ([README.md](README.md#continuous-integration)).
   stand-in for the service's socket on the test's own loop (`tests/async_service.py`).
 - `tests/test_interactive_pty.py` runs the interactive app in a pseudo-terminal of its
   own, against a real service.
+- `tests/test_browser_extension_e2e.py` loads the browser extension in Firefox and in
+  Chromium, with the real helper and service, against a local server
+  (`tests/browser_server.py`). It starts browsers, so it runs only with
+  `FORGEDL_BROWSER_E2E=1`: in CI's `browser` job, and locally only in the same Debian
+  container (`browser/e2e.sh`, `browser/README.md`).
 - Service cleanup (`tests/conftest.py`): every process a test starts inherits a mark of
   that test in its environment; when the test ends, each live `forgedl.service` process
   that carries it is stopped by its pid (SIGTERM, then SIGKILL), also when its start

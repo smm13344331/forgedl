@@ -343,3 +343,32 @@ def test_a_config_file_with_a_wrong_progress_interval_is_refused_with_a_message(
     )
     assert "from 100 to 200" in message
     assert message.endswith("; the defaults apply")
+
+
+def test_the_download_folder_is_read_from_download_dir(tmp_path: Path, monkeypatch) -> None:
+    """``output-dir`` is ``download_dir`` in config.toml: the browser extension's
+    downloads are saved there (#22)."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    manager = ConfigManager()
+    assert manager.load_download_dir() is None
+
+    manager.config_dir.mkdir(parents=True)
+    manager.config_file.write_text('download_dir = "~/Saved files"\n', encoding="utf-8")
+    assert manager.load_download_dir() == tmp_path / "home" / "Saved files"
+
+    manager.config_file.write_text("download_dir = 5\n", encoding="utf-8")
+    assert manager.load_download_dir() is None
+
+
+def test_saving_the_settings_keeps_the_download_folder(tmp_path: Path, monkeypatch) -> None:
+    """``download_dir`` is no DownloadConfig field: a SET_CONFIG keeps it."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    manager = ConfigManager()
+    manager.config_dir.mkdir(parents=True)
+    manager.config_file.write_text('download_dir = "/data/in"\n', encoding="utf-8")
+
+    manager.save_config(DownloadConfig(max_concurrent_files=2))
+
+    assert manager.load_download_dir() == Path("/data/in")
+    assert manager.load_config().max_concurrent_files == 2

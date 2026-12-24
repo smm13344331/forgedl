@@ -6,7 +6,12 @@ version is written in one place, `version` in `[project]` of `pyproject.toml`.
 (`importlib.metadata`), so raising it there is the whole change to the version.
 
 ForgeDL is not published to a package index: a release is a version, its changelog
-section and a git tag.
+section and a git tag. The tag's GitHub release carries the browser extension of that
+version (see [The browser extension](#the-browser-extension)).
+
+The browser extension's manifest, `browser/extension/manifest.json`, has a `version` of
+its own, as every browser extension must: it is always the package's, and a test fails
+when the two differ.
 
 ## While the version is 0.x, a minor release may break things
 
@@ -35,7 +40,8 @@ A release is made from `main`, with its CI green.
 
 1. Choose the version, X.Y.Z, from what is under Unreleased and the rules above.
 2. Raise `version` in `[project]` of `pyproject.toml` to X.Y.Z, and run `uv lock`:
-   the lock holds the project's own version, and CI installs with `--locked`.
+   the lock holds the project's own version, and CI installs with `--locked`. Raise
+   `version` in `browser/extension/manifest.json` to the same X.Y.Z.
 3. In `CHANGELOG.md`, move everything under `## [Unreleased]` under a new heading
    `## [X.Y.Z] - YYYY-MM-DD`, with the day of the release, and leave Unreleased
    empty above it. At the bottom, `[Unreleased]` now compares `vX.Y.Z...HEAD`, and a
@@ -52,3 +58,30 @@ A release is made from `main`, with its CI green.
    ```
 
 6. Check the tag: an install from it prints `forgedl X.Y.Z` for `forgedl --version`.
+7. Check the release the tag made (below): its assets, and in Firefox,
+   `forgedl browser install` adds the extension of version X.Y.Z.
+
+## The browser extension
+
+Pushing the tag runs `.github/workflows/release.yml`. It checks that the tag,
+`pyproject.toml` and the extension's manifest have one version, lints the extension, and
+publishes the GitHub release `vX.Y.Z` with these assets:
+
+- `forgedl-X.Y.Z.xpi`: the extension signed by Mozilla, unlisted on addons.mozilla.org
+  (signed, but not shown on the site). `forgedl browser install` opens it in Firefox;
+  Firefox installs only signed extensions for good.
+- `forgedl-X.Y.Z.zip`: the same extension, unsigned.
+- The wheel and the sdist. The wheel carries the extension's folder, which the Chrome
+  family loads unpacked, and the signed file.
+
+Signing needs the API key of the Mozilla developer account (addons.mozilla.org, Tools,
+Manage API Keys), in the repository's Actions secrets: `AMO_JWT_ISSUER` (the JWT issuer)
+and `AMO_JWT_SECRET` (the JWT secret). The workflow passes them to web-ext through its
+environment only and never prints them. Without them, the release has no `.xpi`, and the
+run warns that it was not signed. Each version can be signed once: a release whose
+signing failed is made again with the next patch version. Mozilla checks every signed
+version automatically and may review its code, which is why the extension's code is
+never minified.
+
+Listing the extension publicly (on addons.mozilla.org or the Chrome Web Store) is not
+part of a release.

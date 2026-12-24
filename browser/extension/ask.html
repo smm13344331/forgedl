@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Save with ForgeDL</title>
+<link rel="stylesheet" href="ask.css">
+</head>
+<body>
+<main>
+<p class="file">
+  <strong id="name"></strong><br>
+  <span class="hint" id="about"></span>
+</p>
+<form id="form">
+  <label for="dir">Save to</label>
+  <div class="row">
+    <input id="dir" name="dir" required>
+    <button type="button" id="choose">Choose…</button>
+  </div>
+  <p class="hint" id="recent" hidden></p>
+  <p class="hint" id="problem" hidden></p>
+  <div class="actions">
+    <button type="button" id="cancel">Cancel</button>
+    <button type="submit" id="download" autofocus>Download</button>
+  </div>
+</form>
+</main>
+<script type="module" src="ask.js"></script>
+</body>
+</html>

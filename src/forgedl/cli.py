@@ -1451,5 +1451,133 @@ def service_status() -> None:
 app.add_typer(service_app, name="service")
 
 
+# Browser extension command group (#22)
+browser_app = typer.Typer(
+    name="browser",
+    help="Send downloads from Firefox and the Chrome family to ForgeDL.",
+    no_args_is_help=True,
+)
+
+
+@browser_app.command("install")
+def browser_install(
+    browsers: list[str] | None = typer.Option(
+        None,
+        "--browser",
+        "-b",
+        help=(
+            "Only this browser (firefox, chrome, chromium, brave, edge or "
+            "vivaldi); give it again for another. By default: each one installed."
+        ),
+        metavar="NAME",
+        show_default=False,
+    ),
+    no_open: bool = typer.Option(
+        False,
+        "--no-open",
+        help="Register the helper only; open no browser.",
+    ),
+    xpi: Path | None = typer.Option(
+        None,
+        "--xpi",
+        help="The signed Firefox file to open, in place of this version's.",
+        show_default=False,
+    ),
+) -> None:
+    """Install the browser extension in each installed browser.
+
+    It registers ForgeDL's helper with each browser, then opens the extension
+    in it. Firefox asks to Add the extension signed by Mozilla. In the Chrome
+    family the extensions page opens, and the command says which buttons load
+    the extension's folder, once.
+    """
+    from .browser import extension_dir
+    from .browser import install as setup
+
+    places = setup.Places.here()
+    try:
+        chosen = setup.by_keys(browsers) if browsers else setup.installed(places)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--browser") from exc
+    if not chosen:
+        console.print(
+            "[red]Error:[/] No Firefox or Chrome-family browser was found. "
+            "Name one with --browser."
+        )
+        raise typer.Exit(code=1)
+
+    for browser, manifest in setup.register(places, chosen):
+        _say(f"Registered ForgeDL's helper with {browser.name}: {manifest}")
+    if no_open:
+        return
+
+    try:
+        folder = extension_dir()
+    except FileNotFoundError as exc:
+        console.print(f"[red]Error:[/] {_escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+
+    for browser in chosen:
+        program = setup.find_program(browser)
+        console.print()
+        if browser.family == setup.FIREFOX:
+            _open_in_firefox(setup, places, program, folder, xpi)
+            continue
+        if program is None:
+            _say(f"{browser.name}'s program was not found to open it.")
+        else:
+            setup.launch([program, browser.extensions_page])
+        for line in setup.chrome_steps(browser, folder):
+            _say(line)
+
+
+def _say(text: str) -> None:
+    """Print plain text, a path in it unbroken so it can be copied."""
+    console.print(_escape(text), soft_wrap=True)
+
+
+def _open_in_firefox(setup, places, program, folder: Path, xpi: Path | None) -> None:
+    """Open the signed extension file in Firefox, which asks to Add it."""
+    version = api.client_version()
+    if xpi is not None and not xpi.is_file():
+        console.print(f"[red]Error:[/] {_escape(str(xpi))} is not a file.")
+        raise typer.Exit(code=1)
+    try:
+        signed = xpi or setup.signed_file(version, places)
+    except setup.NoSignedFile as exc:
+        _say(f"Firefox: forgedl {version} has no signed extension file ({exc}).")
+        for line in setup.firefox_steps_without_file(folder):
+            _say(line)
+        return
+    if program is None:
+        _say(
+            "Firefox's program was not found. Open this file in Firefox and "
+            f"click Add: {signed}"
+        )
+        return
+    setup.launch([program, str(signed)])
+    _say(f"Firefox opens the signed extension: click Add ({signed}).")
+
+
+@browser_app.command("uninstall")
+def browser_uninstall() -> None:
+    """Remove ForgeDL's helper from every browser.
+
+    The extension itself is removed in each browser's add-ons or extensions
+    page.
+    """
+    from .browser import install as setup
+
+    removed = setup.unregister(setup.Places.here())
+    if not removed:
+        console.print("ForgeDL's helper was not registered with any browser.")
+        return
+    for browser, manifest in removed:
+        _say(f"Removed ForgeDL's helper from {browser.name}: {manifest}")
+
+
+app.add_typer(browser_app, name="browser")
+
+
 if __name__ == "__main__":
     app()
