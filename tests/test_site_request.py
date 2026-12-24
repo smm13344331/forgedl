@@ -107,3 +107,38 @@ async def test_values_are_sent_as_the_browser_keeps_them():
     jar = site.cookie_jar()
     sent = jar.filter_cookies(URL("http://127.0.0.1/x"))["token"]
     assert sent.coded_value == raw
+
+
+async def test_a_request_sends_the_cookies_and_headers_as_given():
+    from aiohttp import ClientTimeout, web
+
+    from forgedl.downloader import http_session
+
+    seen = {}
+
+    async def echo(request):
+        seen.update(request.headers)
+        return web.Response(text="ok")
+
+    app = web.Application()
+    app.router.add_get("/x", echo)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site_server = web.TCPSite(runner, "127.0.0.1", 0)
+    await site_server.start()
+    port = site_server._server.sockets[0].getsockname()[1]
+    site = SiteRequest(
+        cookies=(SiteCookie("token", "abc,def", "127.0.0.1"),
+                 SiteCookie("session", SECRET, "127.0.0.1")),
+        referer="http://127.0.0.1/page.html",
+        user_agent="TestBrowser/1.0",
+    )
+    try:
+        async with http_session(ClientTimeout(total=10), site) as session:
+            async with session.get(f"http://127.0.0.1:{port}/x") as response:
+                assert response.status == 200
+    finally:
+        await runner.cleanup()
+    assert sorted(seen["Cookie"].split("; ")) == ["session=" + SECRET, "token=abc,def"]
+    assert seen["Referer"] == "http://127.0.0.1/page.html"
+    assert seen["User-Agent"] == "TestBrowser/1.0"

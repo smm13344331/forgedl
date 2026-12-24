@@ -16,7 +16,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
-from http.cookies import CookieError, SimpleCookie
+from http.cookies import CookieError, Morsel
 
 import aiohttp
 from yarl import URL
@@ -168,13 +168,15 @@ class SiteRequest:
         jar = aiohttp.CookieJar(unsafe=True, quote_cookie=False)
         left_out = 0
         for cookie in self.cookies:
-            morsels: SimpleCookie = SimpleCookie()
+            # The value is the morsel's coded value as it is: Python's cookies
+            # would quote some ("abc,def" as "abc\054def"), and older aiohttp
+            # sends the coded value.
+            morsel: Morsel = Morsel()
             try:
-                morsels[cookie.name] = cookie.value
+                morsel.set(cookie.name, cookie.value, cookie.value)
             except CookieError:
                 left_out += 1
                 continue
-            morsel = morsels[cookie.name]
             morsel["path"] = cookie.path
             if not cookie.host_only:
                 morsel["domain"] = cookie.domain
@@ -187,7 +189,7 @@ class SiteRequest:
             except ValueError:
                 left_out += 1
                 continue
-            jar.update_cookies(morsels, response_url=origin)
+            jar.update_cookies({cookie.name: morsel}, response_url=origin)
         if left_out:
             logger.warning(
                 "Left out %d cookie(s) of a hand-over that HTTP cannot send", left_out
