@@ -14,9 +14,9 @@ from pathlib import Path
 
 import pytest
 
-from forgedl.cli import get_database_path
 from forgedl.service.ipc import IPCProtocol
 from forgedl.service.lifecycle import ServiceLifecycle
+from forgedl.utils import get_database_path
 
 
 class TestServiceLifecycleUnit:
@@ -780,23 +780,26 @@ class TestDatabaseLockCoordination:
 
     def test_cli_flush_uses_ipc(self, tmp_path: Path) -> None:
         """Verify CLI flush uses IPC for deletion."""
-        # The flush_downloads function uses send_ipc_request
+        # flush deletes through the client API, which sends DELETE_HISTORY.
         # This is verified by inspecting the code path
         import inspect
 
+        from forgedl.api import ServiceAPI
         from forgedl.cli import flush_downloads
         source = inspect.getsource(flush_downloads)
-        assert 'send_ipc_request' in source or 'DELETE_HISTORY' in source
+        assert 'client.delete(' in source
+        assert 'DELETE_HISTORY' in inspect.getsource(ServiceAPI.delete)
 
     def test_cli_list_uses_ipc(self, tmp_path: Path) -> None:
         """Verify CLI list operations use IPC."""
-        # CLI list operation should use IPC
-        # Check the list_downloads implementation
+        # CLI list goes through the client API, which sends LIST_DOWNLOADS.
         import inspect
 
+        from forgedl.api import ServiceAPI
         from forgedl.cli import list_downloads
         source = inspect.getsource(list_downloads)
-        assert 'send_ipc_request' in source or 'LIST_DOWNLOADS' in source
+        assert 'client.list_downloads(' in source
+        assert 'LIST_DOWNLOADS' in inspect.getsource(ServiceAPI.list_downloads)
 
 
 class TestELifecycleReconciliation:
@@ -925,26 +928,31 @@ class TestELifecycleReconciliation:
     # --- 4. CLI uses IPC for all operations ----------------------
 
     def test_cli_list_uses_ipc(self) -> None:
-        """The CLI list/info command bodies use send_ipc_request."""
+        """The CLI list/info command bodies go through the client API's IPC."""
         import inspect
 
+        from forgedl.api import ServiceAPI
         from forgedl.cli import info, list_downloads
 
         list_src = inspect.getsource(list_downloads)
         info_src = inspect.getsource(info)
 
         # Both must use IPC
-        assert "send_ipc_request" in list_src or "LIST_DOWNLOADS" in list_src
-        assert "send_ipc_request" in info_src or "GET_DOWNLOAD" in info_src
+        assert "client.list_downloads(" in list_src
+        assert "client.info(" in info_src
+        assert "LIST_DOWNLOADS" in inspect.getsource(ServiceAPI.list_downloads)
+        assert "GET_DOWNLOAD" in inspect.getsource(ServiceAPI.info)
 
     def test_cli_download_uses_ipc(self) -> None:
-        """The CLI download command bodies use send_ipc_request."""
+        """The CLI download command body goes through the client API's IPC."""
         import inspect
 
+        from forgedl.api import ServiceAPI
         from forgedl.cli import download
 
         src = inspect.getsource(download)
-        assert "send_ipc_request" in src or "ADD_DOWNLOAD" in src
+        assert "client.add(" in src
+        assert "ADD_DOWNLOAD" in inspect.getsource(ServiceAPI.add)
 
     def test_cli_list_info_run_under_shared_lock(self, tmp_path: Path) -> None:
         """A second reader times out while an exclusive holder is active.
@@ -988,19 +996,24 @@ class TestELifecycleReconciliation:
         """Download command uses IPC."""
         import inspect
 
+        from forgedl.api import ServiceAPI
         from forgedl.cli import download
 
         src = inspect.getsource(download)
-        assert "ADD_DOWNLOAD" in src
+        assert "client.add(" in src
+        assert "ADD_DOWNLOAD" in inspect.getsource(ServiceAPI.add)
 
     def test_cli_flush_uses_ipc(self, tmp_path: Path) -> None:
         """CLI flush uses IPC for deletion."""
         import inspect
 
+        from forgedl.api import ServiceAPI
         from forgedl.cli import flush_downloads
 
         src = inspect.getsource(flush_downloads)
-        assert "DELETE_HISTORY" in src or "GET_HISTORY" in src
+        assert "client.flushable(" in src and "client.delete(" in src
+        assert "GET_HISTORY" in inspect.getsource(ServiceAPI.history)
+        assert "DELETE_HISTORY" in inspect.getsource(ServiceAPI.delete)
         # No direct database access
         assert "database.delete_downloads" not in src
 
@@ -1571,7 +1584,7 @@ class TestRestartDatabasePreservation:
         from forgedl.database import DownloadDatabase
         from forgedl.models import Download, DownloadStatus
 
-        # The service opens the canonical path via cli.get_database_path().
+        # The service opens the canonical path via utils.get_database_path().
         database = DownloadDatabase(get_database_path())
         database.connect()
         download = Download(
@@ -1665,7 +1678,7 @@ class TestRestartDatabasePreservation:
 
     def test_cli_and_service_agree_on_database_path(self, tmp_path) -> None:
         """CLI and service resolve the same canonical database location."""
-        # Both the CLI helper and the service use cli.get_database_path().
+        # Both the CLI helper and the service use utils.get_database_path().
         from forgedl.database import DownloadDatabase
         from forgedl.models import Download, DownloadStatus
 

@@ -21,12 +21,12 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TypeVar
 
-from ..cli import get_database_path
 from ..config import ConfigManager
 from ..database import DownloadDatabase
 from ..downloader import DownloadManager
 from ..models import Download, DownloadConfig, DownloadStatus
 from ..progress import ChunkProgress, DownloadProgress, ProgressCallbacks
+from ..utils import filename_from_url, get_database_path, get_next_download_id
 from .events import ChunkProgress as ChunkProgressEvent
 from .events import (
     ChunkState,
@@ -94,7 +94,7 @@ class DownloadService:
         """
         # Connect to the canonical application database. The service must use
         # exactly the same database path the CLI resolves (via
-        # `cli.get_database_path`) so that restarts preserve access to every
+        # `utils.get_database_path`) so that restarts preserve access to every
         # existing download record. Using an isolated per-runtime path would
         # make the service open an empty database after a restart, so the
         # records previously created by the CLI would become invisible.
@@ -460,10 +460,7 @@ class DownloadService:
 
         output_path = Path(params.get("output_path", ""))
         if not output_path:
-            from ..cli import filename_from_url
             output_path = Path(filename_from_url(url))
-
-        from ..cli import get_next_download_id
 
         if not self.database:
             return {"error": {"code": 500, "message": "Database not initialized"}}

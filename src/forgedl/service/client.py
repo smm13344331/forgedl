@@ -1,9 +1,9 @@
 """The one client for the service's IPC socket.
 
-The interactive app, the CLI's download progress (``download --watch``) and
-:class:`~forgedl.service.lifecycle.ServiceLifecycle`'s requests (which every
-CLI command that talks to the service goes through) all use
-:class:`IPCClient`.
+The client API (:mod:`forgedl.api`) uses :class:`IPCClient`: its event
+stream is the interactive app's connection and the CLI's download progress
+(``download --watch``), and its requests from the CLI go through
+:class:`~forgedl.service.lifecycle.ServiceLifecycle`'s, which use it too.
 
 A client owns its socket and one reader thread. The reader reads every frame
 the service sends and hands it on:

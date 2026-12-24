@@ -4,12 +4,14 @@ This module runs a **single producer thread** that owns all network I/O to the
 background service. It keeps the render and command loops completely free of
 blocking socket operations.
 
+It reaches the service only through the client API (:mod:`forgedl.api`).
 Responsibilities:
 
-- Ensure the background service is running (:class:`ServiceLifecycle`).
-- Connect the IPC client and subscribe to the service's event stream
-  (:mod:`forgedl.service.events`): a snapshot of every download with its
-  chunks, then one typed event per change, each with a sequence number.
+- Ensure the background service is running (:func:`forgedl.api.ensure_service`).
+- Connect and subscribe to the service's event stream
+  (:class:`forgedl.api.EventStream`, :mod:`forgedl.service.events`): a
+  snapshot of every download with its chunks, then one typed event per
+  change, each with a sequence number.
 - Fold each event into the downloads (:class:`StreamState`) and publish an
   immutable :class:`AppSnapshot` to the shared :class:`AppState`.
 - When a sequence number is skipped (an event was lost), ask the service for a
@@ -22,8 +24,8 @@ The loop never blocks input or rendering: it reads events with a bounded
 timeout and yields between them.
 
 The command interface must never touch the socket directly; it hands parsed
-commands to the injected ``CommandExecutor``, which calls back into the IPC
-client via :meth:`ServiceProducer.submit`.
+commands to the injected ``CommandExecutor``, which sends them through the
+client API on the producer's connection (:attr:`ServiceProducer.api`).
 """
 
 from __future__ import annotations
@@ -32,6 +34,7 @@ import concurrent.futures
 import threading
 import time
 
+from ..api import EventStream, ServiceAPI, ServiceError, ensure_service
 from ..service.events import EventDecoder, Outcome, StreamState
 from ..service.lifecycle import ServiceLifecycle
 from .app_state import AppSnapshotBuilder, AppState
@@ -61,7 +64,9 @@ class ServiceProducer:
 
     :param app_state: The shared, immutable snapshot bus.
     :param lifecycle: Service lifecycle manager (socket paths, start/stop).
-    :param ipc_client: The :class:`~forgedl.service.client.IPCClient`.
+    :param ipc_client: The connection: an :class:`~forgedl.api.EventStream`,
+        or the :class:`~forgedl.service.client.IPCClient` (or a stand-in) one
+        is made around.
     :param decoder: Decodes the stream (skips and logs what it cannot read).
     :param reconnect_first: The first wait after the connection goes.
     :param reconnect_cap: The longest wait between reconnect attempts.
@@ -79,7 +84,11 @@ class ServiceProducer:
     ) -> None:
         self._state = app_state
         self._lifecycle = lifecycle
+        if not isinstance(ipc_client, EventStream):
+            ipc_client = EventStream(ipc_client)
         self._ipc = ipc_client
+        # The commands' requests, sent on the subscribed connection.
+        self.api = ServiceAPI(send=self._ipc.send)
         self._stream = StreamState(decoder)
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -96,10 +105,10 @@ class ServiceProducer:
     # -- lifecycle -------------------------------------------------------
     def ensure_service(self) -> bool:
         """Ensure the background service is running."""
-        if not self._lifecycle.is_service_running():
-            success, error = self._lifecycle.start_detached_service()
-            if not success:
-                return False
+        try:
+            ensure_service(self._lifecycle)
+        except ServiceError:
+            return False
         return True
 
     def connect(self) -> bool:
@@ -161,10 +170,8 @@ class ServiceProducer:
             self._stream.reset()
             if not self._ipc.connect():
                 return False
-            error = self._ipc.subscribe(timeout=_SUBSCRIBE_TIMEOUT)
+            self._ipc.subscribe(timeout=_SUBSCRIBE_TIMEOUT)
         except Exception:
-            error = "subscribe failed"
-        if error is not None:
             self._ipc.disconnect()
             return False
         self._subscribed = True
@@ -221,10 +228,8 @@ class ServiceProducer:
         connection is dropped and the reconnect brings a snapshot instead.
         """
         try:
-            error = self._ipc.subscribe(timeout=_SUBSCRIBE_TIMEOUT)
+            self._ipc.subscribe(timeout=_SUBSCRIBE_TIMEOUT)
         except Exception:
-            error = "subscribe failed"
-        if error is not None:
             self._ipc.disconnect()
 
     def _publish(self) -> None:
@@ -233,17 +238,3 @@ class ServiceProducer:
                 self._stream.ordered(), connection=self._state.snapshot.connection
             )
         )
-
-    # -- command submission (called from the command executor) -----------
-    def submit(self, method: str, params: dict):
-        """Send a single IPC request and return ``(result, error)``.
-
-        The command executor runs this on a background thread, so a slow request
-        (e.g. ``LIST_DOWNLOADS``) can never block the input/render loop.
-        """
-        if not self._ipc.is_connected():
-            return None, "Not connected to service"
-        try:
-            return self._ipc.send_request(method, params)
-        except Exception as exc:  # pragma: no cover - defensive
-            return None, str(exc)

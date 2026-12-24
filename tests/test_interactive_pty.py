@@ -588,9 +588,9 @@ class TestInteractivePTY:
         disconnected; when it starts again the dashboard reconnects and
         rebuilds the list from the new snapshot, with a record written while
         the service was down."""
-        from forgedl.cli import get_database_path
         from forgedl.database import DownloadDatabase
         from forgedl.models import Download, DownloadStatus
+        from forgedl.utils import get_database_path
 
         session = self._start_session(runtime_env)
         try:

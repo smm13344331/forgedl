@@ -6,6 +6,7 @@ import pytest
 from rich.console import Console
 from typer.testing import CliRunner
 
+import forgedl.api as api
 import forgedl.cli as cli
 
 
@@ -48,8 +49,8 @@ class TestDownloadIPC:
                 return True, None
 
         # Patch the send_ipc_request in the CLI module
-        monkeypatch.setattr(cli, "send_ipc_request", mock_send_ipc_request)
-        monkeypatch.setattr(cli, "filename_from_url", lambda url: "file.bin")
+        monkeypatch.setattr(api, "send_ipc_request", mock_send_ipc_request)
+        monkeypatch.setattr(api, "filename_from_url", lambda url: "file.bin")
 
         # Also need to patch how ServiceLifecycle is called inside functions
         import forgedl.service.lifecycle as lifecycle_module
@@ -115,8 +116,8 @@ class TestDownloadIPC:
             return True, {"download_id": 1, "status": "completed"}, None
 
         monkeypatch.setattr(lifecycle_module, "ServiceLifecycle", lambda: MockLifecycle())
-        monkeypatch.setattr(cli, "send_ipc_request", mock_send_ipc)
-        monkeypatch.setattr(cli, "filename_from_url", lambda url: "file.bin")
+        monkeypatch.setattr(api, "send_ipc_request", mock_send_ipc)
+        monkeypatch.setattr(api, "filename_from_url", lambda url: "file.bin")
 
         runner = CliRunner()
         result = runner.invoke(
@@ -147,7 +148,7 @@ class TestListIPC:
             def is_service_running(self):
                 return True
 
-        monkeypatch.setattr(cli, "send_ipc_request", mock_send_ipc_request)
+        monkeypatch.setattr(api, "send_ipc_request", mock_send_ipc_request)
         monkeypatch.setattr(lifecycle_module, "ServiceLifecycle", lambda: MockLifecycle())
 
         runner = CliRunner()
@@ -207,7 +208,7 @@ class TestInfoIPC:
             def is_service_running(self):
                 return True
 
-        monkeypatch.setattr(cli, "send_ipc_request", mock_send_ipc_request)
+        monkeypatch.setattr(api, "send_ipc_request", mock_send_ipc_request)
         monkeypatch.setattr(lifecycle_module, "ServiceLifecycle", lambda: MockLifecycle())
 
         runner = CliRunner()
@@ -257,7 +258,7 @@ class TestFlushIPC:
             def is_service_running(self):
                 return True
 
-        monkeypatch.setattr(cli, "send_ipc_request", mock_send_ipc_request)
+        monkeypatch.setattr(api, "send_ipc_request", mock_send_ipc_request)
         monkeypatch.setattr(lifecycle_module, "ServiceLifecycle", lambda: MockLifecycle())
 
         runner = CliRunner()
@@ -305,7 +306,7 @@ class TestLifecycleCommandsIPC:
             def is_service_running(self):
                 return True
 
-        monkeypatch.setattr(cli, "send_ipc_request", mock_send_ipc_request)
+        monkeypatch.setattr(api, "send_ipc_request", mock_send_ipc_request)
         monkeypatch.setattr(lifecycle_module, "ServiceLifecycle", lambda: MockLifecycle())
 
         runner = CliRunner()
@@ -338,7 +339,7 @@ class TestFlushAllIPC:
             def is_service_running(self):
                 return True
 
-        monkeypatch.setattr(cli, "send_ipc_request", mock_send_ipc_request)
+        monkeypatch.setattr(api, "send_ipc_request", mock_send_ipc_request)
         monkeypatch.setattr(lifecycle_module, "ServiceLifecycle", lambda: MockLifecycle())
 
         runner = CliRunner()
@@ -363,7 +364,7 @@ class TestFlushAllIPC:
                 return True, {"deleted": 0}, None
             return False, None, "Unexpected"
 
-        monkeypatch.setattr(cli, "send_ipc_request", mock_send_ipc_request)
+        monkeypatch.setattr(api, "send_ipc_request", mock_send_ipc_request)
         monkeypatch.setattr(lifecycle_module, "ServiceLifecycle", lambda: MockLifecycle())
 
         runner = CliRunner()
@@ -410,7 +411,7 @@ class TestFlushDefaultBehavior:
             def is_service_running(self):
                 return True
 
-        monkeypatch.setattr(cli, "send_ipc_request", mock_send_ipc_request)
+        monkeypatch.setattr(api, "send_ipc_request", mock_send_ipc_request)
         monkeypatch.setattr(lifecycle_module, "ServiceLifecycle", lambda: MockLifecycle())
 
         runner = CliRunner()
@@ -441,7 +442,7 @@ class TestServiceStart:
                 return True, None
 
         mock_lifecycle = MockLifecycle()
-        monkeypatch.setattr(cli, "get_lifecycle", lambda: mock_lifecycle)
+        monkeypatch.setattr(api, "get_lifecycle", lambda: mock_lifecycle)
 
         runner = CliRunner()
         result = runner.invoke(cli.app, ["service", "start"])
@@ -460,7 +461,7 @@ class TestServiceStart:
                 return True, None
 
         mock_lifecycle = MockLifecycle()
-        monkeypatch.setattr(cli, "get_lifecycle", lambda: mock_lifecycle)
+        monkeypatch.setattr(api, "get_lifecycle", lambda: mock_lifecycle)
 
         runner = CliRunner()
         result = runner.invoke(cli.app, ["service", "start"])
@@ -486,7 +487,7 @@ class TestServiceStop:
                 return True
 
         mock_lifecycle = MockLifecycle()
-        monkeypatch.setattr(cli, "get_lifecycle", lambda: mock_lifecycle)
+        monkeypatch.setattr(api, "get_lifecycle", lambda: mock_lifecycle)
 
         runner = CliRunner()
         result = runner.invoke(cli.app, ["service", "stop"])
@@ -505,7 +506,7 @@ class TestServiceStop:
                 return False
 
         mock_lifecycle = MockLifecycle()
-        monkeypatch.setattr(cli, "get_lifecycle", lambda: mock_lifecycle)
+        monkeypatch.setattr(api, "get_lifecycle", lambda: mock_lifecycle)
 
         runner = CliRunner()
         result = runner.invoke(cli.app, ["service", "stop"])
@@ -533,7 +534,7 @@ class TestServiceRestart:
                 return True, None
 
         mock_lifecycle = MockLifecycle()
-        monkeypatch.setattr(cli, "get_lifecycle", lambda: mock_lifecycle)
+        monkeypatch.setattr(api, "get_lifecycle", lambda: mock_lifecycle)
 
         runner = CliRunner()
         result = runner.invoke(cli.app, ["service", "restart"])
@@ -560,7 +561,7 @@ class TestServiceRestart:
                 return True, None
 
         mock_lifecycle = MockLifecycle()
-        monkeypatch.setattr(cli, "get_lifecycle", lambda: mock_lifecycle)
+        monkeypatch.setattr(api, "get_lifecycle", lambda: mock_lifecycle)
 
         runner = CliRunner()
         result = runner.invoke(cli.app, ["service", "restart"])
@@ -582,7 +583,7 @@ class TestServiceStatus:
                 return False
 
         mock_lifecycle = MockLifecycle()
-        monkeypatch.setattr(cli, "get_lifecycle", lambda: mock_lifecycle)
+        monkeypatch.setattr(api, "get_lifecycle", lambda: mock_lifecycle)
 
         runner = CliRunner()
         result = runner.invoke(cli.app, ["service", "status"])
@@ -610,8 +611,8 @@ class TestServiceStatus:
                 return True
 
         mock_lifecycle = MockLifecycle()
-        monkeypatch.setattr(cli, "get_lifecycle", lambda: mock_lifecycle)
-        monkeypatch.setattr(cli, "send_ipc_request", mock_send_ipc_request)
+        monkeypatch.setattr(api, "get_lifecycle", lambda: mock_lifecycle)
+        monkeypatch.setattr(api, "send_ipc_request", mock_send_ipc_request)
 
         runner = CliRunner()
         result = runner.invoke(cli.app, ["service", "status"])
@@ -679,9 +680,9 @@ class TestDownloadWatch:
         def mock_send_ipc_request(method, params):
             return True, {"download_id": 1, "status": "pending"}, None
 
-        monkeypatch.setattr(cli, "send_ipc_request", mock_send_ipc_request)
+        monkeypatch.setattr(api, "send_ipc_request", mock_send_ipc_request)
         monkeypatch.setattr(lifecycle_module, "ServiceLifecycle", lambda: MockLifecycle())
-        monkeypatch.setattr(cli, "filename_from_url", lambda url: "file.bin")
+        monkeypatch.setattr(api, "filename_from_url", lambda url: "file.bin")
 
         runner = CliRunner()
         result = runner.invoke(cli.app, ["download", "https://example.com/file.bin"])
@@ -915,7 +916,7 @@ class TestBulkRetryIPC:
             def is_service_running(self):
                 return True
 
-        monkeypatch.setattr(cli, "send_ipc_request", mock_send_ipc_request)
+        monkeypatch.setattr(api, "send_ipc_request", mock_send_ipc_request)
         monkeypatch.setattr(lifecycle_module, "ServiceLifecycle", lambda: MockLifecycle())
 
         runner = CliRunner()
@@ -941,7 +942,7 @@ class TestBulkRetryIPC:
             def is_service_running(self):
                 return True
 
-        monkeypatch.setattr(cli, "send_ipc_request", mock_send_ipc_request)
+        monkeypatch.setattr(api, "send_ipc_request", mock_send_ipc_request)
         monkeypatch.setattr(lifecycle_module, "ServiceLifecycle", lambda: MockLifecycle())
 
         runner = CliRunner()
@@ -970,7 +971,7 @@ class TestBulkResumeIPC:
             def is_service_running(self):
                 return True
 
-        monkeypatch.setattr(cli, "send_ipc_request", mock_send_ipc_request)
+        monkeypatch.setattr(api, "send_ipc_request", mock_send_ipc_request)
         monkeypatch.setattr(lifecycle_module, "ServiceLifecycle", lambda: MockLifecycle())
 
         runner = CliRunner()
@@ -996,7 +997,7 @@ class TestBulkResumeIPC:
             def is_service_running(self):
                 return True
 
-        monkeypatch.setattr(cli, "send_ipc_request", mock_send_ipc_request)
+        monkeypatch.setattr(api, "send_ipc_request", mock_send_ipc_request)
         monkeypatch.setattr(lifecycle_module, "ServiceLifecycle", lambda: MockLifecycle())
 
         runner = CliRunner()
@@ -1024,7 +1025,7 @@ class TestBulkVerifyIPC:
             def is_service_running(self):
                 return True
 
-        monkeypatch.setattr(cli, "send_ipc_request", mock_send_ipc_request)
+        monkeypatch.setattr(api, "send_ipc_request", mock_send_ipc_request)
         monkeypatch.setattr(lifecycle_module, "ServiceLifecycle", lambda: MockLifecycle())
 
         runner = CliRunner()
@@ -1049,7 +1050,7 @@ class TestBulkVerifyIPC:
             def is_service_running(self):
                 return True
 
-        monkeypatch.setattr(cli, "send_ipc_request", mock_send_ipc_request)
+        monkeypatch.setattr(api, "send_ipc_request", mock_send_ipc_request)
         monkeypatch.setattr(lifecycle_module, "ServiceLifecycle", lambda: MockLifecycle())
 
         runner = CliRunner()
@@ -1128,7 +1129,7 @@ class TestBulkPauseIPC:
             def is_service_running(self):
                 return True
 
-        monkeypatch.setattr(cli, "send_ipc_request", mock_send_ipc_request)
+        monkeypatch.setattr(api, "send_ipc_request", mock_send_ipc_request)
         monkeypatch.setattr(lifecycle_module, "ServiceLifecycle", lambda: MockLifecycle())
 
         runner = CliRunner()
@@ -1154,7 +1155,7 @@ class TestBulkPauseIPC:
             def is_service_running(self):
                 return True
 
-        monkeypatch.setattr(cli, "send_ipc_request", mock_send_ipc_request)
+        monkeypatch.setattr(api, "send_ipc_request", mock_send_ipc_request)
         monkeypatch.setattr(lifecycle_module, "ServiceLifecycle", lambda: MockLifecycle())
 
         runner = CliRunner()

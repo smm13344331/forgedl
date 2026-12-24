@@ -1,6 +1,19 @@
 
-"""Utility functions for Forge-DL."""
+"""Utility functions for Forge-DL.
 
+The CLI, the interactive app and the service share these, so none of them
+imports another's front end: where the database lives, the next download id,
+a URL's file name and reading a file of URLs.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .database import DownloadDatabase
 
 
 def format_bytes(size: int | None) -> str:
@@ -37,3 +50,95 @@ def calculate_progress(total: int | None, downloaded: int) -> float:
         raise ValueError("Downloaded bytes cannot exceed total bytes")
 
     return (downloaded / total) * 100.0
+
+
+def get_database_path() -> Path:
+    """Return the XDG-compliant database path."""
+
+    data_home = os.environ.get("XDG_DATA_HOME")
+
+    if data_home:
+        base = Path(data_home)
+        if not base.is_absolute():
+            base = Path.home() / ".local" / "share"
+    else:
+        base = Path.home() / ".local" / "share"
+
+    return base / "forgedl" / "downloads.db"
+
+
+def get_next_download_id(database: DownloadDatabase) -> int:
+    """Generate the next download ID."""
+
+    downloads = database.list_downloads()
+    return max((item.id for item in downloads), default=0) + 1
+
+
+def filename_from_url(url: str) -> str:
+    """Extract a filename from a URL."""
+
+    from urllib.parse import unquote, urlsplit
+
+    path = urlsplit(url).path
+    filename = unquote(Path(path).name)
+
+    if not filename or filename in (".", ".."):
+        return "download.bin"
+
+    return filename
+
+
+def is_http_url(url: str) -> bool:
+    """Check whether a URL is a valid HTTP or HTTPS URL."""
+
+    from urllib.parse import urlsplit
+
+    try:
+        parsed = urlsplit(url)
+        return (
+            parsed.scheme in ("http", "https")
+            and bool(parsed.netloc)
+        )
+    except ValueError:
+        return False
+
+
+def read_url_file(input_file: Path) -> list[str]:
+    """Read URLs from a text file."""
+
+
+    input_file = input_file.expanduser()
+
+    try:
+        contents = input_file.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValueError(
+            f"Cannot read input file '{input_file}': {exc}"
+        ) from exc
+
+    urls = []
+    invalid_lines = []
+
+    for line_number, line in enumerate(contents.splitlines(), start=1):
+        url = line.strip()
+
+        # Ignore empty lines and comments.
+        if not url or url.startswith("#"):
+            continue
+
+        if not is_http_url(url):
+            invalid_lines.append(line_number)
+            continue
+
+        urls.append(url)
+
+    if invalid_lines:
+        lines = ", ".join(str(number) for number in invalid_lines)
+        raise ValueError(
+            f"Invalid URL on line(s): {lines}"
+        )
+
+    if not urls:
+        raise ValueError("The input file contains no URLs.")
+
+    return urls

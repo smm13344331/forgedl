@@ -130,6 +130,26 @@
 - Tests: `tests/test_socket_path.py` (a 150-character runtime folder starts and a
   client connects; a start failure's cause reaches the CLI)
 
+### ✅ COMPLETED - One Client API for the CLI and the App (#6)
+- `forgedl.api` holds every operation the CLI and the interactive app send to the
+  service: add, list, info, pause, resume, cancel, retry, verify (and their
+  `--all` forms), flush, health, the event stream's subscription, and starting,
+  stopping and checking the service. Each has typed parameters and a typed
+  result; one that does not succeed raises a `ServiceError` whose text is the
+  message to show. It imports no Rich, Typer or prompt_toolkit
+- `cli.py`'s commands, the `service` group's among them, parse their arguments,
+  call the API and print; their output and exit codes are unchanged
+- The interactive app sends its commands through the same API, on its subscribed
+  connection, and starts the service and subscribes through it too
+- `get_database_path`, `get_next_download_id`, `filename_from_url` and
+  `read_url_file` moved from `cli.py` to `utils.py`: the service imports nothing
+  from `cli.py`, so it no longer loads Typer. `open_database` and
+  `create_downloads`, which nothing called, are gone
+- Tests: `tests/test_api.py` (the requests on a fake transport, their errors, the
+  service's start and stop on a fake lifecycle, the event stream, the app's
+  commands through the API, and `forgedl.service` and `forgedl.api` imported in a
+  fresh interpreter with Typer, Rich and prompt_toolkit refused)
+
 ### ⚠️ PENDING - Verification
 - Chunk verification methods implemented
 - State transition infrastructure available
