@@ -28,6 +28,32 @@ from .models import ChunkStatus
 from .progress import DownloadProgress
 from .utils import is_http_url, read_url_file
 
+
+def _hide_flag_types() -> None:
+    """Show no type after a flag in ``--help``.
+
+    Typer 0.29's Rich help puts a type after every option, so each flag reads
+    ``--watch -w <bool>`` though it takes no value; its plain help leaves the
+    type out for a flag or a count. Rich help is made to do the same, for
+    Typer's own ``--help`` and completion flags as well as ours. A Typer
+    without ``TyperOption.display_type_rich`` is left as it is.
+    """
+    option = getattr(getattr(typer, "core", None), "TyperOption", None)
+    shown = getattr(option, "display_type_rich", None)
+    if shown is None or getattr(shown, "_forgedl_flags_hidden", False):
+        return
+
+    def display_type_rich(self, ctx):
+        if getattr(self, "is_flag", False) or getattr(self, "count", False):
+            return None
+        return shown(self, ctx)
+
+    display_type_rich._forgedl_flags_hidden = True
+    option.display_type_rich = display_type_rich
+
+
+_hide_flag_types()
+
 app = typer.Typer(
     name="forgedl",
     help="A simple and reliable command-line download manager.",
@@ -81,7 +107,7 @@ class RichProgressHandler:
         if download_id not in self.download_tasks:
             # Create task for this download
             task = self.progress.add_task(
-                f"ID {download_id}: {progress.filename}",
+                f"ID {download_id}: {markup.escape(progress.filename)}",
                 total=progress.total_bytes,
             )
             self.download_tasks[download_id] = task
@@ -145,7 +171,7 @@ class RichProgressHandler:
             f"  [bright_black]DL{download_id}[/] "
             f"[bright_black]Chunk{chunk_progress.chunk_id}[/] "
             f"[bright_black]{chunk_progress.start_byte:,}-{chunk_progress.end_byte - 1:,}[/] "
-            f"[{status_style}]{status_text}[/]"
+            f"[{status_style}]{markup.escape(status_text)}[/]"
         )
 
         chunk_size = chunk_progress.end_byte - chunk_progress.start_byte
@@ -469,14 +495,15 @@ def download(
             failed += 1
             console.print(
                 f"[red]Failed[/]     "
-                f"{url}: {exc}"
+                f"{markup.escape(url)}: {markup.escape(str(exc))}"
             )
             continue
 
         submitted_ids.append(added.download_id)
         console.print(
             f"[green]Submitted[/]  "
-            f"ID {added.download_id}: {url}  →  {output_path}"
+            f"ID {added.download_id}: {markup.escape(url)}  →  "
+            f"{markup.escape(str(output_path))}"
         )
 
     console.print()
@@ -492,7 +519,7 @@ def download(
             "[cyan]forgedl info <ID>[/] for details."
         )
         console.print(
-            "Use [cyan]forgedl pause <ID>[/], [cyan]forgedl resume <ID>[], "
+            "Use [cyan]forgedl pause <ID>[/], [cyan]forgedl resume <ID>[/], "
             "or [cyan]forgedl cancel <ID>[/] to manage downloads."
         )
 
@@ -627,11 +654,11 @@ def list_downloads() -> None:
 
         table.add_row(
             str(item.id),
-            item.status,
+            markup.escape(item.status),
             integrity,
             f"{item.downloaded_bytes:,}",
             total,
-            item.output_path,
+            markup.escape(item.output_path),
         )
 
     console.print(table)
@@ -661,9 +688,9 @@ def info(
         _fail(exc)
 
     console.print(f"[bold]Download ID:[/] {item.id}")
-    console.print(f"[bold]URL:[/] {item.url}")
-    console.print(f"[bold]Destination:[/] {item.output_path}")
-    console.print(f"[bold]Status:[/] {item.status}")
+    console.print(f"[bold]URL:[/] {markup.escape(item.url)}")
+    console.print(f"[bold]Destination:[/] {markup.escape(item.output_path)}")
+    console.print(f"[bold]Status:[/] {markup.escape(item.status)}")
     console.print(f"[bold]Downloaded:[/] {item.downloaded_bytes:,} bytes")
 
     if item.total_bytes is not None:
@@ -673,9 +700,9 @@ def info(
     else:
         console.print("[bold]Total:[/] Unknown")
 
-    console.print(f"[bold]Error:[/] {item.error or 'None'}")
-    console.print(f"[bold]Created:[/] {item.created_at}")
-    console.print(f"[bold]Updated:[/] {item.updated_at}")
+    console.print(f"[bold]Error:[/] {markup.escape(item.error or 'None')}")
+    console.print(f"[bold]Created:[/] {markup.escape(str(item.created_at))}")
+    console.print(f"[bold]Updated:[/] {markup.escape(str(item.updated_at))}")
 
     # Verification info
     if item.verified_at:
@@ -686,7 +713,7 @@ def info(
         console.print(f"  Verified at: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(ts))}")
 
         if item.sha256:
-            console.print(f"  SHA-256: {item.sha256}")
+            console.print(f"  SHA-256: {markup.escape(item.sha256)}")
 
         if item.actual_size:
             console.print(f"  Actual size: {item.actual_size:,} bytes")
@@ -696,7 +723,7 @@ def info(
                 console.print("  Checksum match: [green]YES[/]")
             else:
                 console.print("  Checksum match: [red]NO[/]")
-                console.print(f"  Expected: {item.expected_sha256}")
+                console.print(f"  Expected: {markup.escape(item.expected_sha256)}")
 
         if item.verification_error:
             console.print(f"  Verification error: {markup.escape(str(item.verification_error))}")
@@ -758,7 +785,7 @@ def flush(
         console.print(f"[yellow]About to delete {len(download_ids)} download record{plural}.[/]")
         if download_ids:
             for d in downloads[:5]:  # Show first 5
-                console.print(f"  ID {d.id}: {d.status}")
+                console.print(f"  ID {d.id}: {markup.escape(d.status)}")
             if len(download_ids) > 5:
                 console.print(f"  ... and {len(download_ids) - 5} more")
         console.print("[yellow]Use --yes to skip confirmation.[/]")
@@ -1027,14 +1054,14 @@ def verify(
     if result.already_verified:
         console.print(f"[green]✓ Download {download_id} was already verified.[/]")
         if result.sha256:
-            console.print(f"  SHA-256: {result.sha256}")
+            console.print(f"  SHA-256: {markup.escape(result.sha256)}")
         return
 
     if result.verified is not None:
         if result.verified:
             console.print(f"[green]✓ Download {download_id} verified successfully.[/]")
             if result.sha256:
-                console.print(f"  SHA-256: {result.sha256}")
+                console.print(f"  SHA-256: {markup.escape(result.sha256)}")
             if result.actual_size is not None:
                 console.print(f"  Size: {result.actual_size:,} bytes")
             if result.verified_at:
@@ -1043,17 +1070,20 @@ def verify(
                 console.print(f"  Verified at: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(ts))}")
             if result.existing_download_error:
                 console.print(
-                    f"  [dim]Original download failure: {result.existing_download_error}[/]"
+                    "  [dim]Original download failure: "
+                    f"{markup.escape(str(result.existing_download_error))}[/]"
                 )
         else:
             # Request accepted; execution completed but verification failed.
-            verror = result.verification_error or "Verification failed"
+            verror = markup.escape(str(result.verification_error or "Verification failed"))
             console.print(f"[red]✗ Download {download_id} verification failed:[/] {verror}")
             if result.actual_size is not None:
                 console.print(f"  Actual size: {result.actual_size:,} bytes")
             if result.sha256 and result.expected_sha256:
-                console.print(f"  Calculated SHA-256: {result.sha256}")
-                console.print(f"  Expected SHA-256:   {result.expected_sha256}")
+                console.print(f"  Calculated SHA-256: {markup.escape(result.sha256)}")
+                console.print(
+                    f"  Expected SHA-256:   {markup.escape(result.expected_sha256)}"
+                )
         return
 
     # 4) Fallback: we never reached a defined outcome. Never imply success just
@@ -1082,9 +1112,9 @@ def _bulk_retry() -> None:
         if status == "submitted":
             console.print(f"ID {dl_id}: [green]Submitted[/]")
         elif status == "skipped":
-            console.print(f"ID {dl_id}: [yellow]Skipped[/] — {result.reason}")
+            console.print(f"ID {dl_id}: [yellow]Skipped[/] — {markup.escape(str(result.reason))}")
         elif status == "failed":
-            console.print(f"ID {dl_id}: [red]Failed[/] — {result.reason}")
+            console.print(f"ID {dl_id}: [red]Failed[/] — {markup.escape(str(result.reason))}")
 
     console.print()
     console.print("Summary:")
@@ -1112,9 +1142,9 @@ def _bulk_resume() -> None:
         if status == "resumed":
             console.print(f"ID {dl_id}: [green]Resumed[/]")
         elif status == "skipped":
-            console.print(f"ID {dl_id}: [yellow]Skipped[/] — {result.reason}")
+            console.print(f"ID {dl_id}: [yellow]Skipped[/] — {markup.escape(str(result.reason))}")
         elif status == "failed":
-            console.print(f"ID {dl_id}: [red]Failed[/] — {result.reason}")
+            console.print(f"ID {dl_id}: [red]Failed[/] — {markup.escape(str(result.reason))}")
 
     console.print()
     console.print("Summary:")
@@ -1142,9 +1172,9 @@ def _bulk_pause() -> None:
         if status == "paused":
             console.print(f"ID {dl_id}: [green]Paused[/]")
         elif status == "skipped":
-            console.print(f"ID {dl_id}: [yellow]Skipped[/] — {result.reason}")
+            console.print(f"ID {dl_id}: [yellow]Skipped[/] — {markup.escape(str(result.reason))}")
         elif status == "failed":
-            console.print(f"ID {dl_id}: [red]Failed[/] — {result.reason}")
+            console.print(f"ID {dl_id}: [red]Failed[/] — {markup.escape(str(result.reason))}")
 
     console.print()
     console.print("Summary:")
@@ -1171,18 +1201,21 @@ def _bulk_verify() -> None:
         if result.verified:
             sha256 = result.sha256 if result.sha256 is not None else "no checksum"
             size = result.size if result.size is not None else 0
-            console.print(f"ID {dl_id}: [green]Verified[/] (SHA-256: {sha256}, Size: {size} bytes)")
+            console.print(
+                f"ID {dl_id}: [green]Verified[/] "
+                f"(SHA-256: {markup.escape(str(sha256))}, Size: {size} bytes)"
+            )
         elif result.missing_file:
             console.print(f"ID {dl_id}: [red]Missing file[/] — destination does not exist")
         elif result.inaccessible:
             error = result.error if result.error is not None else "unknown"
-            console.print(f"ID {dl_id}: [red]Inaccessible[/] — {error}")
+            console.print(f"ID {dl_id}: [red]Inaccessible[/] — {markup.escape(str(error))}")
         elif result.checksum_mismatch:
             console.print(f"ID {dl_id}: [red]Checksum mismatch[/]")
-            console.print(f"  Calculated: {result.sha256}")
-            console.print(f"  Expected:   {result.expected_sha256}")
+            console.print(f"  Calculated: {markup.escape(str(result.sha256))}")
+            console.print(f"  Expected:   {markup.escape(str(result.expected_sha256))}")
         elif result.error:
-            console.print(f"ID {dl_id}: [red]Error[/] — {result.error}")
+            console.print(f"ID {dl_id}: [red]Error[/] — {markup.escape(str(result.error))}")
 
     console.print()
     console.print("Summary:")
@@ -1270,14 +1303,14 @@ def service_stop(
     try:
         stopped = api.stop_service(timeout)
     except api.ShutdownFailed as exc:
-        console.print("[red]Error:[/] Failed to send shutdown request.[/]")
+        console.print("[red]Error:[/] Failed to send shutdown request.")
         raise typer.Exit(code=1) from exc
     except api.StopTimeout as exc:
         # Timeout waiting for service to stop
-        console.print("[red]Error:[/] Service did not stop within timeout.[/]", markup=False)
+        console.print("[red]Error:[/] Service did not stop within timeout.")
         raise typer.Exit(code=1) from exc
     except Exception as e:
-        console.print(f"[red]Error waiting for service termination:[/] {markup.escape(str(e))}", markup=False)
+        console.print(f"[red]Error waiting for service termination:[/] {markup.escape(str(e))}")
         raise typer.Exit(code=1) from e
 
     if not stopped:
@@ -1312,13 +1345,13 @@ def service_restart(
         try:
             api.stop_service(timeout, lifecycle, grace=api.RESTART_STOP_GRACE)
         except api.ShutdownFailed as exc:
-            console.print("[red]Error:[/] Failed to send shutdown request.[/]")
+            console.print("[red]Error:[/] Failed to send shutdown request.")
             raise typer.Exit(code=1) from exc
         except api.StopTimeout as exc:
-            console.print("[red]Error:[/] Service did not stop within timeout.[/]", markup=False)
+            console.print("[red]Error:[/] Service did not stop within timeout.")
             raise typer.Exit(code=1) from exc
         except Exception as e:
-            console.print(f"[red]Error stopping service:[/] {markup.escape(str(e))}", markup=False)
+            console.print(f"[red]Error stopping service:[/] {markup.escape(str(e))}")
             raise typer.Exit(code=1) from e
         console.print("[green]Existing service stopped.[/]")
 
@@ -1327,7 +1360,10 @@ def service_restart(
     try:
         api.start_service(timeout, lifecycle, log_level=log_level)
     except api.ServiceStartFailed as exc:
-        console.print(f"[red]Error:[/] Failed to start service: {markup.escape(str(exc) or 'unknown error')}[/]")
+        console.print(
+            "[red]Error:[/] Failed to start service: "
+            f"{markup.escape(str(exc) or 'unknown error')}"
+        )
         console.print("[yellow]Service is now stopped.[/]")
         raise typer.Exit(code=1) from exc
 
@@ -1372,7 +1408,7 @@ def service_status() -> None:
     else:
         # IPC request failed - determine if socket exists
         console.print("[red]Service status: UNRESPONSIVE[/]")
-        console.print(f"  IPC error: {status.error}")
+        console.print(f"  IPC error: {markup.escape(str(status.error))}")
         if status.socket_exists:
             console.print("  Socket exists: True (may be stale)")
         else:
