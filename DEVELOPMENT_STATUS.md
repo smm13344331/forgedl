@@ -277,6 +277,17 @@
   expected to fail). Tests: `tests/test_utils.py` (the folder with and without
   `XDG_DATA_HOME`) and `tests/test_downloader.py` (a download's chunks under
   `XDG_DATA_HOME`)
+- A download paused while its chunk files were in `~/.local/share/forgedl/chunks`
+  and resumed with `XDG_DATA_HOME` set elsewhere after that change completed, but
+  read its finished chunks from the old folder and removed only the new one: the
+  old one kept its files for good (5 files, 18,027,216 bytes, for a 20 MiB file
+  paused with 4 of 5 chunks done), and the paused chunk started over. On resume,
+  the files its saved chunks name in the old folder now move to the current one,
+  so the paused chunk asks only for its missing bytes, and the old folder is
+  removed (ARCHITECTURE.md 7). Tests: `tests/test_downloader.py` (a download
+  paused with 4 of 5 chunks done under the home folder and resumed with
+  `XDG_DATA_HOME` set; a home folder no chunk names is left alone; a file that
+  cannot be moved stays where its chunk names it)
 - A connection error on a plain http URL named ssl: aiohttp's text, `Cannot
   connect to host 127.0.0.1:1 ssl:default [Connect call failed ...]`, was passed
   through. It now reads `Cannot connect to host 127.0.0.1:1: Connection refused`

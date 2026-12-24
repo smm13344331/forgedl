@@ -1199,6 +1199,202 @@ async def test_unfinished_chunks_are_kept_under_xdg_data_home(
     assert not (tmp_path / "home").exists()
 
 
+class _HoldingServer:
+    """Serve byte ranges; while ``hold`` is on, the range that starts at
+    ``hold_start`` sends ``sent`` bytes and then waits for ``release``, as a
+    transfer the user pauses part-way does."""
+
+    def __init__(
+        self, data: bytes, etag: str, hold_start: int, sent: int
+    ) -> None:
+        self.data = data
+        self.etag = etag
+        self.hold_start = hold_start
+        self.sent = sent
+        self.hold = True
+        self.release = asyncio.Event()
+        self.ranges: list[str] = []
+
+    async def handler(self, request: web.Request) -> web.StreamResponse:
+        rng = request.headers.get("Range")
+        if rng is None:
+            return web.Response(body=self.data, headers={"ETag": self.etag})
+
+        self.ranges.append(rng)
+        start_text, end_text = rng.removeprefix("bytes=").split("-")
+        start, end = int(start_text), int(end_text)
+        body = self.data[start:end + 1]
+        resp = web.StreamResponse(
+            status=206,
+            headers={
+                "Content-Length": str(len(body)),
+                "Content-Range": f"bytes {start}-{end}/{len(self.data)}",
+                "ETag": self.etag,
+            },
+        )
+        await resp.prepare(request)
+        if self.hold and start == self.hold_start:
+            await resp.write(body[:self.sent])
+            await self.release.wait()
+            raise ConnectionResetError("the transfer was paused")
+        await resp.write(body)
+        return resp
+
+
+@pytest.mark.asyncio
+async def test_chunks_paused_under_home_resume_and_leave_nothing_there(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A download paused while chunk files went to ~/.local/share/forgedl/chunks
+    whatever XDG_DATA_HOME said (before #43), and resumed once they go to
+    $XDG_DATA_HOME/forgedl/chunks, keeps its bytes and leaves no folder in
+    either place once it completes."""
+
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("XDG_DATA_HOME")  # the chunks go under the home folder
+    legacy_chunks = home / ".local" / "share" / "forgedl" / "chunks"
+    payload = bytes((j * 11 + 5) % 251 for j in range(100_000))
+    server = _HoldingServer(payload, '"paused"', hold_start=80_000, sent=7_000)
+
+    app = web.Application()
+    app.router.add_get("/file", server.handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    database = DownloadDatabase(tmp_path / "downloads.db")
+    database.connect()
+    config = DownloadConfig(
+        chunk_size=20_000,
+        min_chunk_size=10_000,
+        max_concurrent_chunks_per_file=5,
+        retry_attempts=0,
+    )
+
+    try:
+        download = make_download(
+            f"http://127.0.0.1:{port}/file", tmp_path / "paused.bin"
+        )
+        task = asyncio.create_task(
+            DownloadManager(database=database).download_parallel(
+                download, config
+            )
+        )
+
+        async def four_done_and_the_last_part_way() -> None:
+            while not (
+                len(download.chunks) == 5
+                and all(
+                    c.status == ChunkStatus.COMPLETED
+                    for c in download.chunks[:4]
+                )
+                and download.chunks[4].downloaded_bytes == 7_000
+            ):
+                await asyncio.sleep(0.01)
+
+        await asyncio.wait_for(four_done_and_the_last_part_way(), timeout=10)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        server.release.set()
+        server.hold = False
+
+        [paused_dir] = legacy_chunks.glob(f"download_{download.id}_*")
+        assert len(list(paused_dir.iterdir())) == 5
+        server.ranges.clear()
+
+        data_home = tmp_path / "xdg-data"
+        monkeypatch.setenv("XDG_DATA_HOME", str(data_home))
+        resumed = database.get_download(download.id)
+        assert resumed is not None
+        await DownloadManager(database=database).download_parallel(
+            resumed, config
+        )
+
+        assert resumed.status == DownloadStatus.COMPLETED, resumed.error
+        assert resumed.output_path.read_bytes() == payload
+        # Only the paused chunk is asked for, after the bytes it kept.
+        assert [r for r in server.ranges if r != "bytes=0-0"] == [
+            "bytes=87000-99999"
+        ]
+        assert list(legacy_chunks.iterdir()) == []
+        assert list((data_home / "forgedl" / "chunks").iterdir()) == []
+    finally:
+        server.release.set()
+        database.close()
+        await runner.cleanup()
+
+
+def _home_and_data_chunk_dirs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    download: Download,
+) -> tuple[DownloadManager, Path, Path]:
+    """A manager, a download's chunk folder under the home folder, as chunk
+    files were kept before #43, and its current one under XDG_DATA_HOME."""
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
+    manager = DownloadManager()
+    name = manager._chunk_dir_name(download)
+    old_dir = tmp_path / "home" / ".local" / "share" / "forgedl" / "chunks" / name
+    old_dir.mkdir(parents=True)
+    return manager, old_dir, Path(manager._get_chunk_temp_dir(download))
+
+
+def test_home_chunk_folder_no_chunk_names_is_left_alone(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A chunk folder under the home folder is moved and removed only for the
+    chunks a resumed download names in it."""
+
+    download = make_download("http://unused/file", tmp_path / "out.bin")
+    manager, old_dir, new_dir = _home_and_data_chunk_dirs(
+        tmp_path, monkeypatch, download
+    )
+    (old_dir / "chunk_0_100.tmp").write_bytes(b"x" * 100)
+    chunk = Chunk(
+        download_id=1, start_byte=0, end_byte=100, id=1,
+        temp_path=new_dir / "chunk_0_100.tmp",
+    )
+
+    manager._adopt_home_chunk_files(download, [chunk], str(new_dir))
+
+    assert (old_dir / "chunk_0_100.tmp").read_bytes() == b"x" * 100
+    assert chunk.temp_path == new_dir / "chunk_0_100.tmp"
+
+
+def test_home_chunk_file_that_cannot_move_stays_with_its_folder(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A chunk file that cannot be moved stays where its chunk names it, and
+    its folder is kept."""
+
+    download = make_download("http://unused/file", tmp_path / "out.bin")
+    manager, old_dir, new_dir = _home_and_data_chunk_dirs(
+        tmp_path, monkeypatch, download
+    )
+    (old_dir / "chunk_0_100.tmp").write_bytes(b"x" * 100)
+    chunk = Chunk(
+        download_id=1, start_byte=0, end_byte=100, id=1,
+        temp_path=old_dir / "chunk_0_100.tmp",
+    )
+
+    def refuse(source: Path, target: Path) -> None:
+        raise PermissionError("read-only")
+
+    monkeypatch.setattr("forgedl.downloader.shutil.move", refuse)
+    manager._adopt_home_chunk_files(download, [chunk], str(new_dir))
+
+    assert (old_dir / "chunk_0_100.tmp").read_bytes() == b"x" * 100
+    assert chunk.temp_path == old_dir / "chunk_0_100.tmp"
+
+
 def _closed_port() -> int:
     """A local port nothing listens on."""
     with socket.socket() as sock:

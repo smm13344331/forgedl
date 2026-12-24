@@ -233,6 +233,7 @@ appending to the file:
 - Both the CLI (`list`, `info`, `verify`) and the background service use it, so a service restart always preserves access to existing records.
 - The service must **not** resolve its database relative to the runtime dir; doing so opens an empty database after a restart and makes existing records invisible.
 - The database and the chunk files share one data folder, `utils.get_data_dir()`: `$XDG_DATA_HOME/forgedl`, by default `~/.local/share/forgedl`. A download's unfinished chunks are in its `chunks/download_<id>_<output path>/`.
+- Chunk files were kept in `~/.local/share/forgedl/chunks` whatever `XDG_DATA_HOME` said. A download paused then and resumed now first moves the files its saved chunks name there into its current chunk folder, keeping their bytes, and removes that old folder (`DownloadManager._adopt_home_chunk_files`); the cleanup after assembly removes only the current one.
 
 ### Database Schema
 ```sql
