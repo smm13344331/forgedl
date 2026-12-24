@@ -1,108 +1,129 @@
 # Forge-DL
 
-A simple, reliable HTTP/HTTPS command-line download manager for Linux with a live CLI dashboard.
+A command-line HTTP and HTTPS download manager for Linux, with a background service
+that runs the downloads and a live terminal app to watch and manage them.
 
 ## Features
 
-- HTTP and HTTPS downloads
-- Resume support with HTTP range requests
-- Automatic retries with exponential backoff
-- Optional bandwidth limiting
-- SQLite download history
+- HTTP and HTTPS downloads, run by a background service that goes on after the
+  command or the app that started them has ended
+- A file whose server takes byte ranges downloads in chunks, four at a time; any
+  other file in one stream
+- Pause, resume, cancel and retry; a resumed download keeps the bytes it has when the
+  server's file has not changed (by its ETag or Last-Modified)
+- Retries with a growing wait between them
+- Verification: a file's SHA-256, checked against an expected one when given
+- A SQLite record of every download
+- An interactive terminal app, and `download --watch`, that show progress live
 - TOML configuration
-- **Live CLI Dashboard** - An interactive terminal app (prompt_toolkit and Rich)
-  that shows downloads as they run and takes typed commands
-- Real-time progress display and download management
-- **Browser Extension** - Firefox and the Chrome family send their downloads to
-  ForgeDL (see [Browser Extension](#browser-extension))
+- A browser extension: Firefox and the Chrome family send their downloads to the
+  service (see [Browser Extension](#browser-extension))
 
 ## Installation
 
+ForgeDL needs Python 3.10 or later.
+
 ```bash
-# Basic installation
 python -m venv .venv
 source .venv/bin/activate
 python -m pip install -e .
 ```
 
-To run the tests with [uv](https://docs.astral.sh/uv/), use `uv run --extra dev pytest`. It installs the project and
-its dev tools from `uv.lock` and runs the tests.
-
-`forgedl --version` prints the installed version (see [Versions and releases](#versions-and-releases)).
+`forgedl --version` prints the installed version (see
+[Versions and releases](#versions-and-releases)). To work on ForgeDL, see
+[Development](#development).
 
 ## Usage
 
-### CLI Dashboard (Default)
+### The interactive app
 
-Running `forgedl` without arguments launches an interactive CLI dashboard that:
-- Starts the background download service if it is not running, and connects to it
-- Displays downloads in real-time, from the service's event stream: a snapshot
-  of every download when it connects, then each change as it happens (a
-  running download's progress up to 10 times a second, see
-  `progress_interval_ms` below), redrawing only when something changed
-- Allows download management through typed commands; each command's answer shows
-  when it comes, and typing and the display go on while a command waits for the
-  service
-- Shows each download's status, a 20-cell progress bar and its percentage, and,
-  while it is downloading, its speed
-- Shows when the service is gone (`DISCONNECTED`), reconnects by itself when it
-  is back, and rebuilds the list from the service's new snapshot
+`forgedl` with no arguments opens the interactive app:
 
 ```bash
-# Launch the CLI dashboard
 forgedl
 ```
 
-**Dashboard Features:**
-- View and monitor downloads, and whether the service is running
-- Add new downloads by typing `download <URL>` or pasting a bare URL
-- Add a batch of downloads from a URL file (`download -i FILE`)
-- Pause, resume, cancel, retry, or verify downloads
-- View detailed download information
-- Access help at any time (`help`)
+- It starts the background service if it is not running, and connects to it.
+- It lists every download with its status, a 20-cell progress bar and its
+  percentage, and, while it is downloading, its speed. The list follows the service's
+  event stream: every download when it connects, then each change as it happens (a
+  running download's progress up to 10 times a second, see `progress_interval_ms`
+  under [Configuration](#configuration)). It redraws only when something changed.
+- It takes typed commands at the prompt at the bottom. Each command's answer shows in
+  the output area when it comes; typing and the list go on while a command waits for
+  the service.
+- When the service goes, it shows `DISCONNECTED`, reconnects by itself when the
+  service is back, and rebuilds the list.
+- Leaving the app leaves the service and its downloads running.
 
-### CLI Commands
+Its commands and keys:
 
-Download a file:
+```
+help                  Show the commands and keys
+list                  List the downloads
+info ID               Show one download in detail
+download URL          Add a download (a bare URL pasted at the prompt does the same)
+download -o PATH URL  Add a download saved to PATH
+download -i FILE      Add a download for each URL in a text file
+pause ID              Pause a download
+resume ID             Resume a paused download
+cancel ID             Cancel a download
+retry ID              Retry a failed or cancelled download
+verify ID             Verify a download's file
+flush [-c|-a]         Show how many download records a flush would delete (it deletes none)
+clear                 Clear the output area
+exit, quit, q         Leave the app
 
-```bash
-forgedl download https://example.com/file.zip
+Tab                   Complete a command or URL
+Up/Down               Command history
+Ctrl+L                Clear the output area
+Ctrl+C                Leave the app
 ```
 
-Specify an output path:
+Known problems in the app: `download` without `-o` fails (#53), and its output drops
+text in square brackets, so `list` shows no status (#48). See
+[DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md).
+
+### The commands
+
+`forgedl` with a command runs it and exits. [COMMANDS.md](COMMANDS.md) has every
+command and option in full.
+
+| Command | Its options | What it does |
+|---------|-------------|--------------|
+| `forgedl download [URL]` | `-o`/`--output PATH`, `-i`/`--input-file FILE`, `-w`/`--watch` | Add a download, or one per URL in a file, to the service; `--output` names the file, `--watch` shows their progress |
+| `forgedl list` | | Show every download record |
+| `forgedl info ID` | | Show one download in detail |
+| `forgedl pause [ID]` | `-a`/`--all`, `-y`/`--yes` | Pause a pending or downloading download; `--all`, every downloading one |
+| `forgedl resume [ID]` | `-a`/`--all`, `-y`/`--yes` | Resume a paused download; `--all`, every paused one |
+| `forgedl cancel ID` | | Cancel a pending, downloading or paused download |
+| `forgedl retry [ID]` | `-a`/`--all`, `-y`/`--yes` | Start a failed or cancelled download again; `--all`, every one |
+| `forgedl verify [ID]` | `-e`/`--expected-sha256 SHA256`, `-a`/`--all`, `-y`/`--yes` | Check a download's file and record its SHA-256; `--expected-sha256`, the one it must have; `--all`, every finished download |
+| `forgedl flush` | `-c`/`--completed`, `-a`/`--all`, `-y`/`--yes` | Delete the records of finished downloads (`--completed`, the default) or, with `--all`, every record; the files stay |
+| `forgedl service start` | `-t`/`--timeout SECONDS`, `--log-level LEVEL` | Start the background service |
+| `forgedl service stop` | `-t`/`--timeout SECONDS` | Stop it |
+| `forgedl service restart` | `-t`/`--timeout SECONDS`, `--log-level LEVEL` | Stop it and start it again |
+| `forgedl service status` | | Say whether it runs, and how it is |
+| `forgedl browser install` | `-b`/`--browser NAME`, `--no-open`, `--xpi FILE` | Register the browser extension's helper with each installed browser, and open the extension in it (see [Browser Extension](#browser-extension)) |
+| `forgedl browser uninstall` | | Remove the helper from every browser |
+
+`forgedl` itself takes `--version`, which prints the installed version;
+`--install-completion`, which installs tab completion for your shell;
+`--show-completion`, which prints it; and `--help`. Every command takes `--help`
+too.
 
 ```bash
-forgedl download https://example.com/file.zip -o ~/Downloads/file.zip
-```
+# Download a file, into ~/Downloads, and watch it
+forgedl download https://example.com/file.zip -o ~/Downloads/file.zip --watch
 
-Download from a file list:
-
-```bash
+# Download every URL in a file
 forgedl download -i urls.txt
-```
 
-List downloads:
-
-```bash
+# See them, and one in detail
 forgedl list
-```
-
-Show download information:
-
-```bash
 forgedl info 1
-```
 
-Flush old records:
-
-```bash
-# Delete completed downloads only
-forgedl flush
-
-# Delete all records including failed ones
-forgedl flush --all
-
-# Skip confirmation
+# Delete the records of finished downloads
 forgedl flush --yes
 ```
 
@@ -185,89 +206,76 @@ back, and it resumes where it stopped.
 
 ## Configuration
 
-Configuration is stored in `~/.config/forgedl/config.toml`:
+The configuration is `config.toml` in `$XDG_CONFIG_HOME/forgedl`, by default
+`~/.config/forgedl/config.toml`. Without it the defaults apply. No command writes it:
+edit it, then run `forgedl service restart`, since the service reads it once, when it
+starts.
 
 ```toml
 # ~/.config/forgedl/config.toml
-max_concurrent_files = 2           # Max simultaneous downloads
-chunk_size = 4194304               # Chunk size in bytes (4 MiB)
-max_http_requests = 16             # Max total HTTP requests
-timeout = 30.0                     # Connection timeout in seconds
-retry_attempts = 3                 # Retry attempts on failure
-bandwidth_limit = 1048576          # 1 MiB/s limit (unset for unlimited)
-progress_interval_ms = 100         # Time between progress updates, 100 to 200
-download_dir = "~/Downloads"       # output-dir: where the browser extension saves
+max_concurrent_chunks_per_file = 4   # Chunks of one file downloaded at once
+chunk_size = 4194304                 # The size of each chunk, in bytes (4 MiB)
+max_http_requests = 8                # HTTP requests at once, all downloads together
+timeout = 30.0                       # Seconds to wait to connect, and for the next bytes
+retry_attempts = 3                   # Retries after a failure
+progress_interval_ms = 100           # Time between two progress updates, 100 to 200
+download_dir = "~/Downloads"         # output-dir: where the browser extension saves
 ```
+
+| Key | Default | What it does |
+|-----|---------|--------------|
+| `max_concurrent_chunks_per_file` | 4 | How many chunks of one file download at once. With 1, every file downloads in one stream. |
+| `chunk_size` | 4194304 (4 MiB) | The size of each chunk. |
+| `min_chunk_size` | 1048576 (1 MiB) | The least `chunk_size` may be. |
+| `max_http_requests` | 8 | How many HTTP requests run at once, all downloads together. |
+| `timeout` | 30.0 | Seconds to wait for a connection, and for the next bytes of an answer. |
+| `retry_attempts` | 3 | How many times a failed download, or chunk, is tried again. A chunk's attempt that kept new bytes is not counted. |
+| `retry_backoff_base` | 1.5 | Each wait between retries is this many times the one before, from 1 second. It must be above 1. |
+| `retry_backoff_max` | 30.0 | The longest wait between retries, in seconds. |
+| `bandwidth_limit` | none | Bytes a second, for a download that runs in one stream; a download in chunks is not limited. Leave it out for no limit. |
+| `progress_interval_ms` | 100 | Milliseconds between two progress updates of a running download, sent to the app and `download --watch`: 100 (10 a second) to 200 (5 a second). |
+| `max_concurrent_files` | 4 | Not applied yet: the service starts every download it is given at once. |
+| `min_file_size` | 1048576 | Not used yet. |
+| `max_redirects` | 5 | Not used yet: a redirect is followed up to aiohttp's own limit, 10. |
+| `download_dir` | none | ForgeDL's folder (its `output-dir` setting), where the browser extension saves. |
 
 `download_dir` is ForgeDL's folder (its `output-dir` setting): the browser extension's
 downloads are saved there unless its settings say "Ask each time". When it is not set, they
 go to the desktop's Downloads folder (`XDG_DOWNLOAD_DIR`, else `~/Downloads`). The CLI's
 `download` command saves in the current folder unless `-o` says otherwise.
 
-`progress_interval_ms` sets how often the service sends a running download's
-progress to the dashboard and `download --watch`: every 100 ms (10 times a
-second) by default, and from 100 to 200 ms (10 to 5 times a second). A value
-outside that range is refused: the service writes why in its log (see
-[Logs](#logs)) and starts with the default settings.
+Each number must be positive (`retry_attempts` and `max_redirects` may be 0),
+`chunk_size` and `min_file_size` must not be less than
+`min_chunk_size`, and `progress_interval_ms` must be a whole number from 100 to 200.
+When the file cannot be read or a value is wrong, the service writes why in its log
+(see [Logs](#logs)) and starts with every default. A key it does not know is ignored.
 
-Database: `~/.local/share/forgedl/downloads.db`, and the unfinished chunks of a
-download beside it in `chunks/` (in `$XDG_DATA_HOME/forgedl` when
-`XDG_DATA_HOME` is set)
+## The background service
 
-## Dashboard Commands and Keys
+The service runs the downloads, keeps their records and sends their changes to the
+app and to `download --watch`. One runs per user. `forgedl download` and the app start
+it when it is not running; `forgedl service start` starts it on its own. It goes on
+when they end, until `forgedl service stop`.
 
-```
-help [cmd]         Show help, or help for one command
-list               List all downloads with status
-info <ID>          Show detailed info for a download
-download <URL>     Add a new download (or paste a bare URL)
-download -i FILE   Add downloads from a .txt URL file
-pause <ID>         Pause a download
-resume <ID>        Resume a paused download
-cancel <ID>        Cancel a download
-retry <ID>         Retry a failed or cancelled download
-verify <ID>        Verify a completed download
-flush [-c|-a]      Show how many download records a flush would delete
-clear              Clear the command output
+A download that was running when the service stopped is paused at the service's next
+start; `forgedl resume` goes on with it.
 
-Tab                Complete a command or URL
-Up/Down            Command history
-Ctrl+L             Clear the command output
-Ctrl+C / exit      Exit the dashboard (the service keeps running)
-```
+### Where its files are
 
-## How It Works
+| What | Where |
+|------|-------|
+| The download records | `downloads.db` in `$XDG_DATA_HOME/forgedl`, by default `~/.local/share/forgedl` |
+| A download's unfinished chunks | `chunks/` beside the database, a folder for each download |
+| The configuration | `config.toml` in `$XDG_CONFIG_HOME/forgedl`, by default `~/.config/forgedl` |
+| The log | `service.log` in `$XDG_STATE_HOME/forgedl`, by default `~/.local/state/forgedl` |
+| The socket, lock and pid files, and the service's standard error (`service.log`) | The runtime folder: `$XDG_RUNTIME_DIR`, or `~/.cache/forgedl` |
 
-### Architecture
-
-Forge-DL uses a client-server architecture:
-
-1. **CLI Dashboard** - The interactive terminal interface (`src/forgedl/interactive/`)
-2. **Background Service** - Manages downloads independently
-3. **IPC** - Unix domain socket communication between client and service; the
-   dashboard and the CLI commands share one client API (`forgedl.api`): the CLI
-   commands use its synchronous form (`forgedl.service.client`), and the dashboard
-   its asyncio form (`forgedl.service.async_client`), which runs the dashboard's
-   service I/O on the dashboard's own loop
-4. **Database** - SQLite persistence for download state
-5. **Download Engine** - Handles actual HTTP downloads with chunked parallelism
-
-### Service Lifecycle
-
-When you run `forgedl`:
-
-1. The application starts a background **download service** automatically
-2. The dashboard connects to the service via IPC (Unix domain socket)
-3. The service manages downloads while the dashboard provides the interface
-4. You can quit the dashboard without stopping downloads - the service continues running
-5. Use `forgedl service stop` to explicitly shut down the service
-
-The service's socket lives in `$XDG_RUNTIME_DIR` (or `~/.cache/forgedl`). A Unix socket
-path must be shorter than 108 bytes, so when that folder's path is too long the socket
-goes to a private folder instead, `/tmp/forgedl-<uid>` (mode 0700, owned by you; under
-`$TMPDIR` if `/tmp` cannot be used), where the service and every client find it. If the
-service cannot start, `forgedl service start` prints its error, which is also in
-`service.log` in the runtime folder.
+The service's socket is `forgedl.sock` in the runtime folder. A Unix socket path must
+be shorter than 108 bytes, so when that folder's path is too long the socket goes to a
+private folder instead, `/tmp/forgedl-<uid>` (mode 0700, owned by you; under `$TMPDIR`
+if `/tmp` cannot be used), where the service and every client find it. If the service
+cannot start, `forgedl service start` prints its error, which is also in `service.log`
+in the runtime folder.
 
 ### Logs
 
@@ -287,48 +295,30 @@ forgedl service restart --log-level debug
 
 The service's warnings and errors also go to its standard error, which is
 `service.log` in the runtime folder: that is where `forgedl service start` reads a
-failed start's error from. The CLI commands print a warning or an error of their own
-on standard error; the dashboard shows them in its output area.
-
-### Service Commands
-
-```bash
-# Check service status
-forgedl service status
-
-# Start the service
-forgedl service start
-
-# Start it with a more detailed log
-forgedl service start --log-level debug
-
-# Stop the service gracefully
-forgedl service stop
-
-# Restart the service
-forgedl service restart
-```
+failed start's error from. The commands print a warning or an error of their own on
+standard error; the app shows them in its output area.
 
 ## Development
 
-Run tests:
+The code is in `src/forgedl/`; [ARCHITECTURE.md](ARCHITECTURE.md) describes it.
+[DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md) says what works and what is known to be
+broken.
+
+The tests and the tools run with [uv](https://docs.astral.sh/uv/). It installs the
+project and its dev tools from `uv.lock` and runs the command:
 
 ```bash
-pytest
+uv run --extra dev pytest                         # every test
+uv run --extra dev pytest tests/test_cli.py -k flush   # some of them
+uv run --extra dev ruff check .                   # the lint
 ```
 
-A test that runs longer than 60 seconds fails instead of stalling the run (pytest-timeout;
-`timeout` in `[tool.pytest.ini_options]` of `pyproject.toml`).
+A test that runs longer than 60 seconds fails instead of stalling the run
+(pytest-timeout; `timeout` in `[tool.pytest.ini_options]` of `pyproject.toml`).
 
 Every service a test starts is stopped when the test ends, also when its start failed,
 and the run fails if a `forgedl.service` process started by the tests is still running
 when they finish (`tests/conftest.py`).
-
-Check code quality:
-
-```bash
-ruff check .
-```
 
 The rules ruff checks (`E4`, `E7`, `E9`, `F`, `I`, `UP`, `B`, and `BLE001` and `S110`:
 no broad `except` that neither logs the error with its traceback nor re-raises it, and
@@ -385,9 +375,11 @@ Unreleased. While the version is 0.x, a minor release may break things.
 
 ## Documentation
 
-For detailed command documentation, see [COMMANDS.md](COMMANDS.md).
-
-For architecture details, see [ARCHITECTURE.md](ARCHITECTURE.md).
+- [COMMANDS.md](COMMANDS.md): every command and option
+- [ARCHITECTURE.md](ARCHITECTURE.md): how the code is built
+- [DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md): what works, what is known to be broken
+- [CHANGELOG.md](CHANGELOG.md): what changed
+- [RELEASING.md](RELEASING.md): how a release is made
 
 ## License
 

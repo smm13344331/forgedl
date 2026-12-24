@@ -39,6 +39,10 @@ is made.
 - The service sends a download's progress as it happens, up to 10 times a second
   (`progress_interval_ms`), with the chunks that changed (#5).
 - The dashboard runs its service I/O on asyncio instead of threads (#7).
+- `ARCHITECTURE.md` describes the code as it is, with what is not built under
+  Planned; `DEVELOPMENT_STATUS.md` says what works, what is known to be broken and
+  how many tests there are; `README.md` and `COMMANDS.md` document every command and
+  option `forgedl --help` shows (#11).
 
 ### Removed
 
@@ -66,5 +70,9 @@ is made.
   in a URL or a file name is kept (#17).
 - A download paused with its chunk files under the home folder moves them to the
   current chunk folder on resume and leaves none behind (#43).
+- The CLI prints a file name or another value that ends in a backslash with one
+  backslash, not two: `-o back\` showed `back\\` (#44).
+- `info` shows Created and Updated as a local date and time, as it shows Verified
+  at, not as Unix seconds (#44).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

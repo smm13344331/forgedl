@@ -1,77 +1,116 @@
-# Forge-DL Architecture Specification
+# ForgeDL architecture
+
+This page describes the code on `main` as it is. What is not built yet is under
+[Planned](#14-planned); what is known to be broken is in
+[DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md). [COMMANDS.md](COMMANDS.md) describes
+the commands as a user sees them.
 
 ## 1. Overview
 
-Forge-DL is being redesigned as a robust asynchronous HTTP/HTTPS download manager with **true parallel chunk downloading**. The system will divide large files into independently managed HTTP byte ranges downloaded concurrently while also supporting concurrent downloads of multiple separate files.
+ForgeDL is two front ends and one background service:
 
-## 2. Core Principles
-
-1. **Data Integrity**: Verify checksums and HTTP validators (ETag/Last-Modified)
-2. **Reliable Recovery**: Resume after interruptions or restarts
-3. **Correct Concurrency**: Global limits on HTTP requests and file operations
-4. **Security**: Validate URLs, redirects, and content encoding
-5. **Accurate Progress**: Per-chunk and aggregate progress tracking
-6. **Performance**: Efficient scheduling and I/O
-7. **Maintainability**: Clear separation of concerns
-
-## 3. Domain Models
-
-### Download
-```python
-@dataclass
-class Download:
-    id: int                        # Unique identifier
-    url: str                       # Source URL
-    output_path: Path             # Destination path
-    total_bytes: int | None       # Content-Length (may be unknown)
-    content_type: str | None      # MIME type from headers
-    content_encoding: str | None  # Content-Encoding (gzip, etc.)
-    etag: str | None              # Entity tag
-    last_modified: str | None      # Last-Modified header
-    created_at: int                # Timestamp
-    updated_at: int                # Last update timestamp
-    status: DownloadStatus        # Current state
-    error: str | None             # Last error message
+```
+  forgedl COMMAND                      forgedl (no arguments)
+  cli.py: Typer and Rich               interactive/: prompt_toolkit, one asyncio loop
+          │ synchronous                          │ asyncio
+          └──────────── forgedl.api: the client API ─────────────┘
+                                   │
+                   Unix socket: requests, replies, the event stream
+                                   │
+                    python -m forgedl.service (service/)
+          DownloadService: the requests, the downloads' tasks, the event stream
+                │                                  │
+     DownloadManager (downloader.py)      DownloadDatabase (database.py)
+          aiohttp, HTTP and HTTPS                 SQLite
 ```
 
-### Chunk
-```python
-@dataclass
-class Chunk:
-    id: int                        # Unique identifier
-    download_id: int               # Parent download
-    start_byte: int                # Inclusive start
-    end_byte: int                  # Exclusive end
-    downloaded_bytes: int          # Bytes received
-    temporary_path: Path          # Temp file path
-    status: ChunkStatus            # Current state
-    error: str | None             # Last error message
-    retries: int                   # Retry count
+- The service is one process per user. It owns the database and runs every download
+  as an asyncio task on its own loop. It goes on when the front end that started it
+  ends.
+- The front ends never open the database or run a download. They reach the service
+  only through the client API (`forgedl.api`), over the service's Unix socket.
+- The service sends every change to a download on its event stream: a snapshot, then
+  one event per change. The interactive app and `download --watch` draw from it.
+
+## 2. Entry points
+
+| Entry | Code | What it runs |
+|-------|------|--------------|
+| `forgedl` | `forgedl.__main__:main` (`[project.scripts]` in `pyproject.toml`) | With no arguments, the interactive app (`interactive.run_interactive`); with any, the Typer app (`cli.app`). |
+| `python -m forgedl` | `forgedl/__main__.py` | The same. |
+| `python -m forgedl.service [--runtime-dir DIR] [--log-level LEVEL]` | `forgedl/service/__main__.py` | The background service (section 6). The launcher starts it (section 11.1); it is not meant to be run by hand. |
+| The browser extension's helper | `forgedl.browser.host:main` | The native messaging helper (section 8, "The browser extension"). A browser starts it, through the script `forgedl browser install` writes; it is not meant to be run by hand. |
+
+## 3. Modules
+
+```
+src/forgedl/
+├── __main__.py         The entry point (section 2)
+├── cli.py              The commands: parse the arguments, call the client API, print (Typer, Rich)
+├── api.py              The client API: the front ends' one way to the service (section 8)
+├── browser/            The browser extension's side in Python (section 8, "The browser extension")
+│   ├── __init__.py         The extension's ids and folder (the wheel carries it as browser/extension/)
+│   ├── host.py             The native messaging helper the browser starts
+│   └── install.py          forgedl browser install: registers the helper, opens the extension
+├── site_request.py     SiteRequest: a browser's cookies, referer and user agent for one download
+├── interactive/        The interactive app (section 9)
+│   ├── app.py              InteractiveDashboard (the terminal's one owner), CommandExecutor, run_interactive
+│   ├── app_state.py        AppState: the downloads as the app shows them, with publish and subscribe
+│   ├── command_interface.py  CommandInterface: the prompt's text, history, completion and parsing
+│   └── producer.py         ServiceProducer: the app's service I/O, as tasks on its loop
+├── service/            The background service (sections 6 and 7)
+│   ├── __main__.py         The service's process: start, serve, stop
+│   ├── download_handler.py DownloadService: the requests, the downloads' tasks, the events
+│   ├── lifecycle.py        ServiceLifecycle: socket path, locks, pid file, launcher, stop
+│   ├── ipc.py              IPCServer and the message types
+│   ├── framing.py          The socket's one frame format
+│   ├── events.py           The event stream's typed events, encoder and decoder
+│   ├── stream.py           EventStream: the service's side of the stream
+│   ├── coalescer.py        ProgressCoalescer: one progress update per download per interval
+│   ├── telemetry.py        TelemetryCollector: the running downloads' live numbers
+│   ├── client.py           IPCClient: the synchronous client (threads)
+│   └── async_client.py     AsyncIPCClient: the asyncio client
+├── downloader.py       DownloadManager: the HTTP downloads (section 5)
+├── progress.py         ProgressTracker and ProgressCallbacks: the downloader's progress reports
+├── database.py         DownloadDatabase: SQLite (section 10)
+├── models.py           Download, Chunk, their states, DownloadConfig, DOWNLOAD_COMMANDS (section 4)
+├── config.py           ConfigManager: reads and writes config.toml (section 10.3)
+├── logs.py             Where the logs go, at what level (section 11.6)
+├── utils.py            Shared helpers: the data folder, the database path, the next ID, file names, URL files
+├── settings.py         Friendly names, parsing and formatting of the settings; no command uses it yet
+└── theme.py            Rich colour styles; no command uses it yet
 ```
 
-### ChunkStatus (Enum)
-- `PENDING`: Not started
-- `DOWNLOADING`: In progress
-- `COMPLETED`: Successfully downloaded
-- `FAILED`: Permanent failure
-- `CANCELLED`: User cancelled
-- `VERIFYING`: Checksum verification
-- `VERIFIED`: Passed verification
+`settings.py`, `theme.py` and `cli.RichProgressHandler` are used only by their tests.
 
-### DownloadStatus (Enum)
-- `PENDING`: Not started
-- `DOWNLOADING`: Active
-- `COMPLETED`: All chunks done
-- `FAILED`: Unrecoverable error
-- `PAUSED`: User paused
-- `CANCELLED`: User cancelled
-- `VERIFYING`: Final verification
-- `VERIFIED`: Ready for finalization
+## 4. The domain model (`models.py`)
+
+### Download and Chunk
+
+A `Download` is one file: `id`, `url`, `output_path`, `status`, `total_bytes` (None
+while unknown), `downloaded_bytes`, the server's `etag` and `last_modified`, `error`,
+`created_at` and `updated_at` (Unix seconds), its `chunks`, and the results of `verify`:
+`actual_size`, `verified_size`, `sha256`, `expected_sha256`, `verified_at` and
+`verification_error`.
+
+A `Chunk` is a byte range of one download, half-open: `start_byte` is in it,
+`end_byte` is not. It has `id` (1, 2, ... within its download), `downloaded_bytes`,
+`status`, `retries`, `error`, `temp_path` (its file), and `checksum`, `etag` and
+`last_modified`, which nothing fills yet.
+
+Both have eight states: `pending`, `downloading`, `completed`, `verifying`,
+`verified`, `paused`, `cancelled` and `failed`.
+
+- A download is `verified` only by `verify` (section 6.4). Nothing sets `verifying`,
+  for a download or a chunk, and no chunk becomes `verified`.
+- `Download.can_transition_to` and `Chunk.can_transition_to` list the changes of state
+  each allows, and `transition` checks them. The downloader and the service set the
+  state directly and do not call them; the commands are checked by the table below.
 
 ### The commands on a download
-`DOWNLOAD_COMMANDS` in `models.py` is the one table of the state changes a
-user's command (`DownloadCommand`) allows, beside `Download.can_transition_to`,
-which lists the changes the downloader may make:
+
+`DOWNLOAD_COMMANDS` is the one table of the changes a user's command
+(`DownloadCommand`) allows:
 
 | Command | Accepts a download that is | Puts it in |
 |---------|----------------------------|------------|
@@ -81,467 +120,439 @@ which lists the changes the downloader may make:
 | `retry` | failed, cancelled | pending |
 
 The service's handlers of these commands and of their `--all` forms check it
-(`Download.allows`). A command given a download in another state is refused
-with a 400 naming the state (`Download.refusal`: `Cannot pause download 2 in
-completed state`), and changes nothing: not the state, not its error text,
-not a running task. An unknown id is a 404. `--all` takes what it always has:
-`pause --all` the downloading ones, `resume --all` the paused ones, `retry
---all` the failed and cancelled ones. `verify` and `verify --all` keep their
-own rule (`DownloadService.verify_download`).
+(`Download.allows`). A command given a download in another state is refused with a
+400 naming the state (`Download.refusal`: `Cannot pause download 2 in completed
+state`), and changes nothing: not the state, not its error text, not a running task.
+An unknown id is a 404. `--all` takes what it always has: `pause --all` the
+downloading ones, `resume --all` the paused ones, `retry --all` the failed and
+cancelled ones. `verify` and `verify --all` keep their own rule (section 6.4).
 
-## 4. HTTP Transport Layer
+### DownloadConfig
 
-### Capability Detection
-1. **HEAD Request** (preferred for metadata)
-   - Content-Length
-   - Accept-Ranges
-   - ETag
-   - Last-Modified
-   - Content-Type
-   - Content-Encoding
+`DownloadConfig` holds the settings of `config.toml`, with their defaults, and checks
+them (`validate`). [README.md](README.md#configuration) lists them and what each does.
+Of them, `max_concurrent_files`, `min_file_size` and `max_redirects` are read and
+checked but not applied (section 14).
 
-2. **Fallback to GET** if HEAD fails or returns 405
+## 5. The downloader (`downloader.py`)
 
-### Content Encoding
-Every request of a download sends `Accept-Encoding: identity`: the HEAD size
-request and its GET fallback, the 1-byte range probe, every chunk and the
-one-stream GET. A server that compresses its answers (raw.githubusercontent.com
-gzips unless asked for identity) would otherwise report the compressed size and
-a weak ETag, and serve byte ranges of the compressed stream instead of the file.
+`DownloadManager` downloads one file at a time per call, on the caller's asyncio loop,
+with aiohttp. The service makes one for its lifetime.
 
-- The one-stream GET takes its expected size, ETag and Last-Modified only from
-  an identity answer. A compressed answer (a server or proxy that compresses
-  anyway) leaves the size unknown and keeps no validator, so an interrupted
-  stream starts over rather than resuming.
-- A weak ETag (`W/...`) is never sent in `If-Range`, since it never matches
-  there; Last-Modified stands in when known, else no `If-Range` is sent.
+### 5.1 One stream or chunks
 
-### Range Support
-- The 1-byte probe (`Range: bytes=0-0`) decides between chunks and one stream
-- When its answer cannot be used for chunks (a 200 to the range request, a
-  `Content-Encoding` other than identity, a body of the wrong length) → the
-  file downloads in one stream from the start; it fails only if that fails
-- A malformed 206 otherwise (missing or wrong `Content-Range`) → protocol error
-- If response is 416 → invalid range
-- If server ignores Range header → sequential fallback
+`DownloadManager.download(download, config)`:
 
-### Error Handling
-- 200: Full content (may be sequential fallback)
-- 206: Partial content
-- 416: Invalid range
-- 3xx: Follow redirects (with limit)
-- 4xx/5xx: Classify as retryable or fatal
+1. refuses a URL that is not HTTP or HTTPS, and creates the destination's folder;
+2. refuses a destination that holds a non-empty file, unless the download has a
+   validator (ETag or Last-Modified) to resume it with: `FileExistsError`, `File
+   already exists and cannot be safely resumed`;
+3. with `max_concurrent_chunks` above 1, downloads in chunks
+   (`download_parallel`); else in one stream. The service sets it from
+   `max_concurrent_chunks_per_file` (4), so its downloads take the chunk path.
+
+`download_parallel` asks for the first byte (`Range: bytes=0-0`, the probe). When the
+answer cannot be used for chunks (a 200 to the range request, a compressed answer, a
+body of the wrong length), the file downloads in one stream from the start. Otherwise
+it:
+
+1. reads the file's size, ETag and Last-Modified with a HEAD request, or, when HEAD
+   is refused (405, 501) or gives no size, a one-byte GET;
+2. plans the chunks: `chunk_size` (4 MiB) each, the last one shorter
+   (`_plan_chunks`);
+3. records the plan in the database, each chunk's file
+   `chunk_<start>_<end>.tmp` in the download's chunk folder (section 10.2);
+4. downloads the chunks, at most `max_concurrent_chunks_per_file` of this file at
+   once, each with its own retries (section 5.4);
+5. assembles them: reads each chunk's file in order into
+   `<destination>.forgedl-staging`, checks each one's size and the total, and renames
+   the staging file onto the destination; then removes the chunk folder.
+
+A chunk that fails for good fails the download; when several fail, a permanent error
+is reported before a temporary one. The chunk files are kept when a download fails or
+is paused, so it can go on from them.
+
+The one stream (`_download_with_session`) writes straight to the destination, 64 KiB
+at a time. It checks the length against the expected size at the end, and applies
+`bandwidth_limit` when it is set; a download in chunks is not limited.
+
+Every request, the probe and the HEAD included, waits for a place among
+`max_http_requests` (8) requests at once, all downloads together (one
+`asyncio.Semaphore`, made at the first download; a different limit needs a restart).
+Redirects are followed, up to aiohttp's own limit.
+
+### 5.2 Content encoding
+
+Every request of a download sends `Accept-Encoding: identity`: the HEAD size request
+and its GET fallback, the one-byte range probe, every chunk and the one-stream GET. A
+server that compresses its answers (raw.githubusercontent.com gzips unless asked for
+identity) would otherwise report the compressed size and a weak ETag, and serve byte
+ranges of the compressed stream instead of the file.
+
+- The one-stream GET takes its expected size, ETag and Last-Modified only from an
+  identity answer. A compressed answer (a server or proxy that compresses anyway)
+  leaves the size unknown and keeps no validator, so an interrupted stream starts over
+  rather than resuming.
+- A weak ETag (`W/...`) is never sent in `If-Range`, since it never matches there;
+  Last-Modified stands in when known, else no `If-Range` is sent.
+
+### 5.3 Ranges
+
+- The probe (`Range: bytes=0-0`) decides between chunks and one stream. A 200, a
+  `Content-Encoding` other than identity, or a body of the wrong length means one
+  stream; a 206 with no `Content-Range`, or a wrong one, is a protocol error; another
+  status is an error, retried when temporary.
+- A chunk's answer must be a 206 whose `Content-Range` starts and ends where the
+  request asked, and whose body has that length.
+- A one-stream resume sends `Range: bytes=<size on disk>-` with `If-Range`; a 206 must
+  start there and keep the file's total, ETag and Last-Modified, and a 200 starts the
+  file over.
+
+### 5.4 Errors and retries
+
+- HTTP 429, 500, 502, 503 and 504 are temporary, and retried; any other status that is
+  not expected is permanent. A connection error and a timeout (`timeout`, for the
+  connection and for each read) are retried.
+- A download retries `retry_attempts` (3) times, waiting 1 second, then
+  `retry_backoff_base` (1.5) times longer each time, up to `retry_backoff_max` (30).
+- A chunk retries on its own, with the same waits. An attempt that kept new bytes does
+  not count against `retry_attempts`, so a link that drops every few hundred kilobytes
+  still finishes a chunk; one that brings nothing new gives up after `retry_attempts`
+  retries. A short chunk body with no connection error is a dropped transfer too, and
+  is retried; a longer one than asked for is the server's error.
 - A connection that cannot be made: its text (a download's `error`, shown by
   `forgedl info`) names the host, the port and the cause, as
-  `Cannot connect to host 127.0.0.1:1: Connection refused`
-  (`downloader.describe_failure`). aiohttp's own text names its TLS setting
-  (`ssl:default`) even for a plain http URL, so it is not passed through; a TLS
-  failure keeps it.
+  `Cannot connect to host 127.0.0.1:1: Connection refused` (`describe_failure`).
+  aiohttp's own text names its TLS setting (`ssl:default`) even for a plain http URL,
+  so it is not passed through; a TLS failure keeps it.
+- The failures a download expects are `EXPECTED_FAILURES`: `DownloadError`, aiohttp's
+  errors, a timeout, `OSError` and `ValueError`. Any failure ends the download as
+  failed, with its text in `error`; it never ends the caller. A cancellation (a pause,
+  a cancel, the service's stop) leaves the download paused.
 
-## 5. Chunk Planning and Scheduling
+### 5.5 Resuming a download
 
-### Chunk Strategy
-- **Minimum file size**: 1MB before chunking
-- **Default chunk size**: 4MB
-- **Minimum chunk size**: 1MB
-- **No arbitrary maximum chunks** – allow many chunks for large files
+`download_parallel` given a download that has chunks in the database first moves its
+chunk files out of the old home chunk folder, when a pause left them there (section
+10.2). It then reads the server's size, ETag and Last-Modified again, and reuses the
+chunks only when:
 
-### Scheduling Algorithm
-1. Calculate optimal chunks based on file size
-2. Enforce global HTTP request limit (default: 8 concurrent)
-3. Enforce per-file chunk limit (default: 4 concurrent)
-4. Use priority queue for chunk scheduling
-5. Implement backoff for retries
+- the size is the one recorded, and
+- the ETag is the one recorded, or, when neither has an ETag, the Last-Modified is, and
+- a new plan for that size has the same chunks.
 
-### Concurrency Control
+Then a completed chunk whose file has its full size is kept; every other chunk is
+downloaded again, after the bytes its file kept (below). When the chunks cannot be
+reused, the plan and its files are dropped and the download starts over, with a new
+probe.
 
-The system uses a custom `ConcurrencyLimiter` class (defined in `downloader.py`) instead of `asyncio.Semaphore` to allow runtime-adjustable limits via `set_limit()`.
+A chunk's file holds its first bytes, in order. A retry after a dropped connection,
+and a resume after a pause, keep those bytes and ask only for the rest
+(`Range: bytes=<start + kept>-<end>`), appending to the file:
 
-**Key Design Points:**
+- Only when an `If-Range` validator (a strong ETag, else Last-Modified) guards the
+  request: a changed file then answers 200 and the download fails instead of mixing
+  two versions. With no validator a chunk starts over from its first byte.
+- A file that is not shorter than its chunk, a completed chunk whose file is wrong,
+  and any file left in the chunk folder when a new chunk plan is made start over from
+  the chunk's first byte.
 
-- **Single Authority**: One `ConcurrencyLimiter` instance is the sole authority over the global HTTP concurrency limit (a maximum/cap on concurrent operations)
-- **Thread-Safe**: Uses `threading.Lock` to guard the active count and limit, allowing mutation from any thread
-- **FIFO Queuing**: Waiters are queued in FIFO order using per-waiter `asyncio.Event` objects
-- **Runtime Changes**: `set_limit()` atomically updates the limit and wakes all waiters
-- **Decrease Safety**: Decreasing the limit doesn't revoke existing permits; waiters re-check the limit before acquiring
-- **Exactly-Once Release**: The `release()` method is idempotent (safe to call multiple times); the context-manager pattern ensures each `acquire` has exactly one matching `release`
+### 5.6 Progress reports
 
-```python
-limiter = ConcurrencyLimiter(max_http_requests)
+The downloader reports through `ProgressTracker` to the `ProgressCallbacks` it was
+given; the service's callbacks feed its telemetry and event stream (section 7).
 
-async with limiter:
-    # HTTP request - limiter is a shared maximum, not individual permit ownership
+- A chunk reports when it starts, after every 64 KiB it writes, and when it completes,
+  fails or is paused (`on_chunk_progress`).
+- A download in chunks reports its own bytes, the sum of its chunks', when a chunk
+  completes; the one stream reports after every 64 KiB (`on_download_progress`). Each
+  report carries a speed smoothed over the download's recent reports
+  (`SpeedCalculator`).
+- A download's end is reported once: `on_download_complete` or `on_download_error`.
+
+`download_many` downloads several files at once, at most `max_concurrent_files`; the
+service does not use it.
+
+## 6. The service (`src/forgedl/service/`)
+
+### 6.1 Its process
+
+`python -m forgedl.service` (`service/__main__.py`):
+
+1. sends its warnings and errors to standard error (section 11.6);
+2. resolves its socket's path (section 11.4); when no path can be used it logs why and
+   exits 1;
+3. takes the service's lock, `forgedl-service.lock` in the runtime folder (`flock`);
+   when another service holds it, it exits 0;
+4. opens its log file, and writes its pid to `forgedl.pid`;
+5. sets up: connects the database, takes the database's exclusive lock, marks every
+   download that was downloading or verifying (and its chunks) as paused, reads
+   `config.toml`, and makes its `DownloadManager` (`DownloadService.initialize`);
+6. listens on the socket (`IPCServer`) until SIGTERM, SIGINT or a `SHUTDOWN` request;
+7. stops: waits up to 30 seconds for the running downloads to finish, then cancels the
+   rest, which leaves them paused; closes the event stream; stops listening; and
+   removes the socket and pid files (`DownloadService.shutdown`).
+
+A start that fails logs its error and traceback, removes the socket and pid files and
+exits 1 (section 11.5).
+
+### 6.2 Its requests
+
+The service answers one request per frame (section 7.1). The request's `method`,
+lower-cased, names the `ServiceHandler` method that answers it, which hands it to
+`DownloadService`:
+
+| Method | What it does | Sent by |
+|--------|--------------|---------|
+| `HEALTH` | Running, pid, lock held, how many downloads run | `service status` |
+| `LIST_DOWNLOADS` | Every download record, or those of some states | `list`, `flush --all`, the app's `list` and `flush` |
+| `GET_DOWNLOAD` | One download record | `info`, the app's `info` |
+| `ADD_DOWNLOAD` | Record a download and start it; an optional `site` (section 8, "The browser extension") | `download`, the app's `download`, the browser extension's helper |
+| `PAUSE_DOWNLOAD`, `RESUME_DOWNLOAD`, `CANCEL_DOWNLOAD`, `RETRY_DOWNLOAD` | The commands of section 4; `RESUME_DOWNLOAD` and `RETRY_DOWNLOAD` take an optional `site` | `pause`, `resume`, `cancel`, `retry`, and the app's; the helper |
+| `VERIFY_DOWNLOAD` | Verify one download's file (section 6.4) | `verify`, the app's `verify` |
+| `BULK_PAUSE_DOWNLOADS`, `BULK_RESUME_DOWNLOADS`, `BULK_RETRY_DOWNLOADS`, `BULK_VERIFY_DOWNLOADS` | The `--all` forms | `pause --all`, `resume --all`, `retry --all`, `verify --all` |
+| `GET_HISTORY` | The records of some states (by default completed, failed, cancelled) | `flush` without `--all` |
+| `DELETE_HISTORY` | Delete records by id; publishes `removed` | `flush` |
+| `GET_PROGRESS` | One download's numbers from its record | nothing |
+| `GET_CONFIG`, `SET_CONFIG` | Read the settings; check and save new ones, and apply `progress_interval_ms` at once. In a running service `SET_CONFIG` fails after saving, before it applies anything (see [DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md)) | nothing |
+| `SHUTDOWN` | Stop the service (section 6.1) | `service stop`, `service restart` |
+| `SUBSCRIBE` | Subscribe the connection to the event stream (section 7) | the app, `download --watch` |
+
+A reply carries `result`, or `error` as `{"code": ..., "message": ...}`: 400 for a
+request it refuses (a missing parameter, a state the command does not accept, a bad
+checksum), 404 for an unknown download or method, 409 for a retry whose destination
+cannot be resumed, 500 for the service's own failure. A handler that raises is
+answered with a 500 and its error is logged; the service goes on serving.
+
+### 6.3 The downloads' tasks
+
+`ADD_DOWNLOAD` records the download as pending, gives it the next id (one more than
+the highest), and starts it at once as an asyncio task of the service's loop
+(`download_tasks`); it publishes `added` and replies with the id. Every download it is
+given runs at once: no limit applies to how many (section 14).
+
+- `pause` cancels the download's task and records it as paused; `cancel` does the same
+  and records it as cancelled, with the error `Cancelled by user`.
+- `resume` and `retry` start a new task for the download; `retry` first sets it back to
+  pending, and refuses (409) a destination that holds a non-empty file it cannot
+  resume.
+- A task that ends records the download as completed or failed (with its error), from
+  the downloader's report, then publishes `completed` or `error`.
+- A task that is cancelled records the download as paused and publishes `paused`. It
+  does so after a `cancel` too, which is why a running download that is cancelled ends
+  paused (#38).
+
+The destination is used as the client sent it: the service resolves a relative path
+against its own working folder, the folder it was started from (#37).
+
+### 6.4 Verification
+
+`VERIFY_DOWNLOAD` refuses a download that is pending, downloading or verifying (400),
+and an expected SHA-256 that is not 64 hexadecimal characters. Otherwise it checks the
+destination file at once, on the service's loop:
+
+1. the file exists, can be read and is not empty;
+2. its SHA-256 (read 8 KiB at a time);
+3. when an expected SHA-256 is given (and recorded), that it matches.
+
+A file that passes makes the download verified, with its size, SHA-256 and time; one
+that fails makes it failed, with `verification_error`, and keeps its original `error`.
+Either is published (`verified` or `error`). Without an expected SHA-256 the size is
+not compared with the download's, so a truncated file passes (#36).
+
+`BULK_VERIFY_DOWNLOADS` checks every completed, verified, failed and cancelled
+download's file the same way, and reports one result for each, and a summary.
+
+### 6.5 The database's locks
+
+The service guards its database work with `forgedl-db.lock` in the runtime folder
+(`flock`), so that another process writing the database would wait for it (none does
+today: the front ends go through the service):
+
+- the handlers' list and lifecycle writes and the verification's take it shared
+  (`_with_shared_lock`);
+- the start's recovery and the stop's wait take it exclusive.
+
+Each waits up to 30 seconds. The database runs in WAL mode, so readers do not hold up
+its writer.
+
+## 7. IPC and the event stream
+
+The background service listens on one Unix socket, the IPC socket (`forgedl.sock`,
+section 11.4). It carries requests and their replies, and, to a connection that
+subscribes, the service's event stream.
+
+### 7.1 Frames and connections
+
+- **`framing.py`** - the one frame format of the socket: a 4-byte big-endian payload
+  length, a 4-byte little-endian message type, then a JSON payload (UTF-8). It encodes
+  frames and reads them whole (read-exact with a timeout), for the IPC server and
+  client and the event stream. A request may be up to 1 MiB. A frame cut short is an
+  error that ends the connection, never a reader left out of step.
+- **`ipc.py`** - the message types (REQUEST=1, RESPONSE=2, EVENT=3), `IPCProtocol` and
+  the asyncio `IPCServer`. A request is `{"id": ..., "method": ..., "params": {...}}`
+  and its reply `{"id": ..., "result": ..., "error": ...}`. A connection that has not
+  subscribed is closed after 5 s without a request; a subscribed one stays open while
+  the client keeps it.
+
+### 7.2 The events (`events.py`)
+
+The event stream's typed events are defined once and used by the service's encoder
+and every client's decoder. Each event is one EVENT frame:
+
+```json
+{"v": 1, "seq": 12, "type": "progress", "data": {...}}
 ```
 
-**Note**: The limiter uses a shared counter model, not individual permit ownership tracking. The active counter alone does not provide ownership-safe protection against arbitrary duplicate releases; correctness is ensured through the structural guarantee of one `__aenter__` per `__aexit__` in context-manager usage.
+- `v` is the stream's version, `STREAM_VERSION`: one integer, today 1, raised only by
+  a breaking change to an event's shape.
+- `seq` numbers the connection's events: the snapshot carries one, and every event
+  after it carries the next.
+- `type` is one of `EventType`, and `data` is that type's body:
 
-**Convergence Invariant**: For a single download:
-`actual concurrency <= min(global limit, per-download limit)`
+| Type | Sent when | Its `data` |
+|------|-----------|------------|
+| `snapshot` | First, on every `SUBSCRIBE` | Every download, each with its chunks (`Snapshot`) |
+| `added` | A download is added | The download's whole record after the change (`DownloadChanged`) |
+| `paused` | A download is paused | The same |
+| `resumed` | A download is resumed or retried | The same |
+| `completed` | A download completes | The same |
+| `error` | A download fails, or a verification fails | The same |
+| `cancelled` | A download is cancelled | The same |
+| `verified` | A verification passes | The same |
+| `progress` | A running download changed, at most once an interval | Its bytes, `progress` (a percentage), speed and status; `chunks`, each chunk that changed since its last update, whole (id, byte range, bytes done, status, retries, error); and `sampled_at`, when the service took these numbers, in seconds on its monotonic clock (`Progress`) |
+| `removed` | Records are deleted (`flush`) | The ids of the deleted downloads (`Removed`) |
 
-For multiple simultaneous downloads:
-`actual concurrency <= min(global limit, sum of active per-download limits)`
+A download's record (`DownloadState`) is its id, URL, destination, status, bytes,
+total, percentage, speed, error, times and chunks. A client derives a chunk's speed
+from two `progress` updates that carry it; the service computes none.
 
-## 6. File Writing Strategy
+`EventDecoder` skips what it cannot read (an unknown type, another version, a
+malformed body), counts every skip by kind (`skipped`) and logs each kind once, as a
+warning; it never raises. `StreamState` folds a subscriber's events into its downloads
+and checks the numbers: a skipped `seq` means an event was lost, and so does a
+malformed event (the change it carried is missing), so the client counts them
+(`lost`), logs a warning, stops applying events and subscribes again for a fresh
+snapshot. An unknown type is skipped and takes its number, as the stream allows: it
+is not a gap.
 
-### Approach: Separate Temporary Files Per Chunk
+### 7.3 The service's side
 
-**Rationale**:
-- Simple to implement
-- Clear isolation between chunks
-- Explicit verification ensures data correctness
+- **`stream.py`** - `EventStream`: a client sends `SUBSCRIBE` and gets a snapshot, then
+  every event the service publishes, numbered per connection. Each subscriber has a
+  bounded queue (1000 events) and its own writer task, so one that does not read holds
+  up no one; when its queue is full an event is dropped but its number is used, and
+  the client sees the gap. Every dropped event is counted (`EventStream.dropped`); a
+  warning says when a subscriber starts to lose events, and another how many it lost
+  once it resyncs or goes, so a client that stopped reading does not write one warning
+  per event. Subscribing again on the same connection empties the queue and sends a
+  fresh snapshot first.
+- **`telemetry.py`** - `TelemetryCollector`, the live numbers of the running
+  downloads from the progress callbacks. It feeds the stream: the service builds its
+  `progress` updates from it and lays it over the database's records in a snapshot.
+- **`coalescer.py`** - `ProgressCoalescer`: a running download reports every 64 KiB a
+  chunk writes, far more often than a client can use. The progress callbacks mark
+  which downloads and which of their chunks changed; once an interval the coalescer
+  sends one `progress` update per download that changed, built from the telemetry as
+  it is then, with the chunks that changed in it.
+  - The interval is the config's `progress_interval_ms`: 100 ms (10 updates a second)
+    by default, 100 to 200 accepted; another value is refused with a message (by
+    `SET_CONFIG`, and at start in the service log).
+  - A change after a quiet interval goes out at once; those within the interval after
+    it go out together at its end, so a change reaches a client within one interval.
+    Each download sends at most one update an interval.
+  - Nothing changes, nothing is sent: no timer runs while no change waits.
+  - An event that carries a download's whole record (`completed`, `paused`, `removed`
+    ...) drops its waiting changes, which the record holds, so no update follows it
+    with older numbers.
+  - A download in chunks reports its own bytes when a chunk ends; until it first does,
+    its updates carry the numbers of its database record.
+- **`download_handler.py`** - `DownloadService` publishes a download's whole record
+  after the database holds the change, so a snapshot taken after an event always holds
+  it.
 
-**Implementation**:
-1. Create unique temp file for each chunk
-2. Write chunk data sequentially to temp file
-3. Verify checksum (SHA-256) of chunk
-4. Concatenate verified chunks to staging file
-5. Final file verification
-6. Atomic finalization to destination
-7. Clean up temp files
+### 7.4 The clients
 
-**Safety Measures**:
-- Unique temporary paths
-- Verify Content-Range matches byte offsets
-- Checksum verification before concatenation
-- Atomic finalization prevents partial writes
-- Protection against accidental overwriting
-
-**Note**: Local SHA-256 checksum does not prove authenticity without a trusted expected checksum. Used for recovery and detecting local inconsistencies.
-
-### Resuming an Unfinished Chunk
-A chunk's temp file holds its first bytes, in order. A retry after a dropped
-connection, and a resume after a pause (its chunk `PAUSED` or `FAILED`), keep
-those bytes and ask only for the rest (`Range: bytes=<start + kept>-<end>`),
-appending to the file:
-- Only when an `If-Range` validator (a strong ETag, else Last-Modified) guards
-  the request: a changed file then answers 200 and the download fails instead
-  of mixing two versions. With no validator a chunk starts over from its first
-  byte.
-- A file that is not shorter than its chunk, a completed chunk whose file is
-  wrong, and any file left in the chunk folder when a new chunk plan is made
-  start over from the chunk's first byte.
-- An attempt that kept new bytes does not count against `retry_attempts`, so a
-  link that drops every few hundred kilobytes still finishes a 4 MiB chunk; one
-  that brings nothing new gives up after `retry_attempts` retries.
-- A short chunk body with no connection error is a dropped transfer too, and is
-  retried; a longer one than asked for is the server's error.
-
-## 7. Persistence Layer
-
-### Database Location
-- The database is resolved through `utils.get_database_path()` and is the *only* canonical location.
-- Both the CLI (`list`, `info`, `verify`) and the background service use it, so a service restart always preserves access to existing records.
-- The service must **not** resolve its database relative to the runtime dir; doing so opens an empty database after a restart and makes existing records invisible.
-- The database and the chunk files share one data folder, `utils.get_data_dir()`: `$XDG_DATA_HOME/forgedl`, by default `~/.local/share/forgedl`. A download's unfinished chunks are in its `chunks/download_<id>_<output path>/`.
-- Chunk files were kept in `~/.local/share/forgedl/chunks` whatever `XDG_DATA_HOME` said. A download paused then and resumed now first moves the files its saved chunks name there into its current chunk folder, keeping their bytes, and removes that old folder (`DownloadManager._adopt_home_chunk_files`); the cleanup after assembly removes only the current one.
-
-### Database Schema
-```sql
-CREATE TABLE downloads (
-    id INTEGER PRIMARY KEY,
-    url TEXT NOT NULL,
-    output_path TEXT NOT NULL,
-    total_bytes INTEGER,
-    content_type TEXT,
-    content_encoding TEXT,
-    etag TEXT,
-    last_modified TEXT,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL,
-    status TEXT NOT NULL,
-    error TEXT
-);
-
-CREATE TABLE chunks (
-    id INTEGER PRIMARY KEY,
-    download_id INTEGER NOT NULL,
-    start_byte INTEGER NOT NULL,
-    end_byte INTEGER NOT NULL,
-    downloaded_bytes INTEGER NOT NULL DEFAULT 0,
-    temporary_path TEXT,
-    status TEXT NOT NULL,
-    error TEXT,
-    retries INTEGER NOT NULL DEFAULT 0,
-    FOREIGN KEY (download_id) REFERENCES downloads(id)
-);
-```
-
-### Recovery Procedure
-1. Load all downloads with status != COMPLETED, FAILED, CANCELLED
-2. For each download:
-   - Re-validate HTTP metadata (ETag/Last-Modified)
-   - Check existing chunks
-   - Requeue incomplete chunks
-3. Resume from most recent consistent state
-
-## 8. Progress System
-
-### Progress Events
-```python
-@dataclass
-class ProgressEvent:
-    download_id: int
-    chunk_id: int | None
-    bytes_transferred: int
-    speed: float          # bytes/sec
-    status: str
-    error: str | None
-    timestamp: int
-```
-
-### Aggregation Logic
-- Calculate per-chunk progress: `(downloaded_bytes / chunk_size) * 100`
-- Calculate file progress: `(sum(downloaded_bytes) / total_bytes) * 100`
-- Calculate ETA: `remaining_bytes / average_speed`
-- Emit events via async queue for non-blocking updates
-- On the service's event stream a download's changes, its chunks' with them,
-  go out as one `progress` update per interval, 100 ms by default (9.2,
-  `coalescer.py`)
-
-## 9. Module Structure
-
-```
-src/forgedl/
-├── __init__.py
-├── cli.py              # CLI interface (Typer): parses arguments, prints
-├── api.py              # Client API: the CLI's and the app's way to the service (9.3)
-├── utils.py            # Shared helpers: database path, next id, URLs
-├── logs.py             # Logging: the service's log file and its level (15.9)
-├── models.py           # Domain models
-├── transport.py        # HTTP transport layer
-├── scheduler.py        # Chunk scheduling
-├── writer.py           # File writing logic
-├── verifier.py         # Checksum verification
-├── persistence.py      # SQLite operations
-├── progress.py         # Progress tracking
-├── engine.py           # Core download engine
-└── tui/                # Terminal UI components
-    ├── __init__.py     # Package exports
-    ├── client.py       # IPC transport client
-    ├── state.py        # Centralized state store
-    ├── formatters.py   # Display formatting helpers
-    └── screen.py       # Download list screen
-```
-
-## 9.1 TUI Architecture
-
-The TUI package provides a terminal-based interface for monitoring and managing downloads. It consists of three layers:
-
-### IPC Transport Layer (`client.py`)
-- **Responsibility**: Pure wire protocol communication
-- **No Textual dependency**: Uses only stdlib and service IPC protocol
-- **Single reader task**: Ensures deterministic event delivery
-- **Events**: INITIAL_SYNC, DOWNLOAD_PROGRESS, DOWNLOAD_COMPLETE, etc.
-
-### State Store (`state.py`)
-- **Responsibility**: Client-side synchronized state
-- **Indexed by download ID**: Fast lookup and iteration
-- **Sequence tracking**: Staleness detection via event sequence numbers
-- **Event processing**: Applies INITIAL_SYNC and lifecycle events
-- **Authoritative source**: The service (state store is a cache)
-
-### Display Layer (`screen.py`)
-- **Responsibility**: Textual-based presentation layer
-- **DownloadListScreen**: Main TUI screen (inherits from `textual.screen.Screen`)
-- **HelpScreen**: Help display screen (inherits from `textual.screen.Screen`)
-- **DetailScreen**: Download detail view screen (inherits from `textual.screen.Screen`)
-- **SettingsScreen**: Settings configuration screen (inherits from `textual.screen.Screen`)
-- **AddDownloadDialog**: URL input dialog screen (inherits from `textual.screen.Screen`)
-- **StopServiceConfirmScreen**: Shutdown confirmation screen (inherits from `textual.screen.Screen`)
-- **ForgeDLApp**: Textual application entry point
-- **Live updates**: Reacts to state store changes via IPC events
-- **Keyboard navigation**: Support for row selection and movement
-
-### Formatters (`formatters.py`)
-- **Responsibility**: Presentation-ready value formatting
-- **Byte size formatting**: Human-readable with appropriate units
-- **Progress calculation**: Percentages, bars, ETA, speed
-- **Status formatting**: Labels and indicators
-- **No TUI coupling**: Pure functions, easily tested
-
-### Architecture Invariants
-1. IPC client owns only transport (socket, reader task, pending map)
-2. State store owns download state (no SQLite access)
-3. Formatters own display logic (no Textual imports)
-4. Service remains authoritative; TUI is a view layer
-5. All TUI screens inherit from `textual.screen.Screen` for proper integration with `push_screen()`
-
-## 9.2 Service IPC (`src/forgedl/service/`)
-
-The background service listens on one Unix socket in the runtime directory, the
-IPC socket (`forgedl.sock`). It carries requests and their replies, and, to a
-connection that subscribes, the service's event stream.
-
-- **`framing.py`** - the one frame format of the socket: a 4-byte big-endian
-  payload length, a 4-byte little-endian message type, then a JSON payload. It
-  encodes frames and reads them whole (read-exact with a timeout), for the IPC
-  server and client and the event stream. A frame cut short is an error that
-  ends the connection, never a reader left out of step.
-- **`ipc.py`** - the message types (REQUEST=1, RESPONSE=2, EVENT=3), `IPCProtocol`
-  and the asyncio `IPCServer`. A connection that has not subscribed is closed
-  after 5 s without a request; a subscribed one stays open while the client
-  keeps it.
-- **`events.py`** - the event stream's typed events, defined once and used by
-  the service's encoder and every client's decoder (the stream's version is
-  `STREAM_VERSION`, one integer raised only by a breaking change). Each event is
-  one EVENT frame: `{"v": 1, "seq": N, "type": ..., "data": ...}`. The types:
-  - `snapshot`: every download with its chunks; the first thing a subscriber
-    gets;
-  - `added`, `paused`, `resumed` (a resume or a retry), `completed`, `error`,
-    `cancelled`, `verified`: the download's whole record after the change;
-  - `progress`: what changed in a running download in one interval (see
-    `coalescer.py`): its bytes, `progress` (a percentage), speed and status;
-    `chunks`, each chunk that changed since its last update, whole (id, byte
-    range, bytes done, status, retries, error); and `sampled_at`, when the
-    service took these numbers, in seconds on its monotonic clock. A client
-    derives a chunk's speed from two updates that carry it; the service
-    computes none. A chunk's change rides only here (the `chunk_progress`
-    event of #4 is retired);
-  - `removed`: the ids of downloads whose records were deleted (`flush`).
-
-  `EventDecoder` skips what it cannot read (an unknown type, another version, a
-  malformed body), counts every skip by kind (`skipped`) and logs each kind
-  once, as a warning; it never raises. `StreamState` folds a subscriber's
-  events into its downloads and checks the numbers: a skipped `seq` means an
-  event was lost, and so does a malformed event (the change it carried is
-  missing), so the client counts them (`lost`), logs a warning, stops
-  applying events and subscribes again for a fresh snapshot. An unknown type
-  is skipped and takes its number, as the stream allows: it is not a gap.
-- **`stream.py`** - `EventStream`, the service's side: a client sends
-  `SUBSCRIBE` and gets a snapshot, then every event the service publishes,
-  numbered per connection. Each subscriber has a bounded queue and its own
-  writer task, so one that does not read holds up no one; when its queue is
-  full an event is dropped but its number is used, and the client sees the gap.
-  Every dropped event is counted (`EventStream.dropped`); a warning says when a
-  subscriber starts to lose events, and another how many it lost once it
-  resyncs or goes, so a client that stopped reading does not write one warning
-  per event. Subscribing again on the same connection empties the queue and
-  sends a fresh snapshot first.
-- **`client.py`** - `IPCClient`, the synchronous client of the IPC socket, the
-  CLI's. One reader thread reads every frame: a reply goes to the request with its
-  `id`, an event to a queue (`read_event`). Requests may come from several threads;
-  when the service closes the connection, waiting requests fail at once. Its users:
-  - the client API's `EventStream` (9.3), the connection of `download --watch`
+- **`client.py`** - `IPCClient`, the synchronous client of the IPC socket, the CLI's.
+  One reader thread reads every frame: a reply goes to the request with its `id`, an
+  event to a queue (`read_event`). Requests may come from several threads; when the
+  service closes the connection, waiting requests fail at once. Its users:
+  - the client API's `EventStream` (section 8), the connection of `download --watch`
     (`cli.WatchProgressHandler`);
-  - `ServiceLifecycle.send_ipc_request` and `send_shutdown`, which the client
-    API's requests from the CLI go through.
+  - `ServiceLifecycle.send_ipc_request` and `send_shutdown`, which the client API's
+    requests from the CLI go through.
 
   `client.py` is also the one place a synchronous client opens a Unix socket
-  (`open_unix_socket`, and `socket_accepts` for the lifecycle's is-it-running
-  check).
+  (`open_unix_socket`, and `socket_accepts` for the lifecycle's is-it-running check).
 
-  A frame the reader cannot hand on (not JSON, or of a type it does not know)
-  is dropped, counted (`IPCClient.dropped`) and logged as a warning, and the
-  next frame is read; a dropped event leaves a gap in the numbers, so the
-  stream's reader asks for a fresh snapshot at the next event. The async
-  client does the same.
-- **`async_client.py`** - `AsyncIPCClient`, the same client on an asyncio loop:
-  the same frames, requests, replies and events, read and written with asyncio
-  streams (`asyncio.open_unix_connection`). Each connection has one reader task: a
-  reply resolves the future of the request with its `id`, an event goes to the
-  connection's queue. When the service closes the connection, waiting requests
-  fail at once, and `read_event` returns the events that came before, then None.
-  It starts no thread and runs nothing in an executor. Its user is the client
-  API's `AsyncEventStream` (9.3), the interactive app's connection.
-- **`telemetry.py`** - `TelemetryCollector`, the live numbers of the running
-  downloads from the progress callbacks. It feeds the stream: the service builds
-  its `progress` updates from it and lays it over the database's records in a
-  snapshot.
-- **`coalescer.py`** - `ProgressCoalescer`: a running download reports every
-  64 KiB a chunk writes, far more often than a client can use. The progress
-  callbacks mark which downloads and which of their chunks changed; once an
-  interval the coalescer sends one `progress` update per download that changed,
-  built from the telemetry as it is then, with the chunks that changed in it.
-  - The interval is the config's `progress_interval_ms`: 100 ms (10 updates a
-    second) by default, 100 to 200 accepted; another value is refused with a
-    message (by `SET_CONFIG`, and at start in the service log). A change
-    applies at once.
-  - A change after a quiet interval goes out at once; those within the interval
-    after it go out together at its end, so a change reaches a client within
-    one interval. Each download sends at most one update an interval.
-  - Nothing changes, nothing is sent: no timer runs while no change waits.
-  - An event that carries a download's whole record (`completed`, `paused`,
-    `removed` ...) drops its waiting changes, which the record holds, so no
-    update follows it with older numbers.
-  - A download in chunks reports its own bytes when a chunk ends; until it
-    first does, its updates carry the numbers of its database record.
+  A frame the reader cannot hand on (not JSON, or of a type it does not know) is
+  dropped, counted (`IPCClient.dropped`) and logged as a warning, and the next frame is
+  read; a dropped event leaves a gap in the numbers, so the stream's reader asks for a
+  fresh snapshot at the next event. The async client does the same.
+- **`async_client.py`** - `AsyncIPCClient`, the same client on an asyncio loop: the
+  same frames, requests, replies and events, read and written with asyncio streams
+  (`asyncio.open_unix_connection`). Each connection has one reader task: a reply
+  resolves the future of the request with its `id`, an event goes to the connection's
+  queue. When the service closes the connection, waiting requests fail at once, and
+  `read_event` returns the events that came before, then None. It starts no thread and
+  runs nothing in an executor. Its user is the client API's `AsyncEventStream` (section
+  8), the interactive app's connection.
 
-The interactive app (`src/forgedl/interactive/`) is what `forgedl` opens with no
-arguments; the Textual `tui/` package of 9.1 was retired before it. It runs on
-one asyncio loop, prompt_toolkit's, and starts no thread beside it:
+## 8. The client API (`src/forgedl/api.py`)
 
-- `ServiceProducer` (`interactive/producer.py`) owns the app's service I/O, as
-  tasks on that loop, through the client API's async form (9.3). Its stream task
-  holds one subscription: it publishes each change to the app's state, asks for
-  a fresh snapshot after a gap, and when the service goes it shows the app
-  disconnected and reconnects with a backoff that doubles from 0.25 s up to 5 s,
-  rebuilding the list from the new snapshot.
-- Each command that needs the service (`interactive/app.py`, `CommandExecutor`)
-  is a task of its own (`ServiceProducer.spawn`), sent on the subscribed
-  connection. Enter returns at once and the answer shows in the output area
-  when it comes, so a slow or hung request blocks neither typing nor redrawing,
-  and commands run side by side. `help`, `clear` and `exit` need no service and
-  answer at once.
-- The app's state (`AppState`) is changed only on the loop, by the stream task;
-  its publish and subscribe drive the redraw.
-- The service is started, when it is not running, before the loop starts
-  (starting it waits for its socket). Then the producer connects (waiting up to
-  2 s for the snapshot) and the prompt_toolkit app runs. On exit, also while it
-  reconnects or a command waits, every task of the producer is cancelled and
-  awaited and the connection closed, so no task is left pending.
+The CLI and the interactive app reach the service only through `forgedl.api`. It
+imports no Rich, Typer or prompt_toolkit; what to print is the front end's.
 
-The app redraws when its state is published, so on each event (up to 10
-progress updates a second per running download); it has no timer of its own,
-and nothing is redrawn while nothing changes. It keeps the chunks each update
-carries but does not draw them yet. `download --watch` (`cli.WatchProgressHandler`)
-reads the same stream with the synchronous client.
-
-## 9.3 The client API (`src/forgedl/api.py`)
-
-The CLI and the interactive app reach the service only through `forgedl.api`.
-It imports no Rich, Typer or prompt_toolkit; what to print is the front end's.
-
-- **`ServiceAPI`** - every request, with typed parameters and a typed result:
-  `add`, `list_downloads`, `info`, `pause`, `resume`, `cancel`, `retry`, `verify`,
+- **`ServiceAPI`** - every request, with typed parameters and a typed result: `add`,
+  `list_downloads`, `history`, `info`, `pause`, `resume`, `cancel`, `retry`, `verify`,
   their `--all` forms (`pause_all`, `resume_all`, `retry_all`, `verify_all`),
-  `flushable` and `delete` (flush), and `health`. It sends through a transport;
-  the CLI's sends each request on a connection of its own (`send_ipc_request`).
-- **`EventStream`** - a connection subscribed to the event stream (9.2):
+  `flushable` and `delete` (flush), and `health`. It sends through a transport; the
+  CLI's sends each request on a connection of its own (`send_ipc_request`).
+- **`EventStream`** - a connection subscribed to the event stream (section 7):
   `download --watch` reads it, and subscribes again after a gap.
 - **The async forms** - `AsyncServiceAPI` has each request of `ServiceAPI` as a
-  coroutine, with the same parameters, result and errors, and `AsyncEventStream`
-  is `EventStream` on an asyncio loop (`service/async_client.py`). The interactive
-  app uses them on prompt_toolkit's loop: its producer reads the stream and its
-  commands send on the subscribed connection (`AsyncEventStream.send`). Each
-  request is defined once (its method, parameters and how its result is read)
-  and sent by both forms, so the CLI's synchronous path and the app's async one
-  ask the same and read the answer alike.
+  coroutine, with the same parameters, result and errors, and `AsyncEventStream` is
+  `EventStream` on an asyncio loop (`service/async_client.py`). The interactive app
+  uses them on prompt_toolkit's loop: its producer reads the stream and its commands
+  send on the subscribed connection (`AsyncEventStream.send`). Each request is defined
+  once (`_Call`: its method, parameters and how its result is read) and sent by both
+  forms, so the CLI's synchronous path and the app's async one ask the same and read
+  the answer alike.
 - **The service** - `ensure_service` (the app, and `download`), `start_service`,
-  `stop_service`, `is_running` and `service_status` (the `service` commands).
-- **Errors** - an operation that does not succeed raises a `ServiceError`, whose
-  text is the message to show: `ServiceNotRunning`, `ServiceStartFailed`,
-  `RequestFailed` (no reply came), `ServiceRefused` (the service's own error,
-  with its `code`), `DownloadNotFound`, `UnexpectedReply`, `ShutdownFailed` and
-  `StopTimeout`.
+  `stop_service`, `is_running` and `service_status` (the `service` commands), and
+  `client_version`, the installed version (`forgedl --version`, `service status`).
+- **Errors** - an operation that does not succeed raises a `ServiceError`, whose text
+  is the message to show: `ServiceNotRunning`, `ServiceStartFailed`, `RequestFailed`
+  (no reply came), `ServiceRefused` (the service's own error, with its `code`),
+  `DownloadNotFound`, `UnexpectedReply`, `ShutdownFailed` and `StopTimeout`.
 
-`cli.py` parses arguments, calls the API and prints. The helpers the CLI, the app
-and the service share (`get_database_path`, `get_next_download_id`,
-`filename_from_url`, `read_url_file`) are in `utils.py`, so the service imports
-nothing from `cli.py` and loads no Typer.
+`cli.py` parses arguments, calls the API and prints. The helpers the CLI, the app and
+the service share (`get_database_path`, `get_next_download_id`, `filename_from_url`,
+`read_url_file`) are in `utils.py`, so the service imports nothing from `cli.py` and
+loads no Typer.
 
-`add`, `resume` and `retry` take an optional `site` (9.4): what a browser hands
-over with a download.
+`download` without `--output` sends the URL's file name (`default_output_path`), a
+relative path; the service resolves it against its own working folder (section 6.3).
 
-## 9.4 The browser extension (`browser/`, `src/forgedl/browser/`)
+### `download --watch`
+
+`cli.WatchProgressHandler` opens its own connection with the synchronous client,
+subscribes, and draws a Rich progress bar for each download the command added, from
+the snapshot and then each `added`, `progress` and record event. A download's bar ends
+when it completes, fails, is cancelled or is removed; the watch ends when every one
+has, when the service closes the connection, or on Ctrl+C. It subscribes again after a
+gap.
+
+### The browser extension
 
 Firefox and the Chrome family send downloads to the service through a browser
-extension (#22). A web extension cannot open a Unix socket, so it talks to a
-helper program that the browser starts through native messaging, and the helper
-talks to the service through the client API (9.3).
+extension (`browser/`, `src/forgedl/browser/`; #22). A web extension cannot open a
+Unix socket, so it talks to a helper program that the browser starts through native
+messaging, and the helper talks to the service through the client API.
 
 ```
 extension (browser/extension/)  --native messaging (stdin/stdout)-->  helper
-  (forgedl.browser.host)  --client API, IPC socket (9.2)-->  service
+  (forgedl.browser.host)  --client API, IPC socket (section 7)-->  service
 ```
 
 - **The extension** (`browser/extension/`, one Manifest V3 manifest for both
@@ -600,193 +611,174 @@ extension (browser/extension/)  --native messaging (stdin/stdout)-->  helper
   Its `repr` names no value. After a service restart the logins are gone, so a
   download that needs one resumes after one more hand-over.
 
-## 10. Testing Architecture
+## 9. The interactive app (`src/forgedl/interactive/`)
 
-### Test Infrastructure
-- Local aiohttp web servers
-- Controlled failure injection
-- Checksum verification
-- Concurrent write testing
-- Service cleanup (`tests/conftest.py`): every process a test starts inherits a mark of
-  that test in its environment; when the test ends, each live `forgedl.service` process
-  that carries it is stopped by its pid (SIGTERM, then SIGKILL), also when its start
-  failed. At the end of the session any service still carrying the run's mark is stopped
-  and the run fails.
+The interactive app is what `forgedl` opens with no arguments. It runs on one asyncio
+loop, prompt_toolkit's, and starts no thread beside it:
 
-### Key Test Cases
-1. **Parallel Downloads**: Verify multiple chunks download concurrently
-2. **Out-of-Order Completion**: Test chunks finishing in random order
-3. **Server Limitations**: Simulate servers that ignore Range headers
-4. **Partial Failures**: Verify retry logic and chunk recovery
-5. **Concurrency Limits**: Ensure global HTTP request limits
-6. **Data Integrity**: Verify checksums match expected values
-7. **Recovery**: Test resume after process restart
+- `ServiceProducer` (`producer.py`) owns the app's service I/O, as tasks on that loop,
+  through the client API's async form (section 8). Its stream task holds one
+  subscription: it publishes each change to the app's state, asks for a fresh snapshot
+  after a gap, and when the service goes it shows the app disconnected and reconnects
+  with a backoff that doubles from 0.25 s up to 5 s, rebuilding the list from the new
+  snapshot.
+- Each command that needs the service (`app.py`, `CommandExecutor`) is a task of its
+  own (`ServiceProducer.spawn`), sent on the subscribed connection. Enter returns at
+  once and the answer shows in the output area when it comes, so a slow or hung
+  request blocks neither typing nor redrawing, and commands run side by side. `help`,
+  `clear` and `exit` need no service and answer at once.
+- The app's state (`AppState`, `app_state.py`) is changed only on the loop, by the
+  stream task; its publish and subscribe drive the redraw.
+- `CommandInterface` (`command_interface.py`) holds the prompt's text, its history (100
+  commands) and its completion, and parses a command; a bare `http://` or `https://`
+  URL is a `download`. It never writes to the terminal.
+- `InteractiveDashboard` (`app.py`) is the terminal's one owner: one full-screen
+  prompt_toolkit `Application`, its keys (Tab, Up, Down, Ctrl+L, Ctrl+C), and its one
+  renderer. Each row is a download's id, file name, status, a 20-cell bar, its
+  percentage and, while it is downloading, its speed; below the rows, the last 10
+  answers of the commands. The `forgedl` logger's warnings show there too while the
+  app runs.
+- The service is started, when it is not running, before the loop starts (starting it
+  waits for its socket). Then the producer connects (waiting up to 2 s for the
+  snapshot) and the prompt_toolkit app runs. On exit, also while it reconnects or a
+  command waits, every task of the producer is cancelled and awaited and the
+  connection closed, so no task is left pending. The service goes on.
 
-## 11. Implementation Plan
+The app redraws when its state is published, so on each event (up to 10 progress
+updates a second per running download); it has no timer of its own, and nothing is
+redrawn while nothing changes. It keeps the chunks each update carries but does not
+draw them yet.
 
-**Milestone 1: IPC Transport Client**
-- Deliverables: `tui/client.py` with TUIIPCClient
-- Completion: ✅ COMPLETE - Async transport with event delivery
+The app's commands are those of [README.md](README.md#the-interactive-app):
+`download` (with `-o`/`--output` and `-i`/`--input`), `list`, `info`, `pause`,
+`resume`, `cancel`, `retry`, `verify`, `flush`, `help`, `clear` and `exit` (`quit`,
+`q`). Its `flush` only counts the records a flush would delete; it deletes none.
 
-**Milestone 2: Centralized State Management and Formatting**
-- Deliverables: `tui/state.py`, `tui/formatters.py`, tests
-- Completion: ✅ COMPLETE - State store with sequence-aware event processing
-- Tests: 62 new tests covering state, events, and formatters
+## 10. Storage
 
-**Milestone 3: Download List Screen**
-- Deliverables: `tui/screen.py` with DownloadListScreen and ForgeDLApp
-- Completion: ✅ COMPLETE - Textual-based download list with live updates
-- Tests: 18 new tests covering screen, events, navigation, and integration
-- Features: Table display, connection status, keyboard navigation, live updates
+### 10.1 The database (`database.py`)
 
-**Phase 3: HTTP transport and capability detection**
-- Deliverables: transport.py with HEAD/GET logic
-- Completion: HTTP tests pass
+`DownloadDatabase` keeps the records in SQLite, at `downloads.db` in the data folder
+(`utils.get_data_dir()`: `$XDG_DATA_HOME/forgedl`, by default
+`~/.local/share/forgedl`; a relative `XDG_DATA_HOME` is ignored). The CLI and the app
+never open it; only the service does. It opens it in WAL mode with foreign keys on,
+and its schema version is 2 (`PRAGMA user_version`; version 1 gains the verification
+columns, and a newer version is refused).
 
-**Phase 4: Parallel chunk engine and file writing**
-- Deliverables: engine.py, writer.py
-- Completion: Parallel download tests pass
+```sql
+CREATE TABLE downloads (
+    id INTEGER PRIMARY KEY,
+    url TEXT NOT NULL,
+    output_path TEXT NOT NULL,
+    total_bytes INTEGER,
+    downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL,
+    error TEXT,
+    etag TEXT,
+    last_modified TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    -- Verification fields
+    actual_size INTEGER,
+    verified_size INTEGER,
+    sha256 TEXT,
+    expected_sha256 TEXT,
+    verified_at INTEGER,
+    verification_error TEXT
+);
 
-**Phase 5: Persistence, resume and crash recovery**
-- Deliverables: persistence.py
-- Completion: Recovery tests pass
+CREATE TABLE chunks (
+    download_id INTEGER NOT NULL,
+    id INTEGER NOT NULL,
+    start_byte INTEGER NOT NULL,
+    end_byte INTEGER NOT NULL,
+    downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL,
+    retries INTEGER NOT NULL DEFAULT 0,
+    checksum TEXT,
+    error TEXT,
+    temp_path TEXT,
+    etag TEXT,
+    last_modified TEXT,
+    PRIMARY KEY (download_id, id),
+    FOREIGN KEY (download_id) REFERENCES downloads(id) ON DELETE CASCADE
+);
+```
 
-**Phase 6: Progress/event system**
-- Deliverables: progress.py
-- Completion: Progress tracking tests pass
+- A download is written with its chunks in one transaction, and a chunk plan is
+  replaced whole (`replace_chunks`); deleting a download deletes its chunks.
+- At the service's start, every download that was downloading or verifying, and each
+  of its chunks that was, is marked paused (`recover_interrupted_downloads`). Nothing
+  resumes it until a `resume`.
+- `find_resumable_download` and `compact` exist, but nothing calls them yet.
 
-**Phase 7: CLI/TUI integration**
-- Deliverables: cli.py updates
-- Completion: CLI tests pass
+### 10.2 The chunk files
 
-**Phase 8: Integration testing, hardening, performance and documentation**
-- Deliverables: Full test suite, docs
-- Completion: All tests pass
+A download's unfinished chunks are files in the data folder too, in
+`chunks/download_<id>_<destination>/` (the destination with every character but
+letters, digits, `-` and `_` made `_`), one file `chunk_<start>_<end>.tmp` per chunk.
+The folder is removed once the file is assembled; it is kept while the download is
+paused or failed.
 
-## 12. Migration Path
+Chunk files were kept in `~/.local/share/forgedl/chunks` whatever `XDG_DATA_HOME` said.
+A download paused then and resumed now first moves the files its saved chunks name
+there into its current chunk folder, keeping their bytes, and removes that old folder
+(`DownloadManager._adopt_home_chunk_files`); the cleanup after assembly removes only
+the current one.
 
-- Preserve existing CLI interface
-- Maintain database schema compatibility
-- Provide clear upgrade instructions
-- Ensure backward compatibility with existing download records
+### 10.3 The configuration (`config.py`)
 
-## 13. Technical Decisions
+`ConfigManager` reads `config.toml` in `$XDG_CONFIG_HOME/forgedl` (by default
+`~/.config/forgedl`) with `tomllib` (`tomli` before Python 3.11) and writes it with
+`tomli-w`. Keys it does not know are ignored; the old `max_concurrent` is read as
+`max_concurrent_files`. A file it cannot read, or a value `DownloadConfig` refuses, is
+logged as an error and every default applies. The service reads it once, at its
+start. `SET_CONFIG` writes it, leaving out `bandwidth_limit` when there is none (TOML
+has no null), and keeping `download_dir`, ForgeDL's folder (its `output-dir`
+setting), which the browser extension's helper reads (`load_download_dir`).
 
-### 1. HTTP Ranges
-- Use a real Range bytes=0-0 probe to detect server support for range requests.
-- Validate the response with exact 206/Content-Range headers.
-- Implement a safe fallback to sequential download when the server returns 200.
-- Cancel outstanding range workers before falling back to sequential mode to avoid resource waste.
+## 11. Lifecycle
 
-### 2. Content Encoding
-- Ensure consistent byte representation for all ranges by normalizing content encoding.
-- Use identity encoding as the default and validate responses.
-- Leverage aiohttp's automatic decompression for gzip and deflate encodings.
-- Validate that the Content-Encoding header matches the expected encoding and handle mismatches gracefully.
+### 11.1 Starting the service
 
-### 3. File Integrity
-- Specify expected chunk lengths and validate them during download.
-- Use unique temporary files for each chunk to ensure isolation.
-- Flush and fsync each chunk after writing to ensure durability.
-- Verify checksums (SHA-256) for each chunk before concatenation.
-- Assemble chunks in order and finalize the staging file atomically.
-- Protect existing destination files by verifying they are not corrupted before overwriting.
+`forgedl` with no arguments, and `forgedl download`, start the service when it is not
+running (`api.ensure_service`); `forgedl service start` and `restart` start it on
+their own (`api.start_service`). The launcher (`ServiceLifecycle.start_detached_service`):
 
-### 4. Crash Consistency
-- Write chunks to temporary files first, then sync them to disk before updating the database.
-- Verify each chunk's checksum before updating its status in the database.
-- Commit the chunk state to SQLite only after successful verification and disk sync.
-- In case of inconsistencies, recover by re-validating HTTP metadata and requeuing incomplete chunks.
+1. does nothing when the service's socket already accepts a connection;
+2. starts `python -m forgedl.service --runtime-dir DIR [--log-level LEVEL]` with the
+   same interpreter, detached (`start_new_session=True`), with no standard input, its
+   standard output and error appended to `service.log` in the runtime folder;
+3. waits until the socket accepts a connection, up to the timeout (`service start`'s
+   `--timeout`, 10 s; 5 s for `download` and the app), and reports the service's own
+   error when it exits or does not answer in time (section 11.5).
 
-### 5. Database
-- Implement schema versioning to handle database migrations.
-- Use foreign keys with uniqueness constraints to maintain referential integrity.
-- Enforce transactions for all database operations to ensure atomicity.
-- Validate the database schema on startup and migrate if necessary.
+The launcher removes no file: a stale socket is removed by the service once it holds
+its lock.
 
-### 6. State Transitions
-- Define explicit valid transitions for downloads and chunks:
-  - Downloads: PENDING → DOWNLOADING → (COMPLETED|FAILED|PAUSED|CANCELLED)
-  - Chunks: PENDING → DOWNLOADING → (COMPLETED|FAILED|CANCELLED|VERIFYING|VERIFIED)
-- Allow retries for failed chunks up to a maximum limit.
-- Support pause and resume functionality for downloads.
-- Ensure cancellation propagates to all associated chunks.
+### 11.2 Is it running?
 
-### 7. Progress
-- Use snapshot semantics for progress events to avoid race conditions.
-- Sample speed over a sliding window to smooth outliers.
-- Account for retries by resetting the speed calculation when a chunk is retried.
-- Avoid double-counting bytes by tracking downloaded bytes per chunk accurately.
+- The front ends ask whether the socket accepts a connection
+  (`ServiceLifecycle.is_service_running`, `socket_accepts`).
+- `service status` then sends `HEALTH`, and says `UNRESPONSIVE` when no reply comes.
+- The service's lock (`forgedl-service.lock`, `flock`) makes sure only one runs: a
+  second one exits at once.
 
-### 8. Concurrency
-- Clarify global request limits (default: 8 concurrent HTTP requests) vs per-file chunk limits (default: 4 concurrent chunks).
-- Use ConcurrencyLimiter (custom class) for global HTTP limits with runtime-adjustable `set_limit()` method; use asyncio.Semaphore for per-file chunk limits.
-- Prioritize chunk scheduling based on download progress and chunk size.
+### 11.3 Leaving the app, stopping the service
 
-## 14. Repository Inventory
+These are apart:
 
-The repository includes the following key files:
+- Leaving the app (`exit`, `quit`, `q`, Ctrl+C) closes its connection and nothing
+  more. The service and its downloads go on.
+- `forgedl service stop` sends `SHUTDOWN` and waits for the socket to close: its
+  `--timeout` (5 s) for the reply, and that long and 2 seconds more for the service to
+  go. The service waits up to 30 s for running downloads to finish (section 6.1), so a
+  stop while a download runs gives up before the service has gone (#39).
 
-- `tests/test_utils.py`: Contains utility functions for testing.
-- Intentional RAR test files: Used for testing specific file formats and edge cases.
+Only the service removes its runtime files. The pid file is for information only;
+nothing is killed by its pid.
 
-## 15. Application Lifecycle
-
-### 15.1 Automatic Service Startup
-
-When the user runs `forgedl` without arguments:
-
-1. The CLI checks if a background service is already running via the Unix socket IPC protocol
-2. If no service exists or the socket is stale, it starts a detached service process using `subprocess.Popen`
-3. The service is started with `stdin=subprocess.DEVNULL` to prevent blocking on stdout/stdout
-4. The process is detached using `start_new_session=True` to survive terminal closure
-
-### 15.2 Service Detection
-
-Service detection uses multiple methods:
-
-1. **Socket-based check**: Test if the Unix socket exists and accepts connections
-2. **IPC health check**: Send a HEALTH request via IPC to verify the service is responsive
-3. **Singleton lock**: The service acquires a flock-based lock to ensure single instance
-
-### 15.3 TUI Launch
-
-Once the service is confirmed running:
-
-1. The app's client connects via IPC and subscribes to the event stream (9.2)
-2. The stream's snapshot establishes the baseline state
-3. The download list screen displays current downloads
-4. Live updates continue via the stream's events; when the service goes, the app
-   shows it is disconnected and reconnects with a capped backoff
-
-### 15.4 TUI Exit vs Service Shutdown
-
-**Important**: These are separate operations:
-
-- **TUI Exit (Q)**: Only closes the TUI interface. The background service continues running.
-- **Stop Service (S)**: Sends a SHUTDOWN request to the service, which gracefully pauses downloads and exits.
-
-### 15.5 Explicit Service Shutdown
-
-The TUI provides a **Stop Service** command:
-
-1. User presses `S` or selects Stop Service
-2. Confirmation dialog appears if downloads are active
-3. User confirms or cancels
-4. If confirmed, active downloads are paused via IPC
-5. SHUTDOWN request is sent to the service
-6. The service gracefully exits
-
-### 15.6 Process Ownership
-
-Process ownership rules ensure safety:
-
-- Only the service owner can clean up runtime files
-- PID files are for informational purposes only
-- No process is killed based solely on PID
-- Unix socket presence does not indicate active service (stale socket check)
-
-### 15.7 Socket Paths
+### 11.4 Socket paths
 
 `ServiceLifecycle` resolves the IPC socket's path (`resolve_socket_path`), so the
 service and every client (CLI, `download --watch`, interactive app) agree on it:
@@ -799,52 +791,110 @@ service and every client (CLI, `download --watch`, interactive app) agree on it:
    is taken from the runtime folder's real path. The folder is created 0700; an
    existing one must be a real folder (not a link) owned by the user, and is made 0700
    if its mode is anything else.
-3. When no fallback folder can be used, `socket_path_error` names the path, its length,
-   the limit and why each folder was refused. The launcher reports it without starting a
-   service, and the service exits with it.
+3. When no fallback folder can be used, `socket_path_error` names the path, its
+   length, the limit and why each folder was refused. The launcher reports it without
+   starting a service, and the service exits with it.
 
-The lock and pid files, and the service's standard error (`service.log`), stay in the
-runtime folder; the service's own log is in the state folder (15.9).
+The lock and pid files (`forgedl-service.lock`, `forgedl-db.lock`, `forgedl.pid`), and
+the service's standard error (`service.log`), stay in the runtime folder; the service's
+own log is in the state folder (section 11.6).
 
-### 15.8 Start Errors
+### 11.5 Start errors
 
 The launcher writes the service's standard output and error to `service.log` in the
 runtime folder. The service logs its warnings and errors there as well as in its log
-file (15.9), one line each: `[Service] Warning: ...`, `[Service] Error: ...`. A start
-that fails logs `[Service] Error: <cause>` and its traceback, removes its socket and
-pid files and exits with code 1. The launcher (`start_detached_service`) reads what this
-start wrote to that file when the service exits or does not answer in time, and returns
-that cause in its error, which `forgedl service start` prints.
+file (section 11.6), one line each: `[Service] Warning: ...`, `[Service] Error: ...`. A
+start that fails logs `[Service] Error: <cause>` and its traceback, removes its socket
+and pid files and exits with code 1. The launcher reads what this start wrote to that
+file when the service exits or does not answer in time (`read_start_error`), and
+returns that cause in its error, which `forgedl service start` prints.
 
-### 15.9 Logging and Error Handling
+### 11.6 Logging and error handling
 
 Every module of the library and the service logs to a logger of its own,
-`logging.getLogger(__name__)`, under the `forgedl` logger; `print()` is left only for the
-CLI's output to its user. Where the records go is up to the program (`forgedl.logs`):
+`logging.getLogger(__name__)`, under the `forgedl` logger; `print()` is left only for
+the CLI's output to its user. Where the records go is up to the program
+(`forgedl.logs`):
 
 - The service sends every record from its level up to its log file, `service.log` in
   the state folder (`$XDG_STATE_HOME/forgedl`, by default `~/.local/state/forgedl`),
   rotated at 1 MiB with five old files kept, and its warnings and errors also to its
-  standard error (15.8). Its level is `info` unless `--log-level` says otherwise
-  (`forgedl service start --log-level debug`, and `service restart`); other libraries
-  log their warnings and errors only. The file is opened once the service holds its
-  lock, so an instance that finds another running writes nothing to the other's log; one
-  that cannot open it says so on standard error and goes on.
+  standard error (section 11.5). Its level is `info` unless `--log-level` says
+  otherwise (`forgedl service start --log-level debug`, and `service restart`); other
+  libraries log their warnings and errors only. The file is opened once the service
+  holds its lock, so an instance that finds another running writes nothing to the
+  other's log; one that cannot open it says so on standard error and goes on.
 - The CLI sets nothing up: Python prints a warning or an error on standard error.
 - The interactive app shows the `forgedl` warnings in its output area while it runs.
 
 No error is swallowed. A broad `except Exception` is left only at a boundary that must
-not end on any error (a download's task, a request of the IPC server, an item of a bulk
-command, a progress callback, a subscriber, the service's start) and logs what it caught
-with its context and traceback, or re-raises it (a database rollback). The failures a
-download expects (`downloader.EXPECTED_FAILURES`: the server's or the network's, a
-timeout, the disk's, a refused request) are logged as a warning with their message, any
-other with its traceback. Elsewhere the catch names the exceptions it expects. Where the
-app or the CLI shows the error to its user (a command's error in the app's output
-area, a watch that stopped), its traceback is logged at `debug`. Ruff's `BLE001` and
-`S110` hold every broad catch to this.
+not end on any error (a download's task, a request of the IPC server, an item of a
+bulk command, a progress callback, a subscriber, the service's start) and logs what it
+caught with its context and traceback, or re-raises it (a database rollback). The
+failures a download expects (`downloader.EXPECTED_FAILURES`: the server's or the
+network's, a timeout, the disk's, a refused request) are logged as a warning with
+their message, any other with its traceback. Elsewhere the catch names the exceptions
+it expects. Where the app or the CLI shows the error to its user (a command's error in
+the app's output area, a watch that stopped), its traceback is logged at `debug`.
+Ruff's `BLE001` and `S110` hold every broad catch to this.
 
-Nothing is dropped silently: an event the service drops for a client that does not keep
-up, a frame a client cannot read, an event a client skips or loses: each is counted and
-logged as a warning, and the client asks for a fresh snapshot where the stream allows
-(9.2).
+Nothing is dropped silently: an event the service drops for a client that does not
+keep up, a frame a client cannot read, an event a client skips or loses: each is
+counted and logged as a warning, and the client asks for a fresh snapshot where the
+stream allows (section 7.2).
+
+## 12. Versions
+
+The version is written only in `pyproject.toml`; `api.client_version` reads it from
+the installed package (`importlib.metadata`), for `forgedl --version` and `service
+status`. [RELEASING.md](RELEASING.md) says how it is raised, and
+[CHANGELOG.md](CHANGELOG.md) lists every change.
+
+## 13. Tests (`tests/`)
+
+The tests run with pytest and pytest-asyncio (`asyncio_mode = "auto"`), each with a
+60-second limit (pytest-timeout). CI runs ruff and every test on each pull request and
+push to `main` ([README.md](README.md#continuous-integration)).
+
+- Every test gets its own data, configuration, runtime and state folders
+  (`isolate_forgedl_environment` in `tests/conftest.py`), so it never touches the
+  user's.
+- A download test runs against a local aiohttp server in the test, never a third-party
+  site; servers that ignore ranges, compress, drop connections or change the file are
+  simulated there.
+- The service's, the CLI's and the lifecycle's tests start real services
+  (`python -m forgedl.service`); the async client's and the app's loop tests talk to a
+  stand-in for the service's socket on the test's own loop (`tests/async_service.py`).
+- `tests/test_interactive_pty.py` runs the interactive app in a pseudo-terminal of its
+  own, against a real service.
+- `tests/test_browser_extension_e2e.py` loads the browser extension in Firefox and in
+  Chromium, with the real helper and service, against a local server
+  (`tests/browser_server.py`). It starts browsers, so it runs only with
+  `FORGEDL_BROWSER_E2E=1`: in CI's `browser` job, and locally only in the same Debian
+  container (`browser/e2e.sh`, `browser/README.md`).
+- Service cleanup (`tests/conftest.py`): every process a test starts inherits a mark of
+  that test in its environment; when the test ends, each live `forgedl.service` process
+  that carries it is stopped by its pid (SIGTERM, then SIGKILL), also when its start
+  failed. At the end of the session any service still carrying the run's mark is
+  stopped and the run fails.
+
+[DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md) gives the number of tests.
+
+## 14. Planned
+
+Not built yet, though the code or the configuration has a place for it:
+
+- **A limit on downloads at once.** `max_concurrent_files` is read but the service
+  starts every download at once; only `DownloadManager.download_many`, which the
+  service does not use, applies it.
+- **The remaining settings.** `min_file_size` (no chunking below a size) and
+  `max_redirects` are read and checked, not used; `bandwidth_limit` applies only to a
+  download in one stream.
+- **Changing the settings while the service runs.** `SET_CONFIG` checks and saves new
+  settings, but no command sends it, and the HTTP request limit can change only with a
+  restart.
+- **Checksums per chunk.** `Chunk.checksum` and the chunk states `verifying` and
+  `verified` have no code behind them yet: a chunk is checked by its length only, and
+  the file by its total length. Nothing is `fsync`ed before assembly.
+- **Drawing the chunks in the app.** The app receives each chunk's progress but draws
+  only the download's bar.
