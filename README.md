@@ -123,7 +123,9 @@ second) by default, and from 100 to 200 ms (10 to 5 times a second). A value
 outside that range is refused: the service writes why in its log (see
 [Logs](#logs)) and starts with the default settings.
 
-Database: `~/.local/share/forgedl/downloads.db`
+Database: `~/.local/share/forgedl/downloads.db`, and the unfinished chunks of a
+download beside it in `chunks/` (in `$XDG_DATA_HOME/forgedl` when
+`XDG_DATA_HOME` is set)
 
 ## Dashboard Commands and Keys
 
