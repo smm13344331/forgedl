@@ -686,6 +686,12 @@ class DownloadManager:
                 self._database.update_download(download)
 
         if existing_chunks:
+            # Chunk files a pause left in the home chunk folder join the
+            # current one before they are checked.
+            self._adopt_home_chunk_files(
+                download, existing_chunks, self._get_chunk_temp_dir(download)
+            )
+
             # Retrieve saved download metadata from database
             saved_download = None
             if self._database:
@@ -1793,6 +1799,12 @@ class DownloadManager:
 
             raise
 
+    @staticmethod
+    def _chunk_dir_name(download: Download) -> str:
+        """The name of a download's chunk folder: its ID and output path."""
+        safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in str(download.output_path))
+        return f"download_{download.id}_{safe_name}"
+
     def _get_chunk_temp_dir(self, download: Download) -> str:
         """Get a stable temporary directory for chunk storage."""
         # Use a deterministic path based on download ID and output path, in
@@ -1800,12 +1812,67 @@ class DownloadManager:
         base_dir = get_data_dir() / "chunks"
         base_dir.mkdir(parents=True, exist_ok=True)
 
-        # Create a directory named after the download ID and output filename
-        safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in str(download.output_path))
-        temp_dir = base_dir / f"download_{download.id}_{safe_name}"
+        temp_dir = base_dir / self._chunk_dir_name(download)
         temp_dir.mkdir(parents=True, exist_ok=True)
 
         return str(temp_dir)
+
+    def _adopt_home_chunk_files(
+        self,
+        download: Download,
+        chunks: list[Chunk],
+        temp_dir: str,
+    ) -> None:
+        """Move a resumed download's chunk files out of its home chunk folder.
+
+        Chunk files were kept in ``~/.local/share/forgedl/chunks`` whatever
+        ``XDG_DATA_HOME`` said. A download paused then has its saved chunks
+        naming files there, while its chunk folder is now under
+        ``XDG_DATA_HOME``. Each file a chunk names in the old folder moves to
+        the current one, and the chunk names it there, so the resume keeps
+        every byte; the old folder is then removed, since the cleanup after
+        assembly removes only the current one. A move that fails leaves the
+        rest of the files, and the old folder, where they are.
+        """
+
+        old_dir = (
+            Path.home() / ".local" / "share" / "forgedl" / "chunks"
+            / self._chunk_dir_name(download)
+        )
+        new_dir = Path(temp_dir)
+
+        try:
+            if not old_dir.is_dir() or old_dir.samefile(new_dir):
+                return
+        except OSError:
+            return
+
+        moved = False
+        for chunk in chunks:
+            if chunk.temp_path is None or chunk.temp_path.parent != old_dir:
+                continue
+
+            target = new_dir / chunk.temp_path.name
+            try:
+                shutil.move(chunk.temp_path, target)
+            except FileNotFoundError:
+                pass  # no bytes kept: the chunk is downloaded again
+            except OSError as exc:
+                logger.warning(
+                    "Could not move chunk file %s to %s: %s",
+                    chunk.temp_path,
+                    target,
+                    exc,
+                )
+                return
+
+            chunk.temp_path = target
+            if self._database:
+                self._database.update_chunk(chunk)
+            moved = True
+
+        if moved:
+            self._cleanup_temp_dir(str(old_dir))
 
     async def download_many(
         self,
