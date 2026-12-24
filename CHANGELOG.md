@@ -59,5 +59,7 @@ is made.
   shows a speed (#16).
 - The CLI prints its help and hints as written: no `[]`, no `<bool>`, and a `[hd]`
   in a URL or a file name is kept (#17).
+- A download paused with its chunk files under the home folder moves them to the
+  current chunk folder on resume and leaves none behind (#43).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD
