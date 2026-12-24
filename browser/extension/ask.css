@@ -1,0 +1,13 @@
+/* Layout only: the controls are the browser's own; the one colour is the CSS system colour GrayText. */
+body {
+  margin: 0;
+  font: 14px system-ui, sans-serif;
+}
+main { padding: 14px 16px 16px; }
+.file { margin: 0 0 12px; overflow-wrap: anywhere; }
+.hint { color: GrayText; font-size: 13px; }
+label { display: block; margin-bottom: 4px; }
+.row { display: flex; gap: 8px; }
+.row input { flex: 1; font: inherit; }
+.row button, .actions button { font: inherit; }
+.actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }

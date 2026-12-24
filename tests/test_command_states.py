@@ -96,7 +96,7 @@ class _Downloader:
     def __init__(self) -> None:
         self.started: list[int] = []
 
-    async def download(self, download: Download, config) -> None:
+    async def download(self, download: Download, config, site=None) -> None:
         self.started.append(download.id)
         await asyncio.Event().wait()
 

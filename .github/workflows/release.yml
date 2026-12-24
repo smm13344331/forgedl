@@ -1,0 +1,84 @@
+name: Release
+
+# A release is a tag vX.Y.Z on main (RELEASING.md). This publishes it as a
+# GitHub release whose assets carry the browser extension of that version
+# (#22):
+# - forgedl-X.Y.Z.xpi: the extension signed by Mozilla, unlisted on
+#   addons.mozilla.org (signed, not shown on the site), which
+#   `forgedl browser install` opens in Firefox;
+# - forgedl-X.Y.Z.zip: the extension unsigned, as web-ext builds it;
+# - the wheel and the sdist; the wheel carries the extension's folder and, when
+#   it was signed, the signed file.
+# Signing needs the API key of the Mozilla developer account, in this
+# repository's secrets AMO_JWT_ISSUER and AMO_JWT_SECRET. Without them the
+# release has no signed file, and the run says so.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: publish the release with its browser extension
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.13"
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
+      - name: The tag, the package and the extension have one version
+        run: |
+          version=$(uv run --no-project python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          extension=$(uv run --no-project python -c 'import json; print(json.load(open("browser/extension/manifest.json"))["version"])')
+          test "v$version" = "$GITHUB_REF_NAME" || { echo "::error::tag $GITHUB_REF_NAME, pyproject.toml $version"; exit 1; }
+          test "$extension" = "$version" || { echo "::error::manifest.json $extension, pyproject.toml $version"; exit 1; }
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: web-ext lint
+        run: npx --yes web-ext@10.10.0 lint --source-dir browser/extension
+
+      - name: Build the extension
+        run: |
+          npx --yes web-ext@10.10.0 build --source-dir browser/extension \
+            --artifacts-dir dist --filename "forgedl-${VERSION}.zip"
+
+      # The secrets reach web-ext through its environment only; GitHub masks
+      # them in the log, and web-ext prints neither.
+      - name: Sign it, unlisted, on addons.mozilla.org
+        env:
+          WEB_EXT_API_KEY: ${{ secrets.AMO_JWT_ISSUER }}
+          WEB_EXT_API_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+        run: |
+          if [ -z "$WEB_EXT_API_KEY" ] || [ -z "$WEB_EXT_API_SECRET" ]; then
+            echo "::warning::The extension is not signed: the AMO_JWT_ISSUER and AMO_JWT_SECRET secrets are not set. This release has no forgedl-${VERSION}.xpi, so forgedl browser install cannot add it to Firefox."
+            exit 0
+          fi
+          npx --yes web-ext@10.10.0 sign --source-dir browser/extension \
+            --channel unlisted --artifacts-dir signed
+          cp signed/*.xpi "dist/forgedl-${VERSION}.xpi"
+          cp signed/*.xpi "src/forgedl/browser/forgedl-${VERSION}.xpi"
+
+      - name: Build the wheel and the sdist
+        run: uv build --out-dir dist
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag \
+            --title "ForgeDL ${VERSION}" \
+            --notes "ForgeDL ${VERSION}. What changed is in CHANGELOG.md; RELEASING.md says what each file is."

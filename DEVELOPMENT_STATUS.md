@@ -355,6 +355,43 @@
   (`client_version` is `pyproject.toml`'s version, `unknown` when not installed,
   and no source file writes it)
 
+### ✅ COMPLETED - A Browser Extension That Sends Downloads to ForgeDL (#22)
+- `browser/extension/`: one Manifest V3 extension for Firefox and the Chrome family
+  (`browser/README.md`). A right-click "Download with ForgeDL" on a link; a settings
+  switch, off at install, for the browser's own downloads over a size (5 MB at first)
+  or of the types picked, which leaves to the browser each one ForgeDL cannot take or
+  fetch; a toolbar popup of the downloads, live, with Pause, Resume and the last
+  hand-overs' results, drawn as the approved pictures (ForgeDL's green and red only on
+  the bars, the browser's greys elsewhere); the save folder: ForgeDL's `output-dir` or
+  "Ask each time" (a small window with ForgeDL's folder, recent folders and the
+  desktop's folder dialog; Cancel sends nothing, and a download the switch took stays
+  the browser's)
+- The site's cookies, referer and user agent go with each hand-over, the cookies only
+  after a one-time yes. The service holds them in memory by download id
+  (`forgedl.site_request`), sends the cookies each to its own domain and path, and
+  never writes them to its database or log; a resume after a restart takes one more
+  hand-over. `ADD_DOWNLOAD`, `RESUME_DOWNLOAD` and `RETRY_DOWNLOAD` take them as
+  `site`
+- The native messaging helper (`forgedl.browser.host`) relays to the service and
+  starts it when it is not running; `forgedl browser install` registers it with each
+  installed browser (only the extension's ids may start it; no port is opened) and
+  opens the extension: Mozilla's signed file in Firefox, the extensions page in the
+  Chrome family. `download_dir` in `config.toml` (the `output-dir` setting) is read,
+  and kept when the service saves the other settings
+- Every release carries the extension: the wheel has its folder, the manifest's
+  version is the package's (a test), and `.github/workflows/release.yml` signs it
+  unlisted on addons.mozilla.org with the key in the repository's secrets (skipped,
+  with a warning, without it) and attaches it to the release
+- Tests: `tests/test_site_request.py`, `tests/test_browser_service.py` (the real
+  service: the headers sent, none to another host after a redirect, the login kept
+  out of the database and every log, a resume sending it again),
+  `tests/test_browser_host.py` (the helper's framing and commands, and the real
+  helper starting a stopped service), `tests/test_browser_install.py`, and
+  `tests/test_browser_extension_e2e.py`: Firefox and Chromium with the extension, the
+  real helper and service, run by CI's `browser` job in a Debian container
+  (`browser/e2e.sh`). CI also runs `web-ext lint` and checks the wheel carries the
+  extension
+
 ### ⚠️ PENDING - Verification
 - Chunk verification methods implemented
 - State transition infrastructure available

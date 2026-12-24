@@ -216,6 +216,52 @@ service back with a debug log.
 Show the current service status. Its `CLI version` line is the installed version,
 as `forgedl --version` prints it.
 
+## Browser Commands
+
+The browser extension for Firefox and the Chrome family (README.md, "Browser Extension").
+
+### `forgedl browser install`
+
+Install the browser extension in each installed browser (one whose profile folder exists or
+whose program is on `PATH`):
+
+1. It registers ForgeDL's helper with the browser: a manifest in the browser's folder for
+   native messaging hosts names the helper (a small script in ForgeDL's data folder,
+   `$XDG_DATA_HOME/forgedl/browser/`) and allows only ForgeDL's extension to start it.
+2. It opens the extension. Firefox opens this version's signed extension file, and the user
+   clicks Add. The Chrome family opens its extensions page, and the command says what to
+   press, once: Developer mode, Load unpacked, and the extension's folder, which it names.
+
+Options:
+- `--browser`, `-b NAME`: only this browser: `firefox`, `chrome`, `chromium`, `brave`,
+  `edge` or `vivaldi`. Give it again for another. An unknown name exits with code 2.
+- `--no-open`: register the helper only.
+- `--xpi FILE`: open this signed Firefox file in place of this version's.
+
+The signed Firefox file is the one a release's wheel carries; else the one kept in
+`$XDG_DATA_HOME/forgedl/browser/`; else the release's asset, fetched once and kept there.
+When this version has none (a version not released, or not signed), the command says so and
+how to load the extension in Firefox until it restarts (about:debugging). With no browser
+found, it exits with code 1.
+
+```
+$ forgedl browser install -b firefox -b chromium
+Registered ForgeDL's helper with Firefox: /home/user/.mozilla/native-messaging-hosts/forgedl.json
+Registered ForgeDL's helper with Chromium: /home/user/.config/chromium/NativeMessagingHosts/forgedl.json
+
+Firefox opens the signed extension: click Add (/home/user/.local/share/forgedl/browser/forgedl-0.1.0.xpi).
+
+In Chromium's extensions page (chrome://extensions/):
+  1. Turn on Developer mode.
+  2. Click Load unpacked.
+  3. Choose the folder /home/user/.local/lib/python3.12/site-packages/forgedl/browser/extension
+```
+
+### `forgedl browser uninstall`
+
+Remove ForgeDL's helper from every browser, and the helper script. The extension itself is
+removed in each browser's add-ons or extensions page.
+
 ## Bulk Operations Summary
 
 | Command | Flag | Operations |

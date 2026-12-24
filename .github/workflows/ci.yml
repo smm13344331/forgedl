@@ -71,3 +71,53 @@ jobs:
 
       - name: pytest
         run: uv run --no-sync pytest -ra
+
+  # The browser extension (#22): Mozilla's linter checks it as
+  # addons.mozilla.org will. Its two warnings are expected: Chrome's
+  # background.service_worker key, which Firefox ignores, and Firefox for
+  # Android, which the extension does not target (browser/README.md).
+  extension-lint:
+    name: web-ext lint (browser extension)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
+      - name: web-ext lint
+        run: npx --yes web-ext@10.10.0 lint --source-dir browser/extension
+
+  # The extension loaded in Firefox and in Chromium, handing links to the
+  # service through the real helper (tests/test_browser_extension_e2e.py), in
+  # the same Debian container a local run uses (browser/e2e.sh). The plain
+  # pytest jobs above skip that file: it starts browsers.
+  browser:
+    name: browser extension in Firefox and Chromium (end to end)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    container:
+      image: ghcr.io/astral-sh/uv:0.12.20-python3.13-trixie-slim
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Every release carries the extension of its version: the wheel has its
+      # files under forgedl/browser/extension/.
+      - name: The wheel carries the extension
+        run: |
+          uv build --wheel --out-dir /tmp/dist
+          python3 - <<'EOF'
+          import glob, json, zipfile
+          wheel = zipfile.ZipFile(glob.glob("/tmp/dist/*.whl")[0])
+          names = set(wheel.namelist())
+          manifest = json.loads(wheel.read("forgedl/browser/extension/manifest.json"))
+          for name in ("background.js", "popup.html", "options.html", "ask.html"):
+              assert f"forgedl/browser/extension/{name}" in names, name
+          assert "forgedl/browser/host.py" in names
+          print("the wheel carries the extension", manifest["version"])
+          EOF
+
+      - name: End to end in Firefox and Chromium
+        run: sh browser/e2e.sh

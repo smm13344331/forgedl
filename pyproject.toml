@@ -33,11 +33,35 @@ dev = [
     "ruff>=0.8",
 ]
 
+# The browser extension's end-to-end test (#22): it drives Firefox and
+# Chromium, so it runs on CI or in a container, never in the plain suite.
+e2e = [
+    "selenium>=4.27",
+]
+
 [project.scripts]
 forgedl = "forgedl.__main__:main"
 
-[tool.setuptools.packages.find]
-where = ["src"]
+# The packages are listed, as one comes from outside src/: the browser
+# extension's folder, browser/extension/, goes into every wheel as
+# forgedl/browser/extension/ (#22). A release's wheel also carries the signed
+# Firefox file beside it (RELEASING.md).
+[tool.setuptools]
+packages = [
+    "forgedl",
+    "forgedl.browser",
+    "forgedl.browser.extension",
+    "forgedl.interactive",
+    "forgedl.service",
+]
+
+[tool.setuptools.package-dir]
+"" = "src"
+"forgedl.browser.extension" = "browser/extension"
+
+[tool.setuptools.package-data]
+"forgedl.browser" = ["*.xpi"]
+"forgedl.browser.extension" = ["*.json", "*.html", "*.css", "*.js", "icons/*.png"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

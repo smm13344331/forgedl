@@ -21,7 +21,7 @@ def _make_service(tmp_path: Path, downloads: list[Download], started: list[int])
     service.database = MagicMock()
     service.database.list_downloads.return_value = downloads
 
-    async def fake_download(download: Download, config) -> None:
+    async def fake_download(download: Download, config, site=None) -> None:
         started.append(download.id)
 
     service.download_manager = MagicMock()

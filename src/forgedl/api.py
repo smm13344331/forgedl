@@ -38,6 +38,7 @@ from .service import lifecycle as _lifecycle
 from .service.async_client import AsyncIPCClient
 from .service.client import IPCClient
 from .service.ipc import DEFAULT_TIMEOUT
+from .site_request import SiteRequest
 from .utils import filename_from_url
 
 # The requests' method names, as the service's handler knows them.
@@ -519,10 +520,18 @@ def _check(result: dict | None) -> None:
         raise ServiceRefused.from_error(result["error"])
 
 
-def _add(url: str, output_path: Path | None) -> _Call:
+def _site_params(params: dict, site: SiteRequest | None) -> dict:
+    """``params`` with a browser's hand-over (#22), when there is one."""
+    if site:
+        params["site"] = site.to_params()
+    return params
+
+
+def _add(url: str, output_path: Path | None, site: SiteRequest | None = None) -> _Call:
     params: dict = {"url": url}
     if output_path is not None:
         params["output_path"] = str(output_path)
+    _site_params(params, site)
 
     def read(result: dict | None) -> Added:
         if not result:
@@ -569,12 +578,12 @@ def _delete(download_ids: Sequence[int]) -> _Call:
     return _Call(DELETE_HISTORY, {"download_ids": list(download_ids)}, read)
 
 
-def _change(method: str, download_id: int) -> _Call:
+def _change(method: str, download_id: int, site: SiteRequest | None = None) -> _Call:
     def read(result: dict | None) -> Changed:
         _check(result)
         return Changed(download_id, result.get("status") if result else None)
 
-    return _Call(method, {"download_id": download_id}, read)
+    return _Call(method, _site_params({"download_id": download_id}, site), read)
 
 
 def _verify(download_id: int, expected_sha256: str | None) -> _Call:
@@ -632,17 +641,25 @@ class ServiceAPI:
         return call.read(self._request(call.method, call.params))
 
     # -- downloads --------------------------------------------------------
-    def add(self, url: str, output_path: Path | None = None) -> Added:
+    def add(
+        self,
+        url: str,
+        output_path: Path | None = None,
+        site: SiteRequest | None = None,
+    ) -> Added:
         """Add a download of ``url``; the service starts it at once.
 
         With no ``output_path`` the request names none and the service picks
-        (the CLI passes :func:`default_output_path`).
+        (the CLI passes :func:`default_output_path`). ``site`` is what a
+        browser hands over with it (its cookies, referer and user agent),
+        which the service sends with the download's requests and keeps in
+        memory only.
 
         :raises RequestFailed: when no reply came.
         :raises UnexpectedReply: when the reply was empty.
         :raises ServiceRefused: when the service did not add it.
         """
-        return self._call(_add(url, output_path))
+        return self._call(_add(url, output_path, site))
 
     def list_downloads(self) -> list[DownloadInfo]:
         """Every download's record.
@@ -694,18 +711,23 @@ class ServiceAPI:
         """
         return self._call(_change(PAUSE_DOWNLOAD, download_id))
 
-    def resume(self, download_id: int) -> Changed:
-        """Resume a paused download (see :meth:`pause` for the errors)."""
-        return self._call(_change(RESUME_DOWNLOAD, download_id))
+    def resume(self, download_id: int, site: SiteRequest | None = None) -> Changed:
+        """Resume a paused download (see :meth:`pause` for the errors).
+
+        ``site`` (as :meth:`add`) replaces what the download was handed over
+        with; without it the service uses the one it still holds, if any.
+        """
+        return self._call(_change(RESUME_DOWNLOAD, download_id, site))
 
     def cancel(self, download_id: int) -> Changed:
         """Cancel a download (see :meth:`pause` for the errors)."""
         return self._call(_change(CANCEL_DOWNLOAD, download_id))
 
-    def retry(self, download_id: int) -> Changed:
+    def retry(self, download_id: int, site: SiteRequest | None = None) -> Changed:
         """Retry a failed or cancelled download (see :meth:`pause` for the
-        errors; a destination file in the way is code 409)."""
-        return self._call(_change(RETRY_DOWNLOAD, download_id))
+        errors; a destination file in the way is code 409; ``site``: as
+        :meth:`resume`)."""
+        return self._call(_change(RETRY_DOWNLOAD, download_id, site))
 
     def verify(
         self, download_id: int, expected_sha256: str | None = None
@@ -773,9 +795,14 @@ class AsyncServiceAPI:
         return call.read(await self._request(call.method, call.params))
 
     # -- downloads --------------------------------------------------------
-    async def add(self, url: str, output_path: Path | None = None) -> Added:
+    async def add(
+        self,
+        url: str,
+        output_path: Path | None = None,
+        site: SiteRequest | None = None,
+    ) -> Added:
         """As :meth:`ServiceAPI.add`."""
-        return await self._call(_add(url, output_path))
+        return await self._call(_add(url, output_path, site))
 
     async def list_downloads(self) -> list[DownloadInfo]:
         """As :meth:`ServiceAPI.list_downloads`."""
@@ -807,17 +834,21 @@ class AsyncServiceAPI:
         """As :meth:`ServiceAPI.pause`."""
         return await self._call(_change(PAUSE_DOWNLOAD, download_id))
 
-    async def resume(self, download_id: int) -> Changed:
+    async def resume(
+        self, download_id: int, site: SiteRequest | None = None
+    ) -> Changed:
         """As :meth:`ServiceAPI.resume`."""
-        return await self._call(_change(RESUME_DOWNLOAD, download_id))
+        return await self._call(_change(RESUME_DOWNLOAD, download_id, site))
 
     async def cancel(self, download_id: int) -> Changed:
         """As :meth:`ServiceAPI.cancel`."""
         return await self._call(_change(CANCEL_DOWNLOAD, download_id))
 
-    async def retry(self, download_id: int) -> Changed:
+    async def retry(
+        self, download_id: int, site: SiteRequest | None = None
+    ) -> Changed:
         """As :meth:`ServiceAPI.retry`."""
-        return await self._call(_change(RETRY_DOWNLOAD, download_id))
+        return await self._call(_change(RETRY_DOWNLOAD, download_id, site))
 
     async def verify(
         self, download_id: int, expected_sha256: str | None = None

@@ -1,0 +1,11 @@
+/* ForgeDL's own colours, and nothing else of ours: two, both only on a bar's filled part in the popup.
+   Names: src/forgedl/theme.py COLORS. Values: Rich's own, rich.color.Color.parse(name).get_truecolor()
+   (its default terminal theme for the 16 standard names).
+   Everything else on these pages is the browser's default or one of its CSS system colours
+   (GrayText, ButtonFace, Canvas, CanvasText, LinkText). */
+:root {
+  /* COLORS["running"] and COLORS["success"]: green. The bar while downloading or completed. */
+  --fdl-success: #008000;
+  /* COLORS["error"]: red. The bar of a failed download. */
+  --fdl-error: #800000;
+}

@@ -34,6 +34,7 @@ from ..models import (
     DownloadStatus,
 )
 from ..progress import ChunkProgress, DownloadProgress, ProgressCallbacks
+from ..site_request import SiteRequest
 from ..utils import filename_from_url, get_database_path, get_next_download_id
 from .coalescer import ProgressCoalescer
 from .events import (
@@ -82,6 +83,13 @@ class DownloadService:
 
         # Active download tasks
         self.download_tasks: dict[int, asyncio.Task] = {}
+
+        # What a browser handed over with a download (#22): the site's
+        # cookies, the referring page and the user agent, by download id. In
+        # memory only, for as long as the service runs: never written to the
+        # database or the log. A completed, cancelled or deleted download's
+        # is dropped.
+        self._sites: dict[int, SiteRequest] = {}
 
         # Live numbers of the running downloads, from the progress callbacks.
         self._telemetry_collector = TelemetryCollector()
@@ -279,6 +287,7 @@ class DownloadService:
 
     def _publish_removed(self, download_ids: list[int]) -> None:
         for download_id in download_ids:
+            self._sites.pop(download_id, None)
             self._telemetry_collector.remove_download(download_id)
             self.progress_updates.discard(download_id)
         if download_ids:
@@ -357,6 +366,7 @@ class DownloadService:
 
     def _on_complete(self, download_id: int) -> None:
         """A download finished: record it, then publish ``completed``."""
+        self._sites.pop(download_id, None)
         self._record_lifecycle(download_id, DownloadStatus.COMPLETED)
         self._telemetry_collector.complete_download(download_id)
         self._publish_download(EventType.COMPLETED, download_id)
@@ -508,15 +518,32 @@ class DownloadService:
 
         return {"download": self._download_to_dict(download)}
 
+    @staticmethod
+    def _site(params: dict) -> tuple[SiteRequest | None, dict | None]:
+        """A request's ``site`` (a browser's hand-over, #22), or the reply
+        refusing it (400; its message names no value)."""
+        try:
+            return SiteRequest.from_params(params.get("site")), None
+        except ValueError as e:
+            return None, {"error": {"code": 400, "message": str(e)}}
+
     def add_download(self, params: dict) -> dict:
         """Handle ADD_DOWNLOAD request.
 
         Creates and schedules a new download as a background task.
         Returns immediately without waiting for completion.
+
+        ``site``, when given, is what a browser handed over with the download
+        (:class:`~forgedl.site_request.SiteRequest`): its requests send it,
+        and the service keeps it in memory only.
         """
         url = params.get("url")
         if not url:
             return {"error": {"code": 400, "message": "Missing URL"}}
+
+        site, refused = self._site(params)
+        if refused is not None:
+            return refused
 
         output_path = Path(params.get("output_path", ""))
         if not output_path:
@@ -535,13 +562,16 @@ class DownloadService:
         )
 
         self.database.add_download(download)
-
+        if site is not None:
+            self._sites[download.id] = site
 
         config = self.config or DownloadConfig()
 
         async def run_download():
             try:
-                await self.download_manager.download(download, config)
+                await self.download_manager.download(
+                    download, config, self._sites.get(download.id)
+                )
             except asyncio.CancelledError:
                 if self.database and download.id in self.download_tasks:
                     download.status = DownloadStatus.PAUSED
@@ -621,16 +651,28 @@ class DownloadService:
         return {"status": "paused"}
 
     def resume_download(self, params: dict) -> dict:
-        """Handle RESUME_DOWNLOAD request: start a paused download again."""
+        """Handle RESUME_DOWNLOAD request: start a paused download again.
+
+        A ``site`` (as :meth:`add_download`) replaces the one the download
+        had; without one it resumes with the one it had, if the service
+        still holds it.
+        """
+        site, refused = self._site(params)
+        if refused is not None:
+            return refused
         download, refused = self._commanded(DownloadCommand.RESUME, params)
         if refused is not None:
             return refused
+        if site is not None:
+            self._sites[download.id] = site
 
         config = self.config or DownloadConfig()
 
         async def run_download():
             try:
-                await self.download_manager.download(download, config)
+                await self.download_manager.download(
+                    download, config, self._sites.get(download.id)
+                )
             except asyncio.CancelledError:
                 if self.database:
                     download.status = DownloadStatus.PAUSED
@@ -675,6 +717,7 @@ class DownloadService:
 
         download.status = DOWNLOAD_COMMANDS[DownloadCommand.CANCEL].target
         download.error = "Cancelled by user"
+        self._sites.pop(download.id, None)
         self.database.update_download(download)
         self._telemetry_collector.set_status(download.id, "cancelled")
         self._publish_download(EventType.CANCELLED, download.id)
@@ -683,7 +726,10 @@ class DownloadService:
 
     def retry_download(self, params: dict) -> dict:
         """Handle RETRY_DOWNLOAD request: start a failed or cancelled download
-        again, from pending."""
+        again, from pending (``site``: as :meth:`resume_download`)."""
+        site, refused = self._site(params)
+        if refused is not None:
+            return refused
         download, refused = self._commanded(DownloadCommand.RETRY, params)
         if refused is not None:
             return refused
@@ -707,12 +753,16 @@ class DownloadService:
         download.status = DOWNLOAD_COMMANDS[DownloadCommand.RETRY].target
         download.error = None
         self.database.update_download(download)
+        if site is not None:
+            self._sites[download.id] = site
 
         config = self.config or DownloadConfig()
 
         async def run_download():
             try:
-                await self.download_manager.download(download, config)
+                await self.download_manager.download(
+                    download, config, self._sites.get(download.id)
+                )
             except asyncio.CancelledError:
                 if self.database:
                     download.status = DownloadStatus.PAUSED
@@ -1167,7 +1217,9 @@ class DownloadService:
 
                 async def run_retry(download=download, config=config):
                     try:
-                        await self.download_manager.download(download, config)
+                        await self.download_manager.download(
+                            download, config, self._sites.get(download.id)
+                        )
                     except asyncio.CancelledError:
                         if self.database:
                             download.status = DownloadStatus.PAUSED
@@ -1272,7 +1324,9 @@ class DownloadService:
 
                 async def run_resume(download=download, config=config):
                     try:
-                        await self.download_manager.download(download, config)
+                        await self.download_manager.download(
+                            download, config, self._sites.get(download.id)
+                        )
                     except asyncio.CancelledError:
                         if self.database:
                             download.status = DownloadStatus.PAUSED

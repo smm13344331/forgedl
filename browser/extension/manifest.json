@@ -1,0 +1,42 @@
+{
+  "manifest_version": 3,
+  "name": "ForgeDL",
+  "version": "0.1.0",
+  "description": "Sends downloads from the browser to ForgeDL, the download manager on this computer.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAoPrUsiyAs+TyvWvPFaQWsVbMrsvt2H/5BB8he+LJdlKJaBQ/ahjA6+6yI0RJZN3GPdXK7bQKc2IyUF0pczstklI3iqnUl9VzsHFI0TwQx5DWWNZYhKDIML5K/HZGNHRbhG/JGv4S1XwN2SRjR8Qf59ErC5RUdenZGmHNdB2AiPB8cVAK7cTewlIXox8F/s6ItUeQZuq6ZJ5QqLR8cNaRSwIwoETDEafVw1yrliJDzIAGBw7GUZERQYEK7Uh5f8AnUpl2xcNpz7mo9peFNoEDkFRQWaq7bhWoJvPi8PgrxwkE1wdWtO5IuUJLTy9/rOifOrW02DeBevZt5fYsfFhz/QIDAQAB",
+  "icons": {
+    "16": "icons/forgedl-16.png",
+    "32": "icons/forgedl-32.png",
+    "48": "icons/forgedl-48.png",
+    "96": "icons/forgedl-96.png",
+    "128": "icons/forgedl-128.png"
+  },
+  "permissions": ["contextMenus", "cookies", "downloads", "nativeMessaging", "storage"],
+  "host_permissions": ["<all_urls>"],
+  "background": {
+    "service_worker": "background.js",
+    "scripts": ["background.js"],
+    "type": "module"
+  },
+  "action": {
+    "default_title": "ForgeDL",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/forgedl-16.png",
+      "32": "icons/forgedl-32.png"
+    }
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "{2079d5da-7734-4912-a8d1-09d4ae4a5159}",
+      "strict_min_version": "140.0",
+      "data_collection_permissions": {
+        "required": ["none"]
+      }
+    }
+  }
+}

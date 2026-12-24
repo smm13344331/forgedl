@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ForgeDL: pass sites' logins?</title>
+<link rel="stylesheet" href="ask.css">
+</head>
+<body>
+<main>
+<p><strong>Pass this site's login to ForgeDL?</strong></p>
+<p>Some files can only be downloaded while you are signed in to their site. To fetch
+them, ForgeDL needs the site's login: its cookies, which the browser keeps.</p>
+<p class="hint">If you say yes, the extension passes a site's cookies with each
+download it hands over, to ForgeDL on this computer only and for that one download.
+ForgeDL keeps them in memory while it downloads, and never writes them to its history
+or its logs. You are asked once; the settings page changes the answer.</p>
+<div class="actions">
+  <button type="button" id="no">Don't pass logins</button>
+  <button type="button" id="yes">Pass logins</button>
+</div>
+</main>
+<script type="module" src="consent.js"></script>
+</body>
+</html>

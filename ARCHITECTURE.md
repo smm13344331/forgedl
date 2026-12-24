@@ -529,6 +529,67 @@ and the service share (`get_database_path`, `get_next_download_id`,
 `filename_from_url`, `read_url_file`) are in `utils.py`, so the service imports
 nothing from `cli.py` and loads no Typer.
 
+`add`, `resume` and `retry` take an optional `site` (9.4): what a browser hands
+over with a download.
+
+## 9.4 The browser extension (`browser/`, `src/forgedl/browser/`)
+
+Firefox and the Chrome family send downloads to the service through a browser
+extension (#22). A web extension cannot open a Unix socket, so it talks to a
+helper program that the browser starts through native messaging, and the helper
+talks to the service through the client API (9.3).
+
+```
+extension (browser/extension/)  --native messaging (stdin/stdout)-->  helper
+  (forgedl.browser.host)  --client API, IPC socket (9.2)-->  service
+```
+
+- **The extension** (`browser/extension/`, one Manifest V3 manifest for both
+  families; `browser/README.md`). Its background hands a download over from the
+  right-click entry "Download with ForgeDL", and, with the settings' switch on,
+  each browser download over a size or of a type picked. Its pages: the toolbar
+  popup (the downloads, live, with Pause and Resume, and the last hand-overs), the
+  settings, the "Ask each time" folder window, and the one-time question before a
+  site's login (its cookies) is first passed. A hand-over waiting for one of those
+  windows is kept in `storage.session`, so it goes on when the browser stopped the
+  background meanwhile. The wheel carries the folder as
+  `forgedl/browser/extension/` (`pyproject.toml`), and its manifest's version is
+  the package's.
+- **The helper** (`forgedl.browser.host`). Each message is a 32-bit length in the
+  machine's byte order, then UTF-8 JSON. Its commands: `hello`, `add`, `pause`,
+  `resume` (a failed download is retried), `downloads`, `watch` (the downloads,
+  then again on each change of the service's event stream, at most five times a
+  second), `choose_folder` (zenity or kdialog) and `withdraw`. Each command that
+  needs the service starts it first when it is not running
+  (`api.start_service`). `add` picks the path: the folder given, else ForgeDL's
+  `output-dir` (`download_dir` in `config.toml`, else the desktop's Downloads
+  folder), the name the browser suggests or the URL's, numbered when taken. A
+  paused, failed or cancelled download of the same URL in the same folder is
+  resumed with the new `site` instead of added again. With `confirm` (a browser
+  download the switch took), it waits on the event stream until ForgeDL fetches
+  the file; when the download fails, or its size is not the browser's, it takes
+  the download back (cancelled, its record deleted, its file removed) and says
+  why, and the browser goes on with its own.
+- **Its registration** (`forgedl.browser.install`, `forgedl browser install`): a
+  manifest in each installed browser's folder for native messaging hosts names
+  the helper (a script in the data folder that runs this forgedl's Python) and
+  allows only the extension's id (`forgedl.browser.GECKO_ID`, and `CHROME_ID`,
+  which the manifest's `key` fixes). No network port is opened. The command then
+  opens the extension: the signed file in Firefox (from the wheel, the data
+  folder, or the release's assets), the extensions page in the Chrome family.
+- **The site request** (`forgedl.site_request.SiteRequest`): the site's cookies,
+  the referring page and the user agent of one download. `ADD_DOWNLOAD`,
+  `RESUME_DOWNLOAD` and `RETRY_DOWNLOAD` take it as `site`; a malformed one is
+  refused with 400 and changes nothing. The service keeps it in memory by
+  download id (`DownloadService._sites`), never in the database or the log, and
+  drops it when the download completes, is cancelled or deleted; a resume or
+  retry without one uses the one held. The download's HTTP session
+  (`downloader.http_session`) sends the referer and user agent with every
+  request, and the cookies from a cookie jar of their own, each to the domain
+  and path the browser keeps it for, so a redirect to another host gets none.
+  Its `repr` names no value. After a service restart the logins are gone, so a
+  download that needs one resumes after one more hand-over.
+
 ## 10. Testing Architecture
 
 ### Test Infrastructure

@@ -1,0 +1,69 @@
+/* Layout only. Colours: the browser's defaults (text, buttons, link) and its CSS system colours GrayText and
+   ButtonFace; ForgeDL's green and red (forgedl.css) only on a bar's filled part. */
+body {
+  margin: 0;
+  width: 380px;
+  font: 13px system-ui, sans-serif;
+}
+header, footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  padding: 10px 12px;
+}
+header strong { font-size: 14px; }
+.service, footer, .notice, #handovers { color: GrayText; font-size: 12px; }
+.notice, #handovers {
+  margin: 0;
+  padding: 0 12px 8px;
+}
+#handovers p { margin: 2px 0; overflow-wrap: anywhere; }
+ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 430px;
+  overflow-y: auto;
+}
+li {
+  padding: 10px 12px;
+  border-top: 1px solid ButtonFace;
+}
+li:last-child { border-bottom: 1px solid ButtonFace; }
+
+/* Line 1: the name, and its one button at the right. The line keeps its height when there is no button. */
+.top {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 24px;
+}
+.name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+.top button { flex: none; width: 72px; font: inherit; font-size: 12px; }
+
+/* Line 2: the bar, the row's full width. */
+.track {
+  height: 4px;
+  margin: 6px 0 5px;
+  border-radius: 2px;
+  overflow: hidden;
+  background: ButtonFace;
+}
+.fill { height: 100%; background: GrayText; }
+.fill.success { background: var(--fdl-success); }
+.fill.error { background: var(--fdl-error); }
+
+/* Line 3: the details, in grey. A long reason wraps onto another grey line; it is never cut off. */
+.details {
+  color: GrayText;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
