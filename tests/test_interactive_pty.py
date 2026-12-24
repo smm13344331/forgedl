@@ -422,9 +422,13 @@ class TestInteractivePTY:
         try:
             session.wait_for("Forge-DL - CLI Dashboard", timeout=8.0)
             session.send_line("exit")
-            # Give it time to shut down.
-            time.sleep(1.0)
-            assert session.proc is None or session.proc.poll() is not None
+            # Shutting down stops the producer thread and the command pool, which
+            # often takes a little over a second; a fixed one-second sleep made the
+            # test flaky. Wait for the process instead, with a bound.
+            try:
+                session.proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                pytest.fail("the dashboard did not exit within 5 s of 'exit'")
         finally:
             session.close()
 

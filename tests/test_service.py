@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -675,8 +676,11 @@ class TestCLIFlush:
             text=True
         )
         assert result.returncode == 0
-        assert '--completed' in result.stdout
-        assert '--yes' in result.stdout or '-y' in result.stdout
+        # On GitHub Actions Typer makes Rich colour the help (GITHUB_ACTIONS), and
+        # Rich styles "-" and "-completed" apart; compare the text without colours.
+        help_text = re.sub(r"\x1b\[[0-9;]*m", "", result.stdout)
+        assert '--completed' in help_text
+        assert '--yes' in help_text or '-y' in help_text
 
     def test_flush_all_option_exists(self, tmp_path: Path) -> None:
         """Verify flush command has --all option."""
