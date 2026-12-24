@@ -143,10 +143,11 @@ class CommandExecutorProtocol:  # protocol-ish base
     """Interface implemented by the injected command executor.
 
     The executor runs the command against the service. The command interface
-    only needs one method: :meth:`submit`, which runs the parsed command and
-    returns a :class:`CommandFeedback` (or ``None``). The executor owns the
-    thread pool, so ``submit`` may block briefly on the command's result but
-    never on a raw socket operation.
+    only needs one method: :meth:`submit`, which starts the parsed command and
+    returns at once, never waiting for the service. It returns a
+    :class:`CommandFeedback` when the command's answer is known at once, or
+    ``None`` when the command runs on (the app's executor runs it as a task on
+    the loop and shows its feedback when it ends).
     """
 
     def submit(self, parsed: ParsedCommand, interface: CommandInterface):
@@ -292,9 +293,11 @@ class CommandInterface:
     def submit(self) -> CommandFeedback | None:
         """Parse, validate, and (if valid) submit the current buffer.
 
-        The buffer text is cleared on a successful submit. Returns a
-        :class:`CommandFeedback` on success or an error feedback on failure.
-        Returns None when the buffer was empty.
+        The buffer text is cleared on a successful submit. Returns the
+        executor's feedback on success (the command itself when there is no
+        executor) or an error feedback on failure. Returns None when the
+        buffer was empty, or when the executor runs the command on and gives
+        its feedback later.
         """
         raw = self.buffer.text.strip()
         if not raw:
@@ -312,7 +315,7 @@ class CommandInterface:
         self.history.add(raw)
         self.history.reset()
 
-        result = None
+        result = CommandFeedback(raw)
         if self.executor is not None:
             try:
                 result = self.executor.submit(parsed, self)
@@ -320,7 +323,7 @@ class CommandInterface:
                 result = CommandFeedback(f"[red]Executor error:[/] {exc}", "red")
 
         self.buffer.text = ""
-        return result or CommandFeedback(raw)
+        return result
 
     def peek_feedback(self) -> list[CommandFeedback]:
         return list(self._feedback)

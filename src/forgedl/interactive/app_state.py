@@ -1,4 +1,4 @@
-"""Immutable download state + thread-safe pub/sub bus.
+"""Immutable download state + the app's pub/sub bus.
 
 The command interface and the dashboard renderer must both see a consistent
 view of the downloads without ever mutating shared objects. This module
@@ -10,9 +10,13 @@ provides:
 - :class:`AppSnapshotBuilder` -- a single-writer helper that produces new
   snapshots from the service's event stream.
 - :class:`AppState` -- the process-owned state. It holds the current
-  :class:`AppSnapshot` under a lock and notifies subscribers whenever a new
-  snapshot is published. Producers never touch the renderer; the renderer
-  never touches the service.
+  :class:`AppSnapshot` and notifies subscribers whenever a new snapshot is
+  published. Producers never touch the renderer; the renderer never touches
+  the service.
+
+The app runs on one asyncio loop (prompt_toolkit's), and the state is changed
+only there: by the producer's stream task (:mod:`forgedl.interactive.producer`).
+No thread shares it, so it needs no lock.
 
 The command-input UI state (buffer, history, cursor) lives in
 :mod:`forgedl.interactive.command_interface`; it is intentionally kept
@@ -21,7 +25,6 @@ separate from this dashboard state.
 
 from __future__ import annotations
 
-import threading
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 
@@ -172,16 +175,15 @@ class CommandFeedback:
 # AppState -- the owner of the current snapshot + pub/sub bus
 # ---------------------------------------------------------------------------
 class AppState:
-    """Process-owned current snapshot + thread-safe subscriber bus.
+    """Process-owned current snapshot + subscriber bus, used on the app's loop.
 
     A producer (the service's stream) calls :meth:`publish` with a new snapshot; the
     renderer subscribes via :meth:`subscribe` and gets a callback with the new
     snapshot. The renderer never calls into IPC. Commands and rendering both
-    read :meth:`snapshot`.
+    read :meth:`snapshot`. Every call is made on the app's one loop.
     """
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
         self._snapshot: AppSnapshot = AppSnapshot()
         self._subscribers: list[Callable[[AppSnapshot], None]] = []
         self._next_seq = 0
@@ -190,22 +192,18 @@ class AppState:
     @property
     def snapshot(self) -> AppSnapshot:
         """Return the current immutable snapshot."""
-        with self._lock:
-            return self._snapshot
+        return self._snapshot
 
     def subscribe(self, callback: Callable[[AppSnapshot], None]) -> None:
         """Register a render callback invoked on every new snapshot."""
-        with self._lock:
-            self._subscribers.append(callback)
-            # Deliver the latest snapshot immediately so the first render is
-            # up to date even before the next producer update.
-            last = self._snapshot
-        callback(last)
+        self._subscribers.append(callback)
+        # Deliver the latest snapshot immediately so the first render is up to
+        # date even before the next producer update.
+        callback(self._snapshot)
 
     def unsubscribe(self, callback: Callable[[AppSnapshot], None]) -> None:
-        with self._lock:
-            if callback in self._subscribers:
-                self._subscribers.remove(callback)
+        if callback in self._subscribers:
+            self._subscribers.remove(callback)
 
     # -- producers -------------------------------------------------------
     def publish(self, snapshot: AppSnapshot) -> AppSnapshot:
@@ -213,34 +211,27 @@ class AppState:
 
         Returns the snapshot that was stored (may be the same object).
         """
-        with self._lock:
-            self._snapshot = snapshot
-            self._next_seq += 1
-            subscribers = list(self._subscribers)
-        for cb in subscribers:
-            try:
-                cb(snapshot)
-            except Exception:
-                # A bad subscriber must never break the producer.
-                pass
+        self._snapshot = snapshot
+        self._next_seq += 1
+        self._notify(snapshot)
         return snapshot
 
     def set_connection(self, *, service_connected: bool,
                        last_error: str | None = None) -> None:
         """Publish a snapshot that only changes the connection status."""
-        with self._lock:
-            current = self._snapshot
-            new = AppSnapshot(
-                downloads=current.downloads,
-                connection=ConnectionStatus(
-                    service_connected=service_connected,
-                    last_error=last_error,
-                ),
-            )
-            self._snapshot = new
-            subscribers = list(self._subscribers)
-        for cb in subscribers:
+        self._snapshot = AppSnapshot(
+            downloads=self._snapshot.downloads,
+            connection=ConnectionStatus(
+                service_connected=service_connected,
+                last_error=last_error,
+            ),
+        )
+        self._notify(self._snapshot)
+
+    def _notify(self, snapshot: AppSnapshot) -> None:
+        for cb in list(self._subscribers):
             try:
-                cb(new)
+                cb(snapshot)
             except Exception:
+                # A bad subscriber must never break the producer.
                 pass

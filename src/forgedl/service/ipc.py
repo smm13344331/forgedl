@@ -2,7 +2,9 @@
 
 Handles Unix domain socket communication between the clients (the interactive
 app and the CLI) and the service. The frame format lives in
-:mod:`forgedl.service.framing`; the client is :mod:`forgedl.service.client`.
+:mod:`forgedl.service.framing`; the clients are :mod:`forgedl.service.client`
+(synchronous, the CLI's) and :mod:`forgedl.service.async_client` (asyncio, the
+interactive app's).
 
 A connection sends requests and gets their replies. One that sends
 ``SUBSCRIBE`` also gets the service's event stream

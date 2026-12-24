@@ -28,7 +28,7 @@ from forgedl.database import DownloadDatabase
 from forgedl.interactive.app_state import AppState
 from forgedl.interactive.producer import CONNECTION_LOST, ServiceProducer
 from forgedl.models import Download, DownloadStatus
-from forgedl.service.client import IPCClient
+from forgedl.service.async_client import AsyncIPCClient
 from forgedl.service.download_handler import DownloadService
 from forgedl.service.events import (
     STREAM_VERSION,
@@ -543,10 +543,20 @@ def _stop(lifecycle: ServiceLifecycle) -> None:
     _wait_for(lambda: not lifecycle.is_service_running(), what="the service to stop")
 
 
-def test_app_reconnects_when_the_service_restarts(short_runtime_dir) -> None:
+async def _until(predicate, timeout=15.0, what="condition") -> None:
+    """:func:`_wait_for` on the loop, so the app's tasks run meanwhile."""
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() > deadline:
+            raise AssertionError(f"timed out waiting for {what}")
+        await asyncio.sleep(0.05)
+
+
+async def test_app_reconnects_when_the_service_restarts(short_runtime_dir) -> None:
     """The service stops: the app shows it is disconnected. It starts again:
     the app reconnects, subscribes again and rebuilds its list from the new
-    snapshot (which holds a record written while the service was down)."""
+    snapshot (which holds a record written while the service was down). The
+    app's producer runs on this test's loop, as on prompt_toolkit's."""
     lifecycle = ServiceLifecycle(str(short_runtime_dir))
     _add_record(1)
     _start(lifecycle)
@@ -554,38 +564,38 @@ def test_app_reconnects_when_the_service_restarts(short_runtime_dir) -> None:
     producer = ServiceProducer(
         state,
         lifecycle,
-        IPCClient(lifecycle.get_socket_path()),
+        AsyncIPCClient(lifecycle.get_socket_path()),
         reconnect_first=0.1,
         reconnect_cap=0.5,
     )
     try:
-        assert producer.connect()
+        assert await producer.connect()
         producer.start()
         assert state.snapshot.connection.service_connected
         assert [d.id for d in state.snapshot.downloads] == [1]
 
         _stop(lifecycle)
-        _wait_for(
+        await _until(
             lambda: not state.snapshot.connection.service_connected,
             what="the app to show it is disconnected",
         )
         assert state.snapshot.connection.last_error == CONNECTION_LOST
 
         _add_record(2)
-        time.sleep(0.6)  # a few reconnect attempts fail while the service is down
+        await asyncio.sleep(0.6)  # reconnect attempts fail while the service is down
         assert not state.snapshot.connection.service_connected
         _start(lifecycle)
 
-        _wait_for(
+        await _until(
             lambda: state.snapshot.connection.service_connected,
             what="the app to reconnect",
         )
-        _wait_for(
+        await _until(
             lambda: [d.id for d in state.snapshot.downloads] == [1, 2],
             what="the list to come back from the new snapshot",
         )
     finally:
-        producer.stop()
+        await producer.stop()
         try:
             lifecycle.send_shutdown(timeout=5.0)
         except Exception:

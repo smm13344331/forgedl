@@ -8,6 +8,7 @@ alone.
 
 from __future__ import annotations
 
+import inspect
 import subprocess
 import sys
 import textwrap
@@ -224,6 +225,74 @@ class TestRequests:
             api.ServiceAPI().pause(1)
 
 
+def _public(cls) -> dict[str, object]:
+    return {
+        name: member
+        for name, member in vars(cls).items()
+        if callable(member) and not name.startswith("_")
+    }
+
+
+# Each request of the API with answers that give a result, a refusal or none.
+_CASES = [
+    ("add", ("https://example.com/a.bin", Path("x/a.bin")), {"ADD_DOWNLOAD": ok({"download_id": 7})}),
+    ("add", ("https://example.com/a.bin",), {"ADD_DOWNLOAD": ok(None)}),
+    ("add", ("https://example.com/a.bin",), {"ADD_DOWNLOAD": ok({"error": {"code": 400, "message": "no"}})}),
+    ("list_downloads", (), {"LIST_DOWNLOADS": ok({"downloads": [RECORD]})}),
+    ("list_downloads", (), {"LIST_DOWNLOADS": ok({})}),
+    ("history", (["failed"],), {"GET_HISTORY": ok({"downloads": [RECORD]})}),
+    ("info", (1,), {"GET_DOWNLOAD": ok({"download": RECORD})}),
+    ("info", (9,), {"GET_DOWNLOAD": ok({"error": {"code": 404, "message": "nope"}})}),
+    ("flushable", (True,), {"LIST_DOWNLOADS": ok({"downloads": [RECORD]})}),
+    ("flushable", (), {}),
+    ("delete", ((1, 2),), {"DELETE_HISTORY": ok({"deleted": 2})}),
+    ("pause", (3,), {"PAUSE_DOWNLOAD": ok({"status": "paused"})}),
+    ("resume", (3,), {"RESUME_DOWNLOAD": ok(None)}),
+    ("cancel", (3,), {"CANCEL_DOWNLOAD": ok({"status": "cancelled"})}),
+    ("retry", (3,), {"RETRY_DOWNLOAD": ok({"error": {"code": 409, "message": "file exists"}})}),
+    ("verify", (4, "ff"), {"VERIFY_DOWNLOAD": ok({"verified": True, "sha256": "ff"})}),
+    ("pause_all", (), {"BULK_PAUSE_DOWNLOADS": ok({"results": [{"download_id": 1}]})}),
+    ("resume_all", (), {"BULK_RESUME_DOWNLOADS": ok({"summary": {"resumed": 1}})}),
+    ("retry_all", (), {"BULK_RETRY_DOWNLOADS": ok({"error": {"code": 500, "message": "x"}})}),
+    ("verify_all", (), {"BULK_VERIFY_DOWNLOADS": ok({"summary": {"verified": 2}})}),
+    ("health", (), {"HEALTH": ok({"running": True, "pid": 5})}),
+    ("health", (), {}),
+]
+
+
+class TestTheAsyncForm:
+    """#7: the async API asks and answers as the sync one does."""
+
+    def test_every_request_has_an_async_form_with_its_parameters(self) -> None:
+        sync, async_ = _public(api.ServiceAPI), _public(api.AsyncServiceAPI)
+        assert set(sync) == set(async_)
+        for name, method in sync.items():
+            assert inspect.iscoroutinefunction(async_[name]), name
+            assert inspect.signature(async_[name]).parameters.keys() == (
+                inspect.signature(method).parameters.keys()
+            ), name
+
+    def test_every_request_is_in_the_cases(self) -> None:
+        assert {name for name, _, _ in _CASES} == set(_public(api.ServiceAPI))
+
+    @pytest.mark.parametrize(("name", "args", "answers"), _CASES)
+    async def test_the_same_request_and_answer(self, name, args, answers) -> None:
+        def outcome(call):
+            try:
+                return "returned", call()
+            except api.ServiceError as exc:
+                return type(exc).__name__, str(exc)
+
+        sync_wire, async_wire = Wire(**answers), AsyncWire(**answers)
+        expected = outcome(lambda: getattr(api.ServiceAPI(sync_wire), name)(*args))
+        try:
+            got = "returned", await getattr(api.AsyncServiceAPI(async_wire), name)(*args)
+        except api.ServiceError as exc:
+            got = type(exc).__name__, str(exc)
+        assert got == expected
+        assert async_wire.sent == sync_wire.sent
+
+
 class FakeLifecycle:
     """Stands in for ServiceLifecycle; records starts and shutdowns."""
 
@@ -353,48 +422,65 @@ class TestEventStream:
             api.EventStream.open(tmp_path / "none.sock", connect_timeout=0.1)
 
 
+class AsyncWire(Wire):
+    """:class:`Wire` as an async transport."""
+
+    async def __call__(self, method: str, params: dict):
+        return super().__call__(method, params)
+
+
+class AsyncScriptedClient(ScriptedClient):
+    """Stands in for AsyncIPCClient."""
+
+    async def send_request(self, method, params, timeout=30.0):
+        return super().send_request(method, params, timeout)
+
+
 class TestTheAppUsesTheAPI:
-    """#6: the app's commands and its service start go through the API."""
+    """#6: the app's commands and its service start go through the API; #7:
+    the API's async form, on the app's loop."""
 
     class Producer:
-        def __init__(self, wire: Wire) -> None:
-            self.api = api.ServiceAPI(wire)
+        def __init__(self, wire: AsyncWire) -> None:
+            self.api = api.AsyncServiceAPI(wire)
 
-    def _run(self, wire: Wire, text: str):
+    async def _run(self, wire: AsyncWire, text: str):
         command, *args = text.split()
         parsed = ParsedCommand(raw=text, command=command, args=args)
-        return CommandExecutor(self.Producer(wire)).execute(parsed, None)
+        return await CommandExecutor(self.Producer(wire)).execute(parsed, None)
 
-    def test_commands(self) -> None:
-        wire = Wire(
+    async def test_commands(self) -> None:
+        wire = AsyncWire(
             PAUSE_DOWNLOAD=ok({"status": "paused"}),
             ADD_DOWNLOAD=ok({"download_id": 2}),
             LIST_DOWNLOADS=ok({"downloads": [RECORD]}),
             GET_DOWNLOAD=ok({"download": RECORD}),
         )
-        assert "Pause download #3" in self._run(wire, "pause 3").plain
-        assert "Added 1 download(s)" in self._run(wire, "download https://example.com/b.bin").plain
-        assert "a.bin" in self._run(wire, "list").plain
-        assert "Download #1" in self._run(wire, "info 1").plain
+        assert "Pause download #3" in (await self._run(wire, "pause 3")).plain
+        added = await self._run(wire, "download https://example.com/b.bin")
+        assert "Added 1 download(s)" in added.plain
+        assert "a.bin" in (await self._run(wire, "list")).plain
+        assert "Download #1" in (await self._run(wire, "info 1")).plain
         assert wire.sent[:2] == [
             ("PAUSE_DOWNLOAD", {"download_id": 3}),
             ("ADD_DOWNLOAD", {"url": "https://example.com/b.bin"}),
         ]
 
-    def test_errors(self) -> None:
-        wire = Wire(
+    async def test_errors(self) -> None:
+        wire = AsyncWire(
             CANCEL_DOWNLOAD=ok({"error": {"code": 404, "message": "Download 5 not found"}}),
             GET_DOWNLOAD=ok({"error": {"code": 404, "message": "nope"}}),
         )
-        assert "Download 5 not found" in self._run(wire, "cancel 5").plain
-        assert "Download #5 not found" in self._run(wire, "info 5").plain
-        assert "no answer for LIST_DOWNLOADS" in self._run(wire, "list").plain
+        assert "Download 5 not found" in (await self._run(wire, "cancel 5")).plain
+        assert "Download #5 not found" in (await self._run(wire, "info 5")).plain
+        assert "no answer for LIST_DOWNLOADS" in (await self._run(wire, "list")).plain
 
-    def test_the_producer_sends_on_its_connection(self) -> None:
-        client = ScriptedClient()
+    async def test_the_producer_sends_on_its_connection(self) -> None:
+        client = AsyncScriptedClient()
         producer = ServiceProducer(AppState(), FakeLifecycle(), client)
         assert not hasattr(producer, "submit")
-        assert producer.api.pause(1) == api.Changed(1, "paused")
+        assert not hasattr(producer, "run_on_pool")
+        assert await producer.api.pause(1) == api.Changed(1, "paused")
         assert client.requests == [("PAUSE_DOWNLOAD", {"download_id": 1})]
 
     def test_the_producer_starts_the_service_through_the_api(self) -> None:

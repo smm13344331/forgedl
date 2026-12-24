@@ -23,16 +23,18 @@ parsing):
             -> invalidate()  ---->  DynamicContainer (Rich segments, render owner)
             ->  terminal
 
-Command execution is async and off the input thread, so input never blocks on
-IPC even for ``LIST_DOWNLOADS``.
+* **One loop.** The app, its service I/O and its commands run on one asyncio
+  loop, prompt_toolkit's. The producer's stream task reads the service and
+  changes the app's state there; each command the user sends is a task of its
+  own, so Enter returns at once and a slow or hung request blocks neither
+  input nor redraw, even for ``LIST_DOWNLOADS``. The app starts no thread.
 """
 
 from __future__ import annotations
 
-import concurrent.futures
+import asyncio
 import logging
 import sys
-import threading
 from pathlib import Path
 
 from prompt_toolkit.application import Application
@@ -49,8 +51,8 @@ from rich.markup import escape
 from rich.text import Text
 
 from ..api import (
+    AsyncEventStream,
     DownloadNotFound,
-    EventStream,
     ServiceError,
     ServiceRefused,
     UnexpectedReply,
@@ -92,79 +94,84 @@ def _text_to_fragments(console: Console, content: Text) -> list[tuple[str, str]]
 
 
 # ---------------------------------------------------------------------------
-# Command executor: runs commands asynchronously against the service.
+# Command executor: runs each command as a task on the app's loop.
 # ---------------------------------------------------------------------------
+def _local_feedback(parsed: ParsedCommand):
+    """The feedback of a command that needs no service, else None."""
+    if parsed.command == "help":
+        return _help_feedback(parsed)
+    if parsed.command == "clear":
+        return _text_rich("[dim]Output cleared.[/]")
+    if parsed.command in ("exit", "quit"):
+        return _text_rich("[yellow]Exiting dashboard...[/]")
+    return None
+
+
 class CommandExecutor(CommandExecutorProtocol):
     """Runs validated commands against the service via an injected producer.
 
-    The executor owns no rendering. It performs the network round-trip through
-    the client API on the producer's connection (``producer.api``, a
-    :class:`~forgedl.api.ServiceAPI`) and returns either a
-    :class:`CommandFeedback` (formatted output) or ``None``.
+    The executor owns no rendering. A command that needs the service runs as
+    an asyncio task on the app's loop (``producer.spawn``): it sends its
+    requests through the client API on the producer's connection
+    (``producer.api``, an :class:`~forgedl.api.AsyncServiceAPI`), and when it
+    ends its feedback goes to :attr:`on_feedback` (the dashboard shows it in
+    its output area). Enter returns at once, so a slow or hung request blocks
+    neither typing nor redraw, and commands run side by side; the stream task
+    keeps publishing snapshots meanwhile. ``help``, ``clear`` and ``exit`` need
+    no service and are answered at once.
 
-    Each command is submitted to the producer's shared thread pool, so the
-    input thread only waits on a bounded result and never on a raw socket op.
-    Rendering stays live because the producer thread continues to publish
-    snapshots independently of command submission.
+    :param producer: The :class:`~forgedl.interactive.producer.ServiceProducer`
+        (or a stand-in with ``api`` and ``spawn``).
+    :param on_feedback: Called on the loop with each command's feedback.
     """
 
-    def __init__(self, producer) -> None:
+    def __init__(self, producer, on_feedback=None) -> None:
         self._producer = producer
-        self._results: dict[int, concurrent.futures.Future] = {}
-        self._counter = 0
-        self._lock = threading.Lock()
-
-    def _cleanup_results(self) -> None:
-        """Drop completed futures from the tracking dict to avoid growth."""
-        if not self._results:
-            return
-        done = [fid for fid, f in self._results.items() if f.done()]
-        for fid in done:
-            self._results.pop(fid, None)
+        self.on_feedback = on_feedback
 
     def submit(self, parsed: ParsedCommand, interface: CommandInterface):
-        """Run a parsed command on the producer's shared pool and block on it.
+        """Start a parsed command; never waits for the service.
 
-        The command is executed on the producer's shared worker pool, so a slow
-        request (e.g. ``LIST_DOWNLOADS``) blocks only a pool worker -- never the
-        ptk event-loop thread that owns input and rendering. The blocking
-        ``Future.result()`` here yields the event loop while the service round
-        trip happens, so typing keeps working on the terminal even though the
-        command line appears to "wait".
+        Returns the feedback of a command that needs no service. Any other runs
+        as a task, and None is returned: its feedback goes to
+        :attr:`on_feedback` when it ends.
         """
+        local = _local_feedback(parsed)
+        if local is not None:
+            return local
         if self._producer is None:
             return _text_rich("[red]Error:[/] Not connected to service", "red")
-        with self._lock:
-            future = self._producer.run_on_pool(self.execute, parsed, interface)
-            self._results[self._counter] = future
-            self._counter += 1
-        try:
-            return future.result()
-        finally:
-            self._cleanup_results()
+        self._producer.spawn(self._run(parsed, interface))
+        return None
 
-    def execute(self, parsed: ParsedCommand, interface: CommandInterface):
-        """Execute a parsed command synchronously and return a feedback."""
+    async def _run(self, parsed: ParsedCommand, interface: CommandInterface) -> None:
+        """A command's task: run it, then hand its feedback on."""
+        try:
+            feedback = await self.execute(parsed, interface)
+        except Exception as exc:  # a command must never break the app
+            feedback = _text_rich(f"[red]Executor error:[/] {escape(str(exc))}", "red")
+        if self.on_feedback is not None:
+            self.on_feedback(feedback)
+
+    async def execute(self, parsed: ParsedCommand, interface: CommandInterface):
+        """Execute a parsed command and return its feedback."""
+        local = _local_feedback(parsed)
+        if local is not None:
+            return local
         if parsed.command == "download":
-            return self._run_download(parsed, interface)
+            return await self._run_download(parsed, interface)
         if parsed.command == "list":
-            return self._run_list(parsed, interface)
+            return await self._run_list(parsed, interface)
         if parsed.command == "info":
-            return self._run_info(parsed, interface)
+            return await self._run_info(parsed, interface)
         if parsed.command in ("pause", "resume", "cancel", "retry", "verify"):
-            return self._run_mutation(parsed, interface)
+            return await self._run_mutation(parsed, interface)
         if parsed.command == "flush":
-            return self._run_flush(parsed, interface)
-        if parsed.command == "help":
-            return _help_feedback(parsed)
-        if parsed.command == "clear":
-            return _text_rich("[dim]Output cleared.[/]")
-        if parsed.command in ("exit", "quit"):
-            return _text_rich("[yellow]Exiting dashboard...[/]")
+            return await self._run_flush(parsed, interface)
         return _text_rich("[red]Unknown command.[/]")
 
     # -- download --------------------------------------------------------
-    def _run_download(self, parsed: ParsedCommand, interface: CommandInterface):
+    async def _run_download(self, parsed: ParsedCommand, interface: CommandInterface):
         # ``-i`` / input file support.
         args = list(parsed.args)
         input_file = None
@@ -194,7 +201,7 @@ class CommandExecutor(CommandExecutorProtocol):
             added = 0
             errors: list[str] = []
             for u in urls:
-                fb = self._submit_one(u, output)
+                fb = await self._submit_one(u, output)
                 if fb is None:
                     added += 1
                 else:
@@ -209,7 +216,7 @@ class CommandExecutor(CommandExecutorProtocol):
         added = 0
         errors: list[str] = []
         for u in positional:
-            fb = self._submit_one(u, output)
+            fb = await self._submit_one(u, output)
             if fb is None:
                 added += 1
             else:
@@ -219,10 +226,10 @@ class CommandExecutor(CommandExecutorProtocol):
             msg += "\n" + "\n".join(errors[:5])
         return _text_rich(msg)
 
-    def _submit_one(self, url: str, output: str | None):
+    async def _submit_one(self, url: str, output: str | None):
         """Submit a single download. Returns None on success, a feedback Text on error."""
         try:
-            self._producer.api.add(url, Path(output) if output else None)
+            await self._producer.api.add(url, Path(output) if output else None)
         except UnexpectedReply:
             return _text_rich("[red]Error:[/] Unexpected empty response", "red")
         except ServiceError as exc:
@@ -231,9 +238,9 @@ class CommandExecutor(CommandExecutorProtocol):
         return None
 
     # -- list / info -----------------------------------------------------
-    def _run_list(self, parsed: ParsedCommand, interface: CommandInterface):
+    async def _run_list(self, parsed: ParsedCommand, interface: CommandInterface):
         try:
-            downloads = self._producer.api.list_downloads()
+            downloads = await self._producer.api.list_downloads()
         except UnexpectedReply:
             return _text_rich("[yellow]No downloads found.[/]", "yellow")
         except ServiceError as exc:
@@ -250,13 +257,13 @@ class CommandExecutor(CommandExecutorProtocol):
             lines.append(f"  #{dl_id}: {filename:<30} [{status:<12}] {downloaded}/{total} bytes")
         return _text_rich("\n".join(lines))
 
-    def _run_info(self, parsed: ParsedCommand, interface: CommandInterface):
+    async def _run_info(self, parsed: ParsedCommand, interface: CommandInterface):
         try:
             download_id = int(parsed.args[0])
         except (ValueError, IndexError):
             return _text_rich("[red]Usage: info <ID>[/]", "red")
         try:
-            dl = self._producer.api.info(download_id)
+            dl = await self._producer.api.info(download_id)
         except DownloadNotFound:
             return _text_rich(f"[red]Download #{download_id} not found.[/]", "red")
         except ServiceError as exc:
@@ -273,7 +280,7 @@ class CommandExecutor(CommandExecutorProtocol):
         return _text_rich("\n".join(lines))
 
     # -- mutations -------------------------------------------------------
-    def _run_mutation(self, parsed: ParsedCommand, interface: CommandInterface):
+    async def _run_mutation(self, parsed: ParsedCommand, interface: CommandInterface):
         if not parsed.args:
             return _text_rich(f"[red]Usage: {parsed.command} <ID>[/]", "red")
         try:
@@ -291,7 +298,7 @@ class CommandExecutor(CommandExecutorProtocol):
         msg = None
         success = False
         try:
-            result = method(download_id)
+            result = await method(download_id)
         except ServiceRefused as exc:
             msg = exc.message
         except ServiceError as exc:
@@ -320,7 +327,7 @@ class CommandExecutor(CommandExecutorProtocol):
         )
 
     # -- flush / help ----------------------------------------------------
-    def _run_flush(self, parsed: ParsedCommand, interface: CommandInterface):
+    async def _run_flush(self, parsed: ParsedCommand, interface: CommandInterface):
         completed = "-c" in parsed.args or "--completed" in parsed.args
         delete_all = "-a" in parsed.args or "--all" in parsed.args
         params = {}
@@ -329,7 +336,7 @@ class CommandExecutor(CommandExecutorProtocol):
         if delete_all:
             params["delete_all"] = True
         try:
-            downloads = self._producer.api.list_downloads()
+            downloads = await self._producer.api.list_downloads()
         except UnexpectedReply:
             return _text_rich("[red]Could not list downloads for confirmation[/]", "red")
         except ServiceError as exc:
@@ -378,8 +385,9 @@ class InteractiveDashboard:
     :class:`DynamicContainer` renders the current ``AppSnapshot`` as Rich
     segments. All refreshes go through ``invalidate()`` from the event loop.
 
-    Render and input stay decoupled: the executor runs off the input thread so
-    a slow ``LIST_DOWNLOADS`` never stalls typing.
+    Render and input stay decoupled: the executor runs each service command as
+    a task on the loop, so a slow ``LIST_DOWNLOADS`` never stalls typing; its
+    feedback shows in the output area when it ends.
     """
 
     def __init__(
@@ -394,8 +402,12 @@ class InteractiveDashboard:
         self.command = command_interface or CommandInterface(
             executor=executor or (CommandExecutor(ipc_client) if ipc_client else None),
         )
+        # A command that ran as a task shows its feedback when it ends.
+        runner = self.command.executor
+        if isinstance(runner, CommandExecutor) and runner.on_feedback is None:
+            runner.on_feedback = self._emit_feedback
         self._ipc_client = ipc_client
-        self._should_exit = threading.Event()
+        self._should_exit = False
         self._feedback: list[str] = []
 
         # The single Application instance.
@@ -576,19 +588,41 @@ class InteractiveDashboard:
 
     # -- exit ------------------------------------------------------------
     def _request_exit(self, event) -> None:
-        self._should_exit.set()
+        self._should_exit = True
         if self.app is not None:
             self.app.exit()
 
     # -- render trigger (called from event loop) ------------------------
     def trigger_refresh(self) -> None:
-        """Refresh the screen. Called from the event loop / renderer."""
+        """Refresh the screen. Called on the app's loop."""
         if self.app is not None and self.app.is_running:
             self.app.invalidate()
 
     # -- run -------------------------------------------------------------
     def run(self) -> int:
-        """Run the interactive dashboard until exit."""
+        """Run the interactive dashboard until exit, on a loop of its own.
+
+        The background service is started first when it is not running: that
+        waits for its socket, so it happens before the loop. Then
+        :meth:`run_async` runs the app and its service I/O on one asyncio loop.
+        """
+        if self._producer is not None:
+            self._producer.ensure_service()
+        try:
+            return asyncio.run(self.run_async())
+        except Exception as exc:  # noqa: BLE001
+            sys.stderr.write(f"\n[red]Interactive dashboard error:[/] {exc}\n")
+            return 1
+
+    async def run_async(self) -> int:
+        """Run the interactive dashboard on the running loop until exit.
+
+        The producer connects first (it waits up to two seconds for the
+        snapshot), then its stream task and the commands' tasks run on this
+        loop beside the prompt_toolkit application. On exit, also while it
+        reconnects, each of them is cancelled and awaited and the connection
+        closed, so no task is left pending.
+        """
         self.app = Application(
             layout=self._layout,
             key_bindings=self._kb,
@@ -611,42 +645,42 @@ class InteractiveDashboard:
         propagate = package_logger.propagate
         package_logger.propagate = False
 
-        self._before_run()
         try:
-            self.app.run()
-        except Exception as exc:  # noqa: BLE001
-            sys.stderr.write(f"\n[red]Interactive dashboard error:[/] {exc}\n")
-            return 1
+            await self._before_run()
+            await self.app.run_async()
         finally:
-            self._after_run()
+            await self._after_run()
+            # A key that exits the app also invalidates it, and prompt_toolkit
+            # may start that redraw's task a turn after its own cleanup: let
+            # it start, then end it, so the app leaves no task behind.
+            await asyncio.sleep(0)
+            await self.app.cancel_and_wait_for_background_tasks()
+            self.state.unsubscribe(_on_update)
             package_logger.removeHandler(log_handler)
             package_logger.propagate = propagate
-        self._should_exit.clear()
+        self._should_exit = False
         return 0
 
-    def _before_run(self) -> None:
+    async def _before_run(self) -> None:
         """Hook for subclasses to set up the service connection before the app.
 
-        The producer ensures the background service is running, connects and
-        subscribes to its event stream, and starts its consumer/command threads
-        *before* the prompt_toolkit app starts. A failure to connect is surfaced
-        through the connection state the dashboard renders, and the producer
-        keeps trying to reconnect.
+        The producer connects and subscribes to the service's event stream,
+        then starts its stream task on this loop, *before* the prompt_toolkit
+        app starts. A failure to connect is surfaced through the connection
+        state the dashboard renders, and the stream task keeps trying to
+        reconnect.
         """
         if self._producer is None:
             return
-        self._producer.ensure_service()
-        connected = self._producer.connect()
+        await self._producer.connect()
+        # Connected or not, the app starts: when not, it shows DISCONNECTED
+        # and the stream task publishes the connection as it recovers.
         self._producer.start()
-        # If nothing connected, still start the app so the user can read the
-        # DISCONNECTED state; the consumer thread will keep publishing the
-        # current connection status as it recovers.
-        return connected
 
-    def _after_run(self) -> None:
+    async def _after_run(self) -> None:
         """Hook for subclasses to tear down the service connection after the app."""
         if self._producer is not None:
-            self._producer.stop()
+            await self._producer.stop()
 
     def is_running(self) -> bool:
         return bool(self.app and self.app.is_running)
@@ -687,9 +721,10 @@ def run_interactive(
     """Convenience entry point used by ``__main__``.
 
     When called with no arguments (the production path) this builds the shared
-    ``AppState``, a ``ServiceProducer`` around the service IPC client, connects
-    to the background service, and runs until the user exits. Every parameter
-    is optional so tests can inject their own collaborators:
+    ``AppState``, a ``ServiceProducer`` around the service's async IPC client
+    (:class:`~forgedl.api.AsyncEventStream`), connects to the background
+    service, and runs until the user exits. Every parameter is optional so
+    tests can inject their own collaborators:
 
     * ``producer`` -- a fully wired :class:`ServiceProducer`. When provided the
       ``ipc_client``/``app_state`` fallbacks are skipped (``state`` is taken
@@ -701,7 +736,7 @@ def run_interactive(
     if producer is None:
         lifecycle = get_lifecycle()
         state = app_state or AppState()
-        ipc = ipc_client or EventStream.at(lifecycle.get_socket_path())
+        ipc = ipc_client or AsyncEventStream.at(lifecycle.get_socket_path())
         producer = ServiceProducer(state, lifecycle, ipc)
     elif app_state is None:
         state = producer._state

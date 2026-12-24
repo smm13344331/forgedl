@@ -1,9 +1,11 @@
-"""The one client for the service's IPC socket.
+"""The synchronous client for the service's IPC socket, the CLI's.
 
 The client API (:mod:`forgedl.api`) uses :class:`IPCClient`: its event
-stream is the interactive app's connection and the CLI's download progress
-(``download --watch``), and its requests from the CLI go through
-:class:`~forgedl.service.lifecycle.ServiceLifecycle`'s, which use it too.
+stream is the CLI's download progress (``download --watch``), and its
+requests from the CLI go through
+:class:`~forgedl.service.lifecycle.ServiceLifecycle`'s, which use it too. The
+interactive app uses the asyncio form instead
+(:mod:`forgedl.service.async_client`), which starts no thread.
 
 A client owns its socket and one reader thread. The reader reads every frame
 the service sends and hands it on:
@@ -68,7 +70,8 @@ class IPCConnectionLost(IPCError):
 def open_unix_socket(socket_path: Path, timeout: float) -> socket.socket:
     """Connect a stream socket to ``socket_path``.
 
-    The one place a client of the service opens a Unix socket.
+    The one place a synchronous client of the service opens a Unix socket (the
+    async client opens its own with ``asyncio.open_unix_connection``).
 
     :raises OSError: when nothing listens there (or the path is missing).
     """

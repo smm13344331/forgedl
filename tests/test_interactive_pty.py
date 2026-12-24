@@ -459,9 +459,9 @@ class TestInteractivePTY:
         try:
             session.wait_for("Forge-DL - CLI Dashboard", timeout=8.0)
             session.send_line("exit")
-            # Shutting down stops the producer thread and the command pool, which
-            # often takes a little over a second; a fixed one-second sleep made the
-            # test flaky. Wait for the process instead, with a bound.
+            # Shutting down cancels the app's tasks and closes its connection; a
+            # fixed one-second sleep made the test flaky when it also stopped a
+            # producer thread. Wait for the process instead, with a bound.
             try:
                 session.proc.wait(timeout=5.0)
             except subprocess.TimeoutExpired:
@@ -507,6 +507,23 @@ class TestInteractivePTY:
             session.write("\r")
             output = session.wait_for("downloads", timeout=8.0)
             assert "downloads" in output.lower()
+        finally:
+            session.send_ctrl_c()
+            session.close()
+
+    def test_the_app_runs_no_thread_beside_its_loop(self, started_service, runtime_env):
+        """#7: while the app is connected, and after a command went to the
+        service, its process has one thread: the loop that reads input,
+        redraws and does the service I/O (it had a producer thread and a
+        command pool beside it)."""
+        session = self._start_session(runtime_env)
+        try:
+            session.wait_for("RUNNING", timeout=8.0)
+            session.send_line("list")
+            session.wait_for("No downloads found", timeout=8.0)
+            task_dir = Path(f"/proc/{session.proc.pid}/task")
+            names = [(task / "comm").read_text().strip() for task in task_dir.iterdir()]
+            assert len(names) == 1, f"threads: {names}"
         finally:
             session.send_ctrl_c()
             session.close()
