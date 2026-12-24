@@ -573,7 +573,10 @@ extension (browser/extension/)  --native messaging (stdin/stdout)-->  helper
   machine's byte order, then UTF-8 JSON. Its commands: `hello`, `add`, `pause`,
   `resume` (a failed download is retried), `downloads`, `watch` (the downloads,
   then again on each change of the service's event stream, at most five times a
-  second), `choose_folder` (zenity or kdialog) and `withdraw`. Each command that
+  second), `choose_folder` (zenity or kdialog) and `withdraw`. A browser takes no
+  message over 1 MiB from its helper, so `downloads` and `watch` send the rows
+  that fit (`host.listing`: those being fetched, then the newest) and the
+  `total`; the popup says how many it leaves out. Each command that
   needs the service starts it first when it is not running
   (`api.start_service`). `add` picks the path: the folder given, else ForgeDL's
   `output-dir` (`download_dir` in `config.toml`, else the desktop's Downloads

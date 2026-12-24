@@ -22,6 +22,9 @@ const summary = document.getElementById("summary");
 let port;
 let nextId = 1;
 let downloads = [];
+// How many downloads ForgeDL holds: more than the rows when the oldest did not
+// fit in the helper's message.
+let total = 0;
 // The downloads whose Pause or Resume waits for its answer, and those requests.
 const waiting = new Set();
 const inflight = new Map();
@@ -63,6 +66,7 @@ function received(message) {
   if (message.event === "downloads") {
     service.textContent = "Service running";
     downloads = message.downloads;
+    total = message.total ?? downloads.length;
     draw();
   } else if (message.event === "service") {
     service.textContent = "Service stopped";
@@ -123,10 +127,15 @@ function row(d) {
 function draw() {
   // The newest first, as the browser's own downloads list.
   const rows = [...downloads].sort((a, b) => b.id - a.id).map(row);
+  const left = total - downloads.length;
+  if (left > 0) {
+    rows.push(el("li", { class: "more" },
+      `${left} older download${left === 1 ? " is" : "s are"} not shown: forgedl list shows them all.`));
+  }
   list.replaceChildren(...rows);
   const active = downloads.filter((d) => d.status === "downloading");
   const speed = active.reduce((sum, d) => sum + (d.speed || 0), 0);
-  const parts = [`${downloads.length} download${downloads.length === 1 ? "" : "s"}`, `${active.length} active`];
+  const parts = [`${total} download${total === 1 ? "" : "s"}`, `${active.length} active`];
   if (speed > 0) parts.push(`${formatBytes(speed)}/s`);
   summary.textContent = parts.join(" · ");
 }

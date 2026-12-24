@@ -562,12 +562,106 @@ def test_downloads_are_the_popups_rows():
         3, "http://h/a.iso", "/data/a.iso", "failed", downloaded_bytes=50,
         total_bytes=200, error="HTTP 403"))
     helper, _ = _host(service)
-    (row,) = _ask(helper, cmd="downloads")["downloads"]
+    reply = _ask(helper, cmd="downloads")
+    (row,) = reply["downloads"]
     assert row == {
         "id": 3, "url": "http://h/a.iso", "name": "a.iso", "folder": "/data",
         "status": "failed", "downloaded_bytes": 50, "total_bytes": 200,
         "progress": 25.0, "speed": 0.0, "error": "HTTP 403",
     }
+    assert reply["total"] == 1
+
+
+def _many(count: int, folder: str = "/data/" + "d" * 150) -> list[DownloadState]:
+    """``count`` completed downloads whose rows are some 300 bytes each, as
+    QA's 3,543 rows of 296 bytes."""
+    return [
+        DownloadState(
+            id=i, url=f"http://127.0.0.1/files/{i:06d}.iso",
+            output_path=f"{folder}/{i:06d}.iso", status="completed",
+            downloaded_bytes=1000, total_bytes=1000, progress=100.0,
+            speed_bytes_per_sec=0.0, error=None, created_at=0.0, updated_at=0.0,
+        )
+        for i in range(1, count + 1)
+    ]
+
+
+def test_a_list_too_long_for_one_message_leaves_the_oldest_out():
+    downloads = _many(3543)
+    assert len(json.dumps(host.row(downloads[0]), separators=(",", ":"))) >= 290
+    with pytest.raises(ProtocolError, match="too long"):
+        encode_message({"event": "downloads", "downloads": [host.row(d) for d in downloads]})
+
+    message = {"event": "downloads", "running": True, **host.listing(downloads)}
+    frame = encode_message(message)
+    assert len(frame) - 4 <= host.MAX_MESSAGE - host.ENVELOPE
+    assert message["total"] == 3543
+    ids = [r["id"] for r in message["downloads"]]
+    assert 3000 < len(ids) < 3543
+    assert ids == list(range(3543, 3543 - len(ids), -1)), "the newest, newest first"
+
+
+def test_downloads_being_fetched_are_never_left_out():
+    downloads = _many(3543)
+    downloads[0] = _state(1, "/data/a.iso", status="downloading", total=100, done=10)
+    downloads[1] = _state(2, "/data/b.iso", status="pending")
+    listed = host.listing(downloads)["downloads"]
+    assert [r["id"] for r in listed[:2]] == [2, 1]
+    assert listed[2]["id"] == 3543
+
+
+def test_a_row_too_long_alone_leaves_the_others_in():
+    downloads = _many(3)
+    downloads[1] = _state(2, "/data/" + "x" * host.MAX_MESSAGE)
+    listed = host.listing(downloads)
+    assert [r["id"] for r in listed["downloads"]] == [3, 1]
+    assert listed["total"] == 3
+
+
+def test_the_downloads_reply_of_thousands_fits_in_one_message():
+    service = FakeService(*(
+        api.DownloadInfo(d.id, d.url, d.output_path, d.status, downloaded_bytes=1000,
+                         total_bytes=1000)
+        for d in _many(3543)
+    ))
+    helper, out = _host(service)
+    assert helper.run(_frames({"id": 1, "cmd": "downloads"})) == 0
+    (reply,) = _replies(out)
+    assert reply["ok"] and reply["total"] == 3543
+    assert 3000 < len(reply["downloads"]) < 3543
+
+
+def test_the_watch_of_thousands_of_downloads_sends_them_and_keeps_watching():
+    downloads = _many(3543)
+    events = _events(
+        (EventType.SNAPSHOT, Snapshot(tuple(downloads))),
+        (EventType.PROGRESS, Progress(7, 1000, 1000, 100.0, 0.0, "completed", (), 1.0)),
+    )
+    helper, out = _host(FakeService(), events)
+    assert _ask(helper, cmd="watch") == {"id": 1, "ok": True}
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and len(_replies(out)) < 1:
+        time.sleep(0.05)
+    watch = helper._watch
+    assert watch is not None and watch.is_alive(), "the watch goes on after a long list"
+    helper.close()
+    (sent,) = [m for m in _replies(out) if m.get("event") == "downloads"][:1]
+    assert sent["total"] == 3543 and sent["running"] is True
+    assert sent["downloads"][0]["id"] == 3543
+
+
+def test_a_message_the_watch_cannot_send_is_said(monkeypatch, caplog):
+    events = _events((EventType.SNAPSHOT, Snapshot((_state(1, "/data/a.iso"),))))
+    monkeypatch.setattr(host, "listing", lambda downloads: {
+        "downloads": [{"name": "x" * host.MAX_MESSAGE}], "total": 1})
+    helper, out = _host(FakeService(), events)
+    _ask(helper, cmd="watch")
+    helper._watch.join(timeout=10)
+    assert not helper._watch.is_alive()
+    (said,) = _replies(out)
+    assert said["ok"] is False and "too long" in said["error"]
+    assert "The watch stopped" in caplog.text
+    helper.close()
 
 
 def test_watch_sends_the_downloads_and_their_changes(tmp_path):

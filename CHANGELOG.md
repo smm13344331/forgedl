@@ -80,5 +80,9 @@ is made.
 - The interactive app's `list` gives a total it does not know as `Unknown`, as the
   CLI's `info` does: a download that failed before its size came showed
   `0/None bytes` (#58).
+- The browser extension's popup shows the downloads being fetched and the newest
+  when ForgeDL holds more than one message to the browser can carry (1 MiB, some
+  3,500 downloads), and says how many older ones it leaves out; it stayed empty, with
+  no error (#61).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD
