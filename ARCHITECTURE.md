@@ -205,6 +205,7 @@ appending to the file:
 - The database is resolved through `utils.get_database_path()` and is the *only* canonical location.
 - Both the CLI (`list`, `info`, `verify`) and the background service use it, so a service restart always preserves access to existing records.
 - The service must **not** resolve its database relative to the runtime dir; doing so opens an empty database after a restart and makes existing records invisible.
+- The database and the chunk files share one data folder, `utils.get_data_dir()`: `$XDG_DATA_HOME/forgedl`, by default `~/.local/share/forgedl`. A download's unfinished chunks are in its `chunks/download_<id>_<output path>/`.
 
 ### Database Schema
 ```sql

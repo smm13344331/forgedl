@@ -18,6 +18,7 @@ from .models import (
     DownloadStatus,
 )
 from .progress import ProgressCallbacks, ProgressTracker
+from .utils import get_data_dir
 
 logger = logging.getLogger(__name__)
 
@@ -1771,8 +1772,9 @@ class DownloadManager:
 
     def _get_chunk_temp_dir(self, download: Download) -> str:
         """Get a stable temporary directory for chunk storage."""
-        # Use a deterministic path based on download ID and output path
-        base_dir = Path.home() / ".local" / "share" / "forgedl" / "chunks"
+        # Use a deterministic path based on download ID and output path, in
+        # the data folder beside the database (it honours XDG_DATA_HOME)
+        base_dir = get_data_dir() / "chunks"
         base_dir.mkdir(parents=True, exist_ok=True)
 
         # Create a directory named after the download ID and output filename

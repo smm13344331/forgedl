@@ -27,6 +27,7 @@ from forgedl.progress import (
     ProgressCallbacks,
     ProgressTracker,
 )
+from forgedl.utils import get_data_dir
 
 # ---------------------------------------------------------------------------
 # Test helpers: aiohttp-compatible mock objects
@@ -1171,6 +1172,30 @@ async def test_new_chunk_plan_ignores_files_left_on_disk(
     assert download.status == DownloadStatus.COMPLETED, download.error
     assert download.output_path.read_bytes() == payload
     assert "bytes=0-49999" in server.ranges
+
+
+@pytest.mark.asyncio
+async def test_unfinished_chunks_are_kept_under_xdg_data_home(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A download's unfinished chunk files go to $XDG_DATA_HOME/forgedl/chunks,
+    beside the database, never to ~/.local/share."""
+
+    data_home = tmp_path / "xdg-data"
+    monkeypatch.setenv("XDG_DATA_HOME", str(data_home))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    server = _CappedServer(bytes(100_000), cap=15_000, etag='"kept"')
+
+    download = await _run_capped(tmp_path, server, retry_attempts=0)
+
+    assert download.status == DownloadStatus.FAILED
+    [chunk_dir] = (data_home / "forgedl" / "chunks").glob("download_1_*")
+    assert sorted(p.name for p in chunk_dir.iterdir()) == [
+        "chunk_0_50000.tmp",
+        "chunk_50000_100000.tmp",
+    ]
+    assert not (tmp_path / "home").exists()
 
 
 # ---------------------------------------------------------------------------
@@ -2350,7 +2375,7 @@ async def test_completed_chunks_survive_cancellation(
             pass
 
         # Verify chunk files still exist
-        chunk_dir = Path.home() / ".local" / "share" / "forgedl" / "chunks"
+        chunk_dir = get_data_dir() / "chunks"
         chunk_dirs = list(chunk_dir.glob(f"download_{download.id}_*"))
 
         if chunk_dirs:
@@ -4970,10 +4995,8 @@ async def test_one_missing_chunk_redownloaded(
             database.close()
     finally:
         await runner.cleanup()
-@pytest.mark.xfail(
-    strict=True,
-    reason="renamed copy that main never ran; fails, to be fixed in #19",
-)
+
+
 @pytest.mark.asyncio
 async def test_successful_assembly_removes_temp_storage_variant4(
     tmp_path: Path,
@@ -5019,7 +5042,7 @@ async def test_successful_assembly_removes_temp_storage_variant4(
         assert download.status == DownloadStatus.COMPLETED
 
         # Verify chunk directory is cleaned up
-        chunk_dir = Path.home() / ".local" / "share" / "forgedl" / "chunks"
+        chunk_dir = get_data_dir() / "chunks"
         chunk_dirs = list(chunk_dir.glob(f"download_{download.id}_*"))
 
         # The directory should not exist after successful assembly

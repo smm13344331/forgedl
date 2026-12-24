@@ -52,8 +52,13 @@ def calculate_progress(total: int | None, downloaded: int) -> float:
     return (downloaded / total) * 100.0
 
 
-def get_database_path() -> Path:
-    """Return the XDG-compliant database path."""
+def get_data_dir() -> Path:
+    """ForgeDL's XDG data folder: ``$XDG_DATA_HOME/forgedl``.
+
+    It holds the database and the chunk files. A relative ``XDG_DATA_HOME``
+    is ignored, as the XDG spec says, and the default
+    ``~/.local/share/forgedl`` is used.
+    """
 
     data_home = os.environ.get("XDG_DATA_HOME")
 
@@ -64,7 +69,13 @@ def get_database_path() -> Path:
     else:
         base = Path.home() / ".local" / "share"
 
-    return base / "forgedl" / "downloads.db"
+    return base / "forgedl"
+
+
+def get_database_path() -> Path:
+    """Return the XDG-compliant database path."""
+
+    return get_data_dir() / "downloads.db"
 
 
 def get_next_download_id(database: DownloadDatabase) -> int:
