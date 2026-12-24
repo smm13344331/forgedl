@@ -67,5 +67,7 @@ is made.
   current chunk folder on resume and leaves none behind (#43).
 - The CLI prints a file name or another value that ends in a backslash with one
   backslash, not two: `-o back\` showed `back\\` (#44).
+- `info` shows Created and Updated as a local date and time, as it shows Verified
+  at, not as Unix seconds (#44).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

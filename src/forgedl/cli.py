@@ -5,6 +5,7 @@ and print what it returns.
 """
 
 import logging
+import time
 from pathlib import Path
 from typing import NoReturn
 
@@ -109,6 +110,16 @@ def _escape(text: str) -> str:
     if escaped.endswith("\\\\") and not text.endswith("\\\\"):
         escaped = escaped[:-1]
     return escaped
+
+
+def _when(timestamp: float | None) -> str:
+    """Return a Unix time as the local date and time: ``2026-12-24 14:05:29``.
+
+    A time the service did not send is ``Unknown``.
+    """
+    if timestamp is None:
+        return "Unknown"
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(timestamp))
 
 
 def _fail(exc: api.ServiceError) -> NoReturn:
@@ -742,16 +753,14 @@ def info(
         console.print("[bold]Total:[/] Unknown")
 
     console.print(f"[bold]Error:[/] {_escape(item.error or 'None')}")
-    console.print(f"[bold]Created:[/] {_escape(str(item.created_at))}")
-    console.print(f"[bold]Updated:[/] {_escape(str(item.updated_at))}")
+    console.print(f"[bold]Created:[/] {_when(item.created_at)}")
+    console.print(f"[bold]Updated:[/] {_when(item.updated_at)}")
 
     # Verification info
     if item.verified_at:
-        import time
-        ts = item.verified_at
         console.print("\n[bold]Verification:[/]")
         console.print("  Status: [green]VERIFIED[/]")
-        console.print(f"  Verified at: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(ts))}")
+        console.print(f"  Verified at: {_when(item.verified_at)}")
 
         if item.sha256:
             console.print(f"  SHA-256: {_escape(item.sha256)}")
@@ -1106,9 +1115,7 @@ def verify(
             if result.actual_size is not None:
                 console.print(f"  Size: {result.actual_size:,} bytes")
             if result.verified_at:
-                import time
-                ts = result.verified_at
-                console.print(f"  Verified at: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(ts))}")
+                console.print(f"  Verified at: {_when(result.verified_at)}")
             if result.existing_download_error:
                 console.print(
                     "  [dim]Original download failure: "

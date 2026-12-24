@@ -111,9 +111,10 @@ forgedl info DOWNLOAD_ID
 
 Show one download: its ID, URL, destination, status, bytes downloaded, total
 (`Unknown` when the server did not say), its error (`None` when it has none), and when
-it was created and last updated (in Unix seconds). A verified download also shows when
-it was verified, its SHA-256 and size, and whether it matched an expected checksum;
-another shows `Verification: Not performed`.
+it was created and last updated. A verified download also shows when it was verified,
+its SHA-256 and size, and whether it matched an expected checksum; another shows
+`Verification: Not performed`. The times are the local date and time, as
+`2026-12-24 18:05:29`, and `Unknown` when the service has none.
 
 An ID with no download prints `Download ID 7 not found.` and exits 1.
 

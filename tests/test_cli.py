@@ -1,6 +1,7 @@
 """Command-level tests for Forge-DL CLI IPC usage."""
 
 import re
+import time
 from importlib import metadata
 from pathlib import Path
 
@@ -1454,6 +1455,64 @@ class TestTrailingBackslash:
         description = handler.progress.columns[0]
         shown = [description.render(task).plain for task in handler.progress.tasks]
         assert shown == ["ID 1: back\\", "ID 2: FAILED: cannot write C:\\"]
+
+
+class TestInfoTimes:
+    """#44: info shows its times as a local date and time; Created and
+    Updated were raw Unix seconds (Created: 1798135529)."""
+
+    @pytest.fixture(autouse=True)
+    def utc(self, monkeypatch: pytest.MonkeyPatch):
+        """Local time is UTC, and the time zone is put back after."""
+        monkeypatch.setenv("TZ", "UTC")
+        time.tzset()
+        yield
+        monkeypatch.undo()
+        time.tzset()
+
+    @staticmethod
+    def _info(monkeypatch: pytest.MonkeyPatch, **times) -> list[str]:
+        """``forgedl info 1``'s lines, for a download with ``times``."""
+        import forgedl.service.lifecycle as lifecycle_module
+
+        record = {"id": 1, "url": "https://example.com/a.bin", "status": "completed",
+                  "output_path": "a.bin", **times}
+
+        def send(method: str, params: dict):
+            if method == "GET_DOWNLOAD":
+                return True, {"download": record}, None
+            return False, None, "Unexpected method"
+
+        class MockLifecycle:
+            def is_service_running(self):
+                return True
+
+        monkeypatch.setattr(api, "send_ipc_request", send)
+        monkeypatch.setattr(lifecycle_module, "ServiceLifecycle", lambda: MockLifecycle())
+        monkeypatch.setattr(
+            cli, "console", Console(width=200, force_terminal=False, color_system=None)
+        )
+        result = CliRunner().invoke(cli.app, ["info", "1"])
+        assert result.exit_code == 0, result.output
+        return [line.strip() for line in result.output.splitlines()]
+
+    def test_times_are_dates(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        lines = self._info(
+            monkeypatch,
+            created_at=1798135529,
+            updated_at=1798135589,
+            verified_at=1798135649,
+        )
+
+        assert "Created: 2026-12-24 18:05:29" in lines
+        assert "Updated: 2026-12-24 18:06:29" in lines
+        assert "Verified at: 2026-12-24 18:07:29" in lines
+
+    def test_a_missing_time_is_unknown(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        lines = self._info(monkeypatch)
+
+        assert "Created: Unknown" in lines
+        assert "Updated: Unknown" in lines
 
 
 class TestVersion:
