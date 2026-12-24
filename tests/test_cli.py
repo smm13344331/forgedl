@@ -427,6 +427,79 @@ class TestFlushDefaultBehavior:
         assert "LIST_DOWNLOADS" not in method_calls or ("GET_HISTORY" in method_calls)
 
 
+def _running_service(monkeypatch: pytest.MonkeyPatch, send) -> None:
+    """Make the CLI see a running service that answers with ``send``."""
+    import forgedl.service.lifecycle as lifecycle_module
+
+    class MockLifecycle:
+        def is_service_running(self):
+            return True
+
+    monkeypatch.setattr(api, "send_ipc_request", send)
+    monkeypatch.setattr(lifecycle_module, "ServiceLifecycle", lambda: MockLifecycle())
+
+
+class TestFlushAFailedRead:
+    """#35: flush took a list it could not read for an empty one, printed
+    "No downloads to delete." and exited 0."""
+
+    @pytest.mark.parametrize(
+        ("args", "message"),
+        [
+            (["flush", "--yes"], "Failed to retrieve download history"),
+            (["flush", "--completed", "--yes"], "Failed to retrieve download history"),
+            (["flush", "--all", "--yes"], "Failed to retrieve download list"),
+        ],
+    )
+    def test_a_reply_with_no_list_is_an_error(
+        self, monkeypatch: pytest.MonkeyPatch, args: list[str], message: str
+    ) -> None:
+        sent = []
+
+        def send(method: str, params: dict):
+            sent.append(method)
+            return True, None, None
+
+        _running_service(monkeypatch, send)
+        result = CliRunner().invoke(cli.app, args)
+
+        assert result.exit_code == 1, result.output
+        assert f"Error: {message}" in result.output
+        assert "No downloads to delete" not in result.output
+        assert "DELETE_HISTORY" not in sent
+
+    def test_no_reply_is_an_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _running_service(monkeypatch, lambda method, params: (False, None, "it went"))
+        result = CliRunner().invoke(cli.app, ["flush", "--yes"])
+
+        assert result.exit_code == 1, result.output
+        assert "Error: it went" in result.output
+        assert "No downloads to delete" not in result.output
+
+
+class TestVerifyALargerFile:
+    """#35: a file larger than its download fails verify with exit code 1."""
+
+    def test_a_size_mismatch_exits_1(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        reply = {
+            "verified": False,
+            "size_mismatch": True,
+            "download_id": 1,
+            "actual_size": 10246,
+            "sha256": "ab" * 32,
+            "expected_sha256": None,
+            "verification_error": "Size mismatch: expected 10240 bytes, the file has 10246",
+            "existing_download_error": None,
+        }
+        _running_service(monkeypatch, lambda method, params: (True, reply, None))
+        result = CliRunner().invoke(cli.app, ["verify", "1"])
+
+        assert result.exit_code == 1, result.output
+        assert "verification failed: Size mismatch: expected 10240 bytes" in result.output
+        assert "Actual size: 10,246 bytes" in result.output
+        assert f"SHA-256: {'ab' * 32}" in result.output
+
+
 
 class TestServiceStart:
     """Tests for forgedl service start command."""

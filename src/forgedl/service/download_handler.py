@@ -1075,6 +1075,27 @@ class DownloadService:
                 "existing_download_error": original_error,
             }
 
+        # A file larger than the download's known size is not the file it
+        # downloaded. Its size is never written as the bytes downloaded: a
+        # record with more than its total cannot be read back.
+        if download.total_bytes is not None and size > download.total_bytes:
+            download.verification_error = (
+                f"Size mismatch: expected {download.total_bytes} bytes, "
+                f"the file has {size}"
+            )
+            download.status = DownloadStatus.FAILED
+            self._persist_verification(download)
+            return {
+                "verified": False,
+                "size_mismatch": True,
+                "download_id": download_id,
+                "actual_size": size,
+                "sha256": checksum_result,
+                "expected_sha256": download.expected_sha256,
+                "verification_error": download.verification_error,
+                "existing_download_error": original_error,
+            }
+
         if download.expected_sha256:
             if checksum_result != download.expected_sha256:
                 download.verification_error = "SHA-256 checksum mismatch"

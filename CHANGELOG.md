@@ -80,5 +80,11 @@ is made.
 - The interactive app's `list` gives a total it does not know as `Unknown`, as the
   CLI's `info` does: a download that failed before its size came showed
   `0/None bytes` (#58).
+- `verify` of a file larger than its download reports a size mismatch and exits 1; it
+  wrote the file's size into the record, above its total, and from then on `list`,
+  `info`, `flush` and the app failed for every download. A record with more bytes
+  than its total is read capped at its total, with a warning, so it blocks no other,
+  and `flush` reports a list it could not read as an error, not as
+  `No downloads to delete.` (#35).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

@@ -12,7 +12,8 @@ that runs the downloads and a live terminal app to watch and manage them.
 - Pause, resume, cancel and retry; a resumed download keeps the bytes it has when the
   server's file has not changed (by its ETag or Last-Modified)
 - Retries with a growing wait between them
-- Verification: a file's SHA-256, checked against an expected one when given
+- Verification: a file's SHA-256, checked against an expected one when given; a file
+  larger than its download fails
 - A SQLite record of every download
 - An interactive terminal app, and `download --watch`, that show progress live
 - TOML configuration

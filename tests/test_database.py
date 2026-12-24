@@ -1,6 +1,7 @@
 
 """Tests for Forge-DL SQLite database."""
 
+import logging
 from pathlib import Path
 
 import pytest
@@ -816,3 +817,67 @@ def test_delete_all_downloads_including_pending(tmp_path: Path) -> None:
     assert len(downloads) == 0
 
     database.close()
+
+
+class TestAnOverFullRecord:
+    """#35: a row with more downloaded bytes than its total (a verify of a file
+    larger than its download wrote one) broke the model's rule, so reading it
+    failed, and with it every list: list, flush and the app failed for every
+    download, not only that one."""
+
+    @pytest.fixture
+    def database(self, tmp_path: Path):
+        """Downloads 1, 2 and 3 of 1,024 bytes; 2's row holds 1,030."""
+        database = DownloadDatabase(tmp_path / "downloads.db")
+        database.connect()
+        for download_id in (1, 2, 3):
+            database.add_download(make_download(download_id))
+        database.connection.execute(
+            "UPDATE downloads SET downloaded_bytes = 1030 WHERE id = 2"
+        )
+        database.connection.commit()
+        yield database
+        database.close()
+
+    @staticmethod
+    def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+        return [
+            record.getMessage()
+            for record in caplog.records
+            if record.name == "forgedl.database" and record.levelno == logging.WARNING
+        ]
+
+    def test_the_list_returns_every_record_and_shows_it_capped(
+        self, database: DownloadDatabase, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level(logging.WARNING, logger="forgedl.database"):
+            downloads = database.list_downloads()
+
+        assert sorted(d.id for d in downloads) == [1, 2, 3]
+        capped = next(d for d in downloads if d.id == 2)
+        assert (capped.downloaded_bytes, capped.total_bytes) == (1024, 1024)
+        assert [d.downloaded_bytes for d in downloads if d.id != 2] == [512, 512]
+        assert self._warnings(caplog) == [
+            "Download 2: its record holds 1030 downloaded bytes, more than its "
+            "total of 1024; it is read with 1024"
+        ]
+
+    def test_every_read_takes_it_and_logs_it_once(
+        self, database: DownloadDatabase, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level(logging.WARNING, logger="forgedl.database"):
+            database.list_downloads()
+            assert database.get_download(2).downloaded_bytes == 1024
+            recovered = database.recover_interrupted_downloads()
+            database.list_downloads()
+
+        assert sorted(d.id for d in recovered) == [1, 2, 3]
+        assert len(self._warnings(caplog)) == 1
+
+    def test_the_next_write_puts_the_row_right(self, database: DownloadDatabase) -> None:
+        database.update_download(database.get_download(2))
+
+        row = database.connection.execute(
+            "SELECT downloaded_bytes, total_bytes FROM downloads WHERE id = 2"
+        ).fetchone()
+        assert (row["downloaded_bytes"], row["total_bytes"]) == (1024, 1024)

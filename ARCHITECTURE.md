@@ -354,15 +354,20 @@ destination file at once, on the service's loop:
 
 1. the file exists, can be read and is not empty;
 2. its SHA-256 (read 8 KiB at a time);
-3. when an expected SHA-256 is given (and recorded), that it matches.
+3. when the download's `total_bytes` is known, that the file is not larger: a larger
+   one fails with `size_mismatch` in the answer (the CLI then exits 1), and its size
+   is not written as the download's `downloaded_bytes`, which never exceeds
+   `total_bytes` (#35);
+4. when an expected SHA-256 is given (and recorded), that it matches.
 
 A file that passes makes the download verified, with its size, SHA-256 and time; one
 that fails makes it failed, with `verification_error`, and keeps its original `error`.
-Either is published (`verified` or `error`). Without an expected SHA-256 the size is
-not compared with the download's, so a truncated file passes (#36).
+Either is published (`verified` or `error`). A smaller file is not caught, so a
+truncated file passes (#36).
 
 `BULK_VERIFY_DOWNLOADS` checks every completed, verified, failed and cancelled
-download's file the same way, and reports one result for each, and a summary.
+download's file the same way, without step 3, and reports one result for each, and a
+summary.
 
 ### 6.5 The database's locks
 
@@ -718,6 +723,11 @@ CREATE TABLE chunks (
   of its chunks that was, is marked paused (`recover_interrupted_downloads`). Nothing
   resumes it until a `resume`.
 - `find_resumable_download` and `compact` exist, but nothing calls them yet.
+- A row with more `downloaded_bytes` than its `total_bytes` breaks the model's rule,
+  and loading it as it is would fail every read that meets it. It is read with
+  `downloaded_bytes` capped at `total_bytes`, and a warning is logged once for it;
+  its next write stores the capped value. So one such row blocks no other in a list,
+  the stream's snapshot or a flush (#35).
 
 ### 10.2 The chunk files
 
