@@ -313,6 +313,71 @@ The TUI package provides a terminal-based interface for monitoring and managing 
 4. Service remains authoritative; TUI is a view layer
 5. All TUI screens inherit from `textual.screen.Screen` for proper integration with `push_screen()`
 
+## 9.2 Service IPC (`src/forgedl/service/`)
+
+The background service listens on one Unix socket in the runtime directory, the
+IPC socket (`forgedl.sock`). It carries requests and their replies, and, to a
+connection that subscribes, the service's event stream.
+
+- **`framing.py`** - the one frame format of the socket: a 4-byte big-endian
+  payload length, a 4-byte little-endian message type, then a JSON payload. It
+  encodes frames and reads them whole (read-exact with a timeout), for the IPC
+  server and client and the event stream. A frame cut short is an error that
+  ends the connection, never a reader left out of step.
+- **`ipc.py`** - the message types (REQUEST=1, RESPONSE=2, EVENT=3), `IPCProtocol`
+  and the asyncio `IPCServer`. A connection that has not subscribed is closed
+  after 5 s without a request; a subscribed one stays open while the client
+  keeps it.
+- **`events.py`** - the event stream's typed events, defined once and used by
+  the service's encoder and every client's decoder (the stream's version is
+  `STREAM_VERSION`, one integer raised only by a breaking change). Each event is
+  one EVENT frame: `{"v": 1, "seq": N, "type": ..., "data": ...}`. The types:
+  - `snapshot`: every download with its chunks; the first thing a subscriber
+    gets;
+  - `added`, `paused`, `resumed` (a resume or a retry), `completed`, `error`,
+    `cancelled`, `verified`: the download's whole record after the change;
+  - `progress`: a running download's bytes, `progress` (a percentage), speed
+    and status;
+  - `chunk_progress`: one chunk of a running download;
+  - `removed`: the ids of downloads whose records were deleted (`flush`).
+
+  `EventDecoder` skips what it cannot read (an unknown type, another version, a
+  malformed body) and logs each kind once; it never raises. `StreamState`
+  folds a subscriber's events into its downloads and checks the numbers: a
+  skipped `seq` means an event was lost, so the client stops applying events
+  and subscribes again for a fresh snapshot.
+- **`stream.py`** - `EventStream`, the service's side: a client sends
+  `SUBSCRIBE` and gets a snapshot, then every event the service publishes,
+  numbered per connection. Each subscriber has a bounded queue and its own
+  writer task, so one that does not read holds up no one; when its queue is
+  full an event is dropped but its number is used, and the client sees the gap.
+  Subscribing again on the same connection empties the queue and sends a fresh
+  snapshot first.
+- **`client.py`** - `IPCClient`, the one client of the IPC socket. One reader
+  thread reads every frame: a reply goes to the request with its `id`, an event to
+  a queue (`read_event`). Requests may come from several threads; when the service
+  closes the connection, waiting requests fail at once. Its users:
+  - the interactive app (`interactive/app.py`, `interactive/producer.py`);
+  - `download --watch` (`cli.WatchProgressHandler`);
+  - `ServiceLifecycle.send_ipc_request` and `send_shutdown`, which every CLI
+    command that talks to the service goes through.
+
+  `client.py` is also the one place a client opens a Unix socket
+  (`open_unix_socket`, and `socket_accepts` for the lifecycle's is-it-running
+  check).
+- **`telemetry.py`** - `TelemetryCollector`, the live numbers of the running
+  downloads from the progress callbacks. It feeds the stream: the service builds
+  its `progress` and `chunk_progress` events from it and lays it over the
+  database's records in a snapshot.
+
+The interactive app (`src/forgedl/interactive/`) is what `forgedl` opens with no
+arguments; the Textual `tui/` package of 9.1 was retired before it. Its
+`ServiceProducer` holds one subscription: it publishes each change to the app's
+state, asks for a fresh snapshot after a gap, and when the service goes it
+shows the app disconnected and reconnects with a backoff that doubles from
+0.25 s up to 5 s, rebuilding the list from the new snapshot. `download --watch`
+(`cli.WatchProgressHandler`) reads the same stream.
+
 ## 10. Testing Architecture
 
 ### Test Infrastructure
@@ -466,10 +531,11 @@ Service detection uses multiple methods:
 
 Once the service is confirmed running:
 
-1. The TUI client connects via IPC
-2. INITIAL_SYNC event establishes baseline state
+1. The app's client connects via IPC and subscribes to the event stream (9.2)
+2. The stream's snapshot establishes the baseline state
 3. The download list screen displays current downloads
-4. Live updates continue via IPC events
+4. Live updates continue via the stream's events; when the service goes, the app
+   shows it is disconnected and reconnects with a capped backoff
 
 ### 15.4 TUI Exit vs Service Shutdown
 
@@ -500,18 +566,17 @@ Process ownership rules ensure safety:
 
 ### 15.7 Socket Paths
 
-`ServiceLifecycle` resolves both socket paths, the IPC socket (`forgedl.sock`) and the
-telemetry socket (`forgedl-telemetry.sock`), so the service and every client (CLI,
-dashboard, interactive app) agree on them:
+`ServiceLifecycle` resolves the IPC socket's path (`resolve_socket_path`), so the
+service and every client (CLI, `download --watch`, interactive app) agree on it:
 
-1. They are in the runtime folder (`$XDG_RUNTIME_DIR`, or `~/.cache/forgedl`) when their
-   paths fit the Unix limit: `sun_path` holds 108 bytes on Linux (104 on macOS and the
-   BSDs), the terminating NUL byte included.
-2. When either would not fit, both go to a short fallback folder, `forgedl-<uid>` under
-   `/tmp` (under `$TMPDIR` if `/tmp` cannot be used), as `<hash>.sock` and
-   `<hash>-telemetry.sock`, where `<hash>` is taken from the runtime folder's real path.
-   The folder is created 0700; an existing one must be a real folder (not a link) owned
-   by the user, and is made 0700 if its mode is anything else.
+1. It is in the runtime folder (`$XDG_RUNTIME_DIR`, or `~/.cache/forgedl`), as
+   `forgedl.sock`, when its path fits the Unix limit: `sun_path` holds 108 bytes on
+   Linux (104 on macOS and the BSDs), the terminating NUL byte included.
+2. When it would not fit, it goes to a short fallback folder, `forgedl-<uid>` under
+   `/tmp` (under `$TMPDIR` if `/tmp` cannot be used), as `<hash>.sock`, where `<hash>`
+   is taken from the runtime folder's real path. The folder is created 0700; an
+   existing one must be a real folder (not a link) owned by the user, and is made 0700
+   if its mode is anything else.
 3. When no fallback folder can be used, `socket_path_error` names the path, its length,
    the limit and why each folder was refused. The launcher reports it without starting a
    service, and the service exits with it.
@@ -521,8 +586,8 @@ The lock, pid and log files stay in the runtime folder.
 ### 15.8 Start Errors
 
 The service writes its log, `service.log` in the runtime folder, a line at a time. A start
-that fails prints `[Service] Error: <cause>`, stops the download service's background
-task, removes its socket and pid files and exits with code 1. The launcher
+that fails prints `[Service] Error: <cause>`, removes its socket and pid files and exits
+with code 1. The launcher
 (`start_detached_service`) reads what this start wrote to the log when the service exits
 or does not answer in time, and returns that cause in its error, which
 `forgedl service start` prints.

@@ -625,10 +625,10 @@ class TestServiceStatus:
 class TestIpcEventHandling:
     """Tests for IPC event handling during request/response."""
 
-    def test_send_ipc_request_discards_initial_sync_event(
+    def test_send_ipc_request_survives_the_protocol(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Verify that INITIAL_SYNC events arriving before request are discarded."""
+        """A status request does not fail on the protocol."""
 
         import forgedl.service.lifecycle as lifecycle_module
 
@@ -640,9 +640,6 @@ class TestIpcEventHandling:
 
             def get_socket_path(self):
                 return self.socket_path
-
-        # We need to test the actual send_ipc_request behavior
-        # This test verifies the fix handles INITIAL_SYNC events
 
         mock = MockLifecycle()
         monkeypatch.setattr(lifecycle_module, "ServiceLifecycle", lambda: mock)
@@ -711,47 +708,115 @@ class TestWatchProgressHandler:
         assert handler.error_downloads == set()
         assert handler._running is False
 
-    def test_watch_handler_event_tracking(self) -> None:
-        """Verify WatchProgressHandler tracks completion events."""
-        import asyncio
+    @staticmethod
+    def _stream(*events) -> list[dict]:
+        """A snapshot of download 1 (and 2), then ``events``, as the service
+        sends them."""
+        from forgedl.service.events import (
+            DownloadState,
+            EventType,
+            Snapshot,
+            StreamEvent,
+        )
+
+        first = DownloadState(1, "http://127.0.0.1:9/a", "/d/a.bin", "downloading",
+                              total_bytes=100)
+        second = DownloadState(2, "http://127.0.0.1:9/b", "/d/b.bin", "downloading",
+                               total_bytes=100)
+        messages = [StreamEvent(EventType.SNAPSHOT, 1, Snapshot((first, second))).to_wire()]
+        for seq, (event_type, body) in enumerate(events, start=2):
+            messages.append(StreamEvent(event_type, seq, body).to_wire())
+        return messages
+
+    def test_watch_handler_progress_and_completion(self) -> None:
+        """Progress moves the bar; ``completed`` finishes it."""
+        from dataclasses import replace
         from pathlib import Path
 
         from forgedl.cli import WatchProgressHandler
+        from forgedl.service.events import DownloadChanged, EventType, Progress
 
-        console = Console()
-        handler = WatchProgressHandler(console, Path("/tmp/test.socket"))
-        handler._running = True
+        handler = WatchProgressHandler(Console(quiet=True), Path("/tmp/test.socket"))
+        messages = self._stream(
+            (EventType.PROGRESS, Progress(1, 40, 100, 40.0, 5.0, "downloading")),
+        )
+        for message in messages:
+            handler.handle_message(message, {1})
+        task = handler.progress.tasks[0]
+        assert task.completed == 40
+        assert task.total == 100
 
-        # Simulate a DOWNLOAD_COMPLETE event (without prior task)
-        event_data = {
-            "event": "DOWNLOAD_COMPLETE",
-            "data": {"download_id": 1}
+        from forgedl.service.events import StreamState
+
+        done = StreamState()
+        for message in messages:
+            done.receive(message)
+        record = replace(done.downloads[1], status="completed", downloaded_bytes=100)
+        completed = {
+            "v": 1, "seq": 3, "type": EventType.COMPLETED.value,
+            "data": DownloadChanged(record).to_wire(),
         }
-
-        asyncio.run(handler._handle_event(event_data, None))
-
-        assert 1 in handler.completed_downloads
+        handler.handle_message(completed, {1})
+        assert handler.completed_downloads == {1}
+        assert task.completed == 100
+        assert 2 not in handler.download_tasks  # not watched
 
     def test_watch_handler_error_tracking(self) -> None:
-        """Verify WatchProgressHandler tracks error events."""
-        import asyncio
+        """``error`` ends the bar as failed, with the error's text."""
         from pathlib import Path
 
         from forgedl.cli import WatchProgressHandler
+        from forgedl.service.events import (
+            DownloadChanged,
+            DownloadState,
+            EventType,
+        )
 
-        console = Console()
-        handler = WatchProgressHandler(console, Path("/tmp/test.socket"))
-        handler._running = True
+        handler = WatchProgressHandler(Console(quiet=True), Path("/tmp/test.socket"))
+        failed = DownloadState(2, "http://127.0.0.1:9/b", "/d/b.bin", "failed",
+                               error="Connection failed")
+        for message in self._stream((EventType.ERROR, DownloadChanged(failed))):
+            handler.handle_message(message, None)
 
-        # Simulate a DOWNLOAD_ERROR event (without prior task)
-        event_data = {
-            "event": "DOWNLOAD_ERROR",
-            "data": {"download_id": 2, "error": "Connection failed"}
-        }
+        assert handler.error_downloads == {2}
+        task = handler.progress.tasks[handler.download_tasks[2]]
+        assert "Connection failed" in task.description
 
-        asyncio.run(handler._handle_event(event_data, None))
+    def test_watch_handler_removed_download_ends(self) -> None:
+        """A watched download whose record is removed is not waited for."""
+        from pathlib import Path
 
-        assert 2 in handler.error_downloads
+        from forgedl.cli import WatchProgressHandler
+        from forgedl.service.events import EventType, Removed
+
+        handler = WatchProgressHandler(Console(quiet=True), Path("/tmp/test.socket"))
+        for message in self._stream((EventType.REMOVED, Removed((1,)))):
+            handler.handle_message(message, {1})
+        assert handler.error_downloads == {1}
+
+    def test_watch_handler_resubscribes_after_a_gap(self) -> None:
+        """A skipped sequence number asks the service for a fresh snapshot."""
+        from pathlib import Path
+
+        from forgedl.cli import WatchProgressHandler
+        from forgedl.service.events import EventType, Progress
+
+        class Client:
+            subscribes = 0
+
+            def subscribe(self, timeout=5.0):
+                Client.subscribes += 1
+
+        handler = WatchProgressHandler(Console(quiet=True), Path("/tmp/test.socket"))
+        handler._socket = Client()
+        snapshot, progress = self._stream(
+            (EventType.PROGRESS, Progress(1, 40, 100, 40.0, 5.0, "downloading")),
+        )
+        handler.handle_message(snapshot, {1})
+        handler.handle_message(progress | {"seq": 5}, {1})  # 2 to 4 were lost
+        assert Client.subscribes == 1
+        assert handler.download_info[1]["downloaded_bytes"] == 0
+        handler._socket = None
 
     def test_watch_handler_stop_is_idempotent(self) -> None:
         """Verify WatchProgressHandler.stop() can be called multiple times safely."""

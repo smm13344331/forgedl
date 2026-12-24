@@ -1,10 +1,10 @@
 """Socket paths for a long runtime folder, and a failed start's cause (#14).
 
 A Unix socket path must be shorter than UNIX_SOCKET_PATH_LIMIT bytes (108 on
-Linux). When the runtime folder's path is too long for its sockets, the service
-and every client use the same short fallback folder; when no fallback can be
-used, a start fails naming the path and the limit. A start that fails reports
-the service's own error from its log.
+Linux). When the runtime folder's path is too long for the service's socket,
+the service and every client use the same short fallback folder; when no
+fallback can be used, a start fails naming the path and the limit. A start that
+fails reports the service's own error from its log.
 """
 
 import os
@@ -23,6 +23,7 @@ from typer.testing import CliRunner
 
 import forgedl.cli as cli
 from forgedl.service import lifecycle as lifecycle_module
+from forgedl.service.client import IPCClient
 from forgedl.service.lifecycle import (
     UNIX_SOCKET_PATH_LIMIT,
     ServiceLifecycle,
@@ -30,7 +31,6 @@ from forgedl.service.lifecycle import (
     read_start_error,
     socket_path_fits,
 )
-from forgedl.service.telemetry import TelemetryClient
 
 from .conftest import is_running, marked_services, stop_services
 
@@ -38,10 +38,12 @@ START_TIMEOUT = 15.0
 
 
 def long_runtime_dir(parent: Path, length: int = 150, fill: str = "x") -> Path:
-    """Return a runtime folder under parent whose path is length characters."""
+    """Return a runtime folder under parent whose path is length characters.
+
+    Under a parent that is already too long for that, the path is longer.
+    """
     base = str(parent / "runtime-")
-    assert len(base) < length, f"the temporary folder is too long: {parent}"
-    return Path(base + fill * (length - len(base)))
+    return Path(base + fill * max(length - len(base), 3))
 
 
 def wait_for(condition, timeout: float = 10.0) -> bool:
@@ -68,39 +70,42 @@ def short_base():
 
 
 class TestSocketPathResolution:
-    """Where the sockets go for a short and for a long runtime folder."""
+    """Where the socket goes for a short and for a long runtime folder."""
 
-    def test_long_runtime_dir_moves_sockets_to_private_fallback(
+    def test_short_runtime_dir_keeps_the_socket(self, short_base: Path) -> None:
+        lifecycle = ServiceLifecycle(str(short_base / "rt"))
+
+        assert lifecycle.socket_path_error is None
+        assert lifecycle.get_socket_path() == short_base / "rt" / "forgedl.sock"
+
+    def test_long_runtime_dir_moves_the_socket_to_private_fallback(
         self, tmp_path: Path
     ) -> None:
         runtime_dir = long_runtime_dir(tmp_path)
-        assert len(str(runtime_dir)) == 150
+        assert len(str(runtime_dir)) == max(150, len(str(tmp_path)) + 12)
         assert not socket_path_fits(runtime_dir / "forgedl.sock")
 
         lifecycle = ServiceLifecycle(str(runtime_dir))
 
         assert lifecycle.socket_path_error is None
         socket_path = lifecycle.get_socket_path()
-        telemetry_path = lifecycle.get_telemetry_socket_path()
         assert socket_path_fits(socket_path)
-        assert socket_path_fits(telemetry_path)
         folder = socket_path.parent
-        assert telemetry_path.parent == folder
         assert folder.name == f"forgedl-{os.getuid()}"
         info = os.lstat(folder)
         assert stat.S_ISDIR(info.st_mode)
         assert info.st_uid == os.getuid()
         assert stat.S_IMODE(info.st_mode) == 0o700
-        # Only the sockets move: the lock and pid files stay in the runtime folder.
+        # Only the socket moves: the lock and pid files stay in the runtime folder.
         assert lifecycle.get_lock_path().parent == runtime_dir
         assert lifecycle.get_pid_path().parent == runtime_dir
 
-    def test_every_client_of_a_runtime_dir_finds_the_same_sockets(
+    def test_every_client_of_a_runtime_dir_finds_the_same_socket(
         self, tmp_path: Path
     ) -> None:
         runtime_dir = long_runtime_dir(tmp_path)
         runtime_dir.mkdir()
-        # The same folder named through a link resolves to the same sockets.
+        # The same folder named through a link resolves to the same socket.
         (tmp_path / "link").symlink_to(tmp_path)
         through_link = tmp_path / "link" / runtime_dir.name
 
@@ -110,9 +115,6 @@ class TestSocketPathResolution:
         other = ServiceLifecycle(str(long_runtime_dir(tmp_path, fill="y")))
 
         assert client.get_socket_path() == service.get_socket_path()
-        assert (
-            client.get_telemetry_socket_path() == service.get_telemetry_socket_path()
-        )
         assert linked_client.get_socket_path() == service.get_socket_path()
         assert other.get_socket_path() != service.get_socket_path()
         assert other.get_socket_path().parent == service.get_socket_path().parent
@@ -286,11 +288,13 @@ class TestLongRuntimeDirService:
             assert ok, request_error
             assert response["running"] is True
 
-            telemetry = TelemetryClient(client.get_telemetry_socket_path())
-            try:
-                assert wait_for(lambda: telemetry.connect(timeout=2.0))
-            finally:
-                telemetry.disconnect()
+            # A subscriber (the dashboard, the interactive app) gets the
+            # service's event stream through the same socket.
+            with IPCClient(client.get_socket_path()) as subscriber:
+                assert subscriber.connect(timeout=5.0)
+                assert subscriber.subscribe(timeout=5.0) is None
+                snapshot = subscriber.read_event(timeout=5.0)
+                assert snapshot is not None and snapshot["type"] == "snapshot"
         finally:
             lifecycle.send_shutdown()
 
@@ -348,7 +352,7 @@ class TestStartFailure:
         self, tmp_path: Path, stop_test_services: str
     ) -> None:
         # A folder where the socket goes: the service initializes, then fails to
-        # bind. Its download service's task used to keep the process spinning.
+        # bind, and must still exit, with code 1.
         lifecycle = ServiceLifecycle(str(tmp_path / "rt"))
         socket_path = lifecycle.get_socket_path()
         socket_path.mkdir(parents=True)

@@ -66,14 +66,64 @@
 - Tests: a local fake server that gzips unless asked for identity, and one that
   gzips even when asked (as a proxy may), in `tests/test_downloader.py`
 
-### ✅ COMPLETED - Long Runtime Paths and Service Start Errors
-- When a socket path in the runtime folder would pass the Unix limit (108 bytes on
-  Linux), the service and every client use the same short path in a private 0700
-  folder, `/tmp/forgedl-<uid>`; if none can be used, the start fails naming the path
-  and the limit
-- A service whose start fails stops its background task and exits with code 1
-  (it used to spin and never exit), and `forgedl service start` prints the service's
-  own error from its log instead of only "failed to start within timeout"
+### ✅ COMPLETED - Legacy Dashboard Removed, One IPC Client (#3)
+- `src/forgedl/dashboard.py` (the Rich Live dashboard that `forgedl` no longer
+  started) and `tests/test_dashboard.py` are deleted. `forgedl` with no
+  arguments opens the interactive app (`src/forgedl/interactive/`)
+- One client for the service's IPC socket, `forgedl.service.client.IPCClient`:
+  requests matched to their replies by id, and pushed events in a queue, read
+  by one reader thread. The interactive app, `download --watch`
+  (`WatchProgressHandler`) and `ServiceLifecycle.send_ipc_request` /
+  `send_shutdown` (every CLI command that talks to the service) use it; none
+  of them opens a socket of its own
+- The frame code (length prefix, read-exact with a timeout) is in one module,
+  `forgedl.service.framing`, used by the IPC server and client and by the
+  telemetry server and client. A frame cut short no longer leaves a reader out
+  of step, and a service that closes the connection fails a waiting request at
+  once instead of after its timeout
+- `download --watch` stops, saying so, when the service closes its connection
+  (it used to spin with frozen progress bars until Ctrl+C)
+- Tests: `tests/test_ipc_client.py` (connect, a request and its reply, pushed
+  events, a timeout, a disconnect, the frame code, and the client's users)
+
+### ✅ COMPLETED - One Typed, Versioned Event Stream (#4)
+- The interactive app read the service three ways at once: events pushed on
+  the IPC socket, a telemetry snapshot every second on a second socket
+  (`forgedl-telemetry.sock`), and a `LIST_DOWNLOADS` request every 2 s. It now
+  reads one stream on the IPC socket: on `SUBSCRIBE`, a snapshot of every
+  download with its chunks, then one typed event per change (`added`,
+  `progress`, `paused`, `resumed`, `completed`, `error`, `cancelled`,
+  `verified`, `removed`, `chunk_progress`), each with the stream's version and
+  a sequence number
+- The event types are defined once (`forgedl.service.events`) and used by the
+  service's encoder and the clients' decoder; an unknown type or another
+  version is logged once and skipped (in the app, the warning shows in its
+  output area)
+- The telemetry socket (`TelemetryServer`, `TelemetryClient`) and the 2 s poll
+  are gone; `TelemetryCollector` feeds the stream. The connect-time
+  `INITIAL_SYNC`, the lifecycle queue, the reconciliation log and the
+  per-writer versions it needed are gone too
+- Fixed in the app: pushed progress now moves the bar (the service sent
+  `percentage` and the app read `progress`); the list empties when its last
+  download is removed or flushed (the poll published only a non-empty list);
+  the app shows `DISCONNECTED` when the service goes and reconnects with a
+  capped backoff, rebuilding from the new snapshot; a gap in the sequence
+  numbers asks for a fresh snapshot
+- `download --watch` reads the same stream
+- Tests: `tests/test_event_stream.py` (the event types, the decoder, the
+  stream's state and gaps, the service's subscribers and queues, the app's
+  producer), `tests/test_telemetry_e2e.py` (the stream end to end on a real
+  transfer, `--watch`, and the app across a service restart) and a PTY test of
+  the dashboard across a service restart
+
+### ✅ COMPLETED - Long Runtime Paths and Service Start Errors (#14)
+- When the socket path in the runtime folder would pass the Unix limit (108 bytes
+  on Linux), the service and every client use the same short path in a private
+  0700 folder, `/tmp/forgedl-<uid>`; if none can be used, the start fails naming
+  the path and the limit
+- A service whose start fails exits with code 1 and removes its socket and pid
+  files, and `forgedl service start` prints the service's own error from its log
+  instead of only "failed to start within timeout"
 - Tests stop every service they start, also when the start fails, and the run fails if
   one outlives it (`tests/conftest.py`); the socket tests no longer need a short
   `--basetemp`, so CI runs in the runner's own temporary folder
@@ -609,7 +659,8 @@ fixture (`tests/conftest.py`) that redirects `XDG_DATA_HOME`.
 - `src/forgedl/cli.py`:
   - Added `WatchProgressHandler` class
   - Added `--watch` flag to download command
-  - Added imports for `socket`, `struct`, `json`
+  - Added imports for `socket`, `struct`, `json` (gone since #3: the handler
+    reads events through `forgedl.service.client.IPCClient`)
 
 ### Parallel Download Progress Tracking Fix
 
@@ -719,7 +770,13 @@ tuned for terminal rendering; extremely fast local transfers may still emit
 fewer events than that (that is correct — nothing to report faster than
 reality).
 
-## CLI Dashboard Implementation (COMPLETED - December 2026)
+## CLI Dashboard Implementation (REMOVED in #3)
+
+This section is history. The Rich Live dashboard it describes
+(`src/forgedl/dashboard.py`, `tests/test_dashboard.py`) was replaced by the
+interactive app (`src/forgedl/interactive/`) and deleted in #3; its
+`AsyncIPCClient` became `forgedl.service.client.IPCClient`. See "Legacy
+Dashboard Removed, One IPC Client (#3)" above.
 
 ### Summary
 

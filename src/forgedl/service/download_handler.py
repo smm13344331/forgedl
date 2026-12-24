@@ -17,7 +17,6 @@ import asyncio
 import hashlib
 import os
 import time
-from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
 from typing import TypeVar
@@ -28,45 +27,36 @@ from ..database import DownloadDatabase
 from ..downloader import DownloadManager
 from ..models import Download, DownloadConfig, DownloadStatus
 from ..progress import ChunkProgress, DownloadProgress, ProgressCallbacks
-from .ipc import IPCServer
+from .events import ChunkProgress as ChunkProgressEvent
+from .events import (
+    ChunkState,
+    DownloadChanged,
+    DownloadState,
+    EventType,
+    Progress,
+    Removed,
+    Snapshot,
+)
 from .lifecycle import ServiceLifecycle
-from .telemetry import TelemetryCollector, TelemetryServer
+from .stream import EventStream
+from .telemetry import ChunkTelemetry, TelemetryCollector
 
 T = TypeVar("T")
 
-# Event type constants
-EVENT_DOWNLOAD_PROGRESS = "DOWNLOAD_PROGRESS"
-EVENT_DOWNLOAD_COMPLETE = "DOWNLOAD_COMPLETE"
-EVENT_DOWNLOAD_ERROR = "DOWNLOAD_ERROR"
-EVENT_DOWNLOAD_PAUSED = "DOWNLOAD_PAUSED"
-
-# Critical lifecycle events that must never be dropped
-CRITICAL_EVENTS = {
-    EVENT_DOWNLOAD_COMPLETE,
-    EVENT_DOWNLOAD_ERROR,
-    EVENT_DOWNLOAD_PAUSED,
+# The stream event each final status of a verification is told with.
+_STATUS_EVENTS = {
+    DownloadStatus.VERIFIED: EventType.VERIFIED,
+    DownloadStatus.COMPLETED: EventType.COMPLETED,
+    DownloadStatus.FAILED: EventType.ERROR,
 }
 
 
 class DownloadService:
-    """Main service class integrating DownloadManager with IPC."""
+    """Main service class integrating DownloadManager with IPC.
 
-    # Maximum queue size for event broadcasting (bounded to prevent memory issues)
-    EVENT_QUEUE_MAX_SIZE = 500
-    
-    # Maximum queue size for lifecycle events (critical events: COMPLETE, ERROR, PAUSED)
-    LIFECYCLE_QUEUE_MAX_SIZE = 10
-
-    # Maximum number of progress events to coalesce per download
-    MAX_COALESCED_EVENTS = 10
-
-    # Bound on the reconciliation event log. Entries are evicted oldest-first
-    # so a single download cannot grow the log without bound.
-    MAX_EVENT_LOG_SIZE = 1000
-
-    # How long a lifecycle put may block before we give up and reconcile
-    # already-connected clients instead of stalling the download thread.
-    LIFECYCLE_PUT_TIMEOUT = 5.0
+    Every change to a download is published on :attr:`stream`, the service's
+    event stream, as a typed event (:mod:`forgedl.service.events`).
+    """
 
     def __init__(self, lifecycle: ServiceLifecycle, config_dir: Path | None = None):
         """Initialize the download service."""
@@ -83,29 +73,11 @@ class DownloadService:
         # Active download tasks
         self.download_tasks: dict[int, asyncio.Task] = {}
 
-        # IPC server reference for broadcasting
-        self._ipc_server: IPCServer | None = None
+        # Live numbers of the running downloads, from the progress callbacks.
+        self._telemetry_collector = TelemetryCollector()
 
-        # Telemetry server for dedicated real-time telemetry (separate from IPC)
-        self._telemetry_collector: TelemetryCollector | None = None
-        self._telemetry_server: TelemetryServer | None = None
-
-        # Bounded event queue for broadcasting
-        self._event_queue: asyncio.Queue[dict] = None
-        # Separate bounded queue for lifecycle events (COMPLETE, ERROR, PAUSED)
-        self._lifecycle_queue: asyncio.Queue[dict] = None
-        self._broadcast_task: asyncio.Task | None = None
-
-        # Store last progress state per download for reconnection sync
-        self._download_states: dict[int, dict] = {}
-
-        # Track downloads with lifecycle events for recovery
-        # OrderedDict lets us evict oldest entries so the log stays bounded.
-        # Stores {download_id: {event, [error], timestamp}}
-        self._event_log: OrderedDict[int, dict] = OrderedDict()
-
-        # Timestamp of last snapshot update for consistency
-        self._snapshot_timestamp: float = 0.0
+        # The event stream: a snapshot, then every change, to each subscriber.
+        self.stream = EventStream(self.stream_snapshot)
 
         # Configuration
         self.config: DownloadConfig | None = None
@@ -120,11 +92,6 @@ class DownloadService:
         It acquires the exclusive database coordination lock before recovery
         to ensure no other process (like CLI flush) is modifying the database.
         """
-        # Create bounded event queue
-        self._event_queue = asyncio.Queue(maxsize=self.EVENT_QUEUE_MAX_SIZE)
-        # Create separate bounded lifecycle event queue (smaller size, critical events)
-        self._lifecycle_queue = asyncio.Queue(maxsize=self.LIFECYCLE_QUEUE_MAX_SIZE)
-
         # Connect to the canonical application database. The service must use
         # exactly the same database path the CLI resolves (via
         # `cli.get_database_path`) so that restarts preserve access to every
@@ -165,12 +132,6 @@ class DownloadService:
             # produces per-chunk telemetry. This must run after the config is
             # loaded so the service respects the operator's setting.
             self._configure_download_manager()
-
-            # Initialize telemetry collector for live updates
-            self._telemetry_collector = TelemetryCollector()
-
-            # Start event broadcaster task
-            self._broadcast_task = asyncio.create_task(self._broadcast_events())
         finally:
             # Release exclusive lock after recovery and initialization
             # Normal operations will use the database directly with WAL mode
@@ -196,249 +157,167 @@ class DownloadService:
         )
         self.download_manager.set_max_concurrent_chunks(max_chunks)
 
-    async def _broadcast_events(self) -> None:
-        """Background task to broadcast events from both queues.
-
-        Priority:
-        1. Life events (COMPLETE, ERROR, PAUSED) - critical, must not be dropped
-        2. Progress events - can be dropped if queue full
-        """
-        while self.running:
-            try:
-                # Check lifecycle queue first (priority)
-                if not self._lifecycle_queue.empty():
-                    event = await self._lifecycle_queue.get()
-                    if self._ipc_server and event:
-                        try:
-                            await self._ipc_server.broadcast_event(event)
-                        except Exception:
-                            pass
-                    self._lifecycle_queue.task_done()
-                    continue
-
-                # Then check progress queue
-                event = await asyncio.wait_for(
-                    self._event_queue.get(),
-                    timeout=0.1
-                )
-                if self._ipc_server and event:
-                    try:
-                        await self._ipc_server.broadcast_event(event)
-                    except Exception:
-                        pass
-                self._event_queue.task_done()
-            except asyncio.CancelledError:
-                break
-            except asyncio.TimeoutError:
-                # No progress event available, loop back to check lifecycle queue
-                pass
-            except Exception:
-                pass
-
     def _create_progress_callbacks(self) -> ProgressCallbacks:
-        """Create progress callbacks for broadcasting events."""
+        """The download manager's progress callbacks: each publishes an event.
+
+        The download manager runs on the service's event loop, so these run
+        there too, in the order the downloads report.
+        """
         return ProgressCallbacks(
-            on_download_progress=self._enqueue_progress,
-            on_download_complete=self._enqueue_complete,
-            on_download_error=self._enqueue_error,
-            on_chunk_progress=self._enqueue_chunk_progress,
+            on_download_progress=self._on_progress,
+            on_download_complete=self._on_complete,
+            on_download_error=self._on_error,
+            on_chunk_progress=self._on_chunk_progress,
         )
 
-    def set_ipc_server(self, ipc_server: IPCServer) -> None:
-        """Set the IPC server reference for broadcasting events."""
-        self._ipc_server = ipc_server
+    # -- the event stream ----------------------------------------------------
+    def stream_snapshot(self) -> Snapshot:
+        """The ``snapshot`` a subscriber gets first: every download with its
+        chunks, a running one's with its live numbers."""
+        if self.database is None:
+            return Snapshot()
+        downloads = self.database.list_downloads()
+        return Snapshot(tuple(self._download_state(d) for d in downloads))
 
-    def _enqueue_progress(self, progress: DownloadProgress) -> None:
-        """Enqueue progress event for broadcasting (sync callback)."""
-        loop = asyncio.get_running_loop()
-        event = {
-            "event": EVENT_DOWNLOAD_PROGRESS,
-            "data": {
-                "download_id": progress.download_id,
-                "filename": progress.filename,
-                "downloaded_bytes": progress.downloaded_bytes,
-                "total_bytes": progress.total_bytes,
-                "status": progress.status,
-                "percentage": progress.percentage,
-                "speed_bytes_per_sec": progress.speed_bytes_per_sec,
-            }
-        }
+    def _download_state(self, download: Download) -> DownloadState:
+        """A download's record for the stream: the database's, with the live
+        numbers of a running download laid over it."""
+        status = download.status.value
+        downloaded_bytes = download.total_downloaded_bytes
+        total_bytes = download.total_bytes
+        progress = download.progress
+        speed = 0.0
+        live_chunks = {}
+        running = download.id in self.download_tasks and download.status in (
+            DownloadStatus.PENDING,
+            DownloadStatus.DOWNLOADING,
+        )
+        if running:
+            live = self._telemetry_collector.get(download.id)
+            if live is not None:
+                downloaded_bytes = live.downloaded_bytes
+                if live.total_bytes is not None:
+                    total_bytes = live.total_bytes
+                progress = live.progress
+                speed = live.speed_bytes_per_sec
+            live_chunks = self._telemetry_collector.chunks(download.id)
 
-        # Update download state for reconnection sync
-        self._download_states[progress.download_id] = {
-            "downloaded_bytes": progress.downloaded_bytes,
-            "total_bytes": progress.total_bytes,
-            "status": progress.status,
-            "percentage": progress.percentage,
-            "filename": progress.filename,
-        }
-
-        # Also update telemetry collector for live streaming
-        if self._telemetry_collector is not None:
-            loop.call_soon_threadsafe(
-                lambda: self._telemetry_collector.update_download(
-                    download_id=progress.download_id,
-                    url=progress.url,
-                    output_path=progress.filename,
-                    status=progress.status,
-                    downloaded_bytes=progress.downloaded_bytes,
-                    total_bytes=progress.total_bytes,
+        chunks = []
+        for chunk in download.chunks:
+            live_chunk = live_chunks.pop(chunk.id, None)
+            if live_chunk is not None:
+                chunks.append(_chunk_state(live_chunk))
+            else:
+                chunks.append(
+                    ChunkState(
+                        id=chunk.id,
+                        start_byte=chunk.start_byte,
+                        end_byte=chunk.end_byte,
+                        downloaded_bytes=chunk.downloaded_bytes,
+                        status=chunk.status.value,
+                        retries=chunk.retries,
+                        error=chunk.error,
+                    )
                 )
-            )
+        # Chunks the download reported before the database held them.
+        chunks.extend(_chunk_state(c) for c in live_chunks.values())
+        chunks.sort(key=lambda c: c.id)
 
-        # Coalesce events - check if we have a recent event for this download
-        def do_put():
-            try:
-                # Drop oldest coalesced event if queue is full
-                if self._event_queue.full():
-                    try:
-                        self._event_queue.get_nowait()
-                        self._event_queue.task_done()
-                    except asyncio.QueueEmpty:
-                        pass
-                self._event_queue.put_nowait(event)
-            except asyncio.QueueFull:
-                pass  # Skip if still full
-
-        loop.call_soon_threadsafe(do_put)
-
-    def _enqueue_complete(self, download_id: int) -> None:
-        """Enqueue completion event (sync callback).
-
-        LIFECYCLE EVENT - state change is authoritative in the database. We
-        update the database first, then try to notify connected clients. If the
-        notification queue saturates, already-connected clients reconcile via
-        the event log instead of the download thread stalling.
-        """
-        self._record_lifecycle(
-            download_id=download_id,
-            event=EVENT_DOWNLOAD_COMPLETE,
-            data={"download_id": download_id},
-            status=DownloadStatus.COMPLETED,
+        return DownloadState(
+            id=download.id,
+            url=download.url,
+            output_path=str(download.output_path),
+            status=status,
+            downloaded_bytes=downloaded_bytes,
+            total_bytes=total_bytes,
+            progress=progress,
+            speed_bytes_per_sec=speed,
+            error=download.error,
+            created_at=float(download.created_at),
+            updated_at=float(download.updated_at),
+            chunks=tuple(chunks),
         )
 
-        # Update telemetry collector
-        if self._telemetry_collector is not None:
-            loop = asyncio.get_running_loop()
-            loop.call_soon_threadsafe(
-                lambda: self._telemetry_collector.complete_download(download_id)
+    def _publish_download(self, event_type: EventType, download_id: int) -> None:
+        """Publish the download's record as it is now in the database."""
+        if self.database is None:
+            return
+        download = self.database.get_download(download_id)
+        if download is not None:
+            self.stream.publish(
+                event_type, DownloadChanged(self._download_state(download))
             )
 
-        loop = asyncio.get_running_loop()
-        loop.call_soon_threadsafe(self._notify_lifecycle, EVENT_DOWNLOAD_COMPLETE, download_id)
+    def _publish_removed(self, download_ids: list[int]) -> None:
+        for download_id in download_ids:
+            self._telemetry_collector.remove_download(download_id)
+        if download_ids:
+            self.stream.publish(EventType.REMOVED, Removed(tuple(download_ids)))
 
-    def _enqueue_error(self, download_id: int, error: str) -> None:
-        """Enqueue error event (sync callback).
-
-        LIFECYCLE EVENT - state change is authoritative in the database.
-        """
-        self._record_lifecycle(
-            download_id=download_id,
-            event=EVENT_DOWNLOAD_ERROR,
-            data={"download_id": download_id, "error": error},
-            status=DownloadStatus.FAILED,
-            extra={"error": error},
+    # -- progress callbacks ----------------------------------------------------
+    def _on_progress(self, progress: DownloadProgress) -> None:
+        """A running download moved: update its telemetry and publish a
+        ``progress`` event built from it."""
+        live = self._telemetry_collector.update_download(
+            download_id=progress.download_id,
+            url=progress.url,
+            output_path=progress.filename,
+            status=progress.status,
+            downloaded_bytes=progress.downloaded_bytes,
+            total_bytes=progress.total_bytes,
+        )
+        self.stream.publish(
+            EventType.PROGRESS,
+            Progress(
+                download_id=live.id,
+                downloaded_bytes=live.downloaded_bytes,
+                total_bytes=live.total_bytes,
+                progress=live.progress,
+                speed_bytes_per_sec=live.speed_bytes_per_sec,
+                status=live.status,
+            ),
         )
 
-        # Update telemetry collector
-        if self._telemetry_collector is not None:
-            loop = asyncio.get_running_loop()
-            loop.call_soon_threadsafe(
-                lambda: self._telemetry_collector.error_download(download_id, error)
-            )
-
-        loop = asyncio.get_running_loop()
-        loop.call_soon_threadsafe(self._notify_lifecycle, EVENT_DOWNLOAD_ERROR, download_id)
-
-    def _enqueue_pause(self, download_id: int) -> None:
-        """Enqueue pause event (sync callback).
-
-        LIFECYCLE EVENT - state change is authoritative in the database.
-        """
-        self._record_lifecycle(
+    def _on_chunk_progress(self, download_id: int, chunk_progress: ChunkProgress) -> None:
+        """A chunk moved: update its telemetry and publish ``chunk_progress``."""
+        chunk = self._telemetry_collector.update_chunk(
             download_id=download_id,
-            event=EVENT_DOWNLOAD_PAUSED,
-            data={"download_id": download_id},
-            status=DownloadStatus.PAUSED,
+            chunk_id=chunk_progress.chunk_id,
+            start_byte=chunk_progress.start_byte,
+            end_byte=chunk_progress.end_byte,
+            downloaded_bytes=chunk_progress.downloaded_bytes,
+            status=chunk_progress.status,
+            retries=chunk_progress.retries,
+            error=chunk_progress.error,
+        )
+        self.stream.publish(
+            EventType.CHUNK_PROGRESS,
+            ChunkProgressEvent(download_id, _chunk_state(chunk)),
         )
 
-        # Update telemetry collector
-        if self._telemetry_collector is not None:
-            loop = asyncio.get_running_loop()
-            loop.call_soon_threadsafe(
-                lambda: self._telemetry_collector.pause_download(download_id)
-            )
+    def _on_complete(self, download_id: int) -> None:
+        """A download finished: record it, then publish ``completed``."""
+        self._record_lifecycle(download_id, DownloadStatus.COMPLETED)
+        self._telemetry_collector.complete_download(download_id)
+        self._publish_download(EventType.COMPLETED, download_id)
 
-        loop = asyncio.get_running_loop()
-        loop.call_soon_threadsafe(self._notify_lifecycle, EVENT_DOWNLOAD_PAUSED, download_id)
-
-    def _enqueue_chunk_progress(self, download_id: int, chunk_progress: ChunkProgress) -> None:
-        """Enqueue chunk progress event for broadcasting."""
-        loop = asyncio.get_running_loop()
-        event = {
-            "event": "CHUNK_PROGRESS",
-            "data": {
-                "download_id": download_id,
-                "chunk_id": chunk_progress.chunk_id,
-                "start_byte": chunk_progress.start_byte,
-                "end_byte": chunk_progress.end_byte,
-                "downloaded_bytes": chunk_progress.downloaded_bytes,
-                "status": chunk_progress.status,
-                "retries": chunk_progress.retries,
-                "error": chunk_progress.error,
-                "percentage": chunk_progress.percentage,
-            }
-        }
-        
-        # Also update telemetry collector for live streaming
-        if self._telemetry_collector is not None:
-            loop.call_soon_threadsafe(
-                lambda: self._telemetry_collector.update_chunk(
-                    download_id=download_id,
-                    chunk_id=chunk_progress.chunk_id,
-                    start_byte=chunk_progress.start_byte,
-                    end_byte=chunk_progress.end_byte,
-                    downloaded_bytes=chunk_progress.downloaded_bytes,
-                    status=chunk_progress.status,
-                    retries=chunk_progress.retries,
-                    error=chunk_progress.error,
-                )
-            )
-        
-        def do_put():
-            try:
-                # Drop oldest coalesced event if queue is full
-                if self._event_queue.full():
-                    try:
-                        self._event_queue.get_nowait()
-                        self._event_queue.task_done()
-                    except asyncio.QueueEmpty:
-                        pass
-                self._event_queue.put_nowait(event)
-            except asyncio.QueueFull:
-                pass
-
-        loop.call_soon_threadsafe(do_put)
+    def _on_error(self, download_id: int, error: str) -> None:
+        """A download failed: record it, then publish ``error``."""
+        self._record_lifecycle(download_id, DownloadStatus.FAILED, error)
+        self._telemetry_collector.error_download(download_id, error)
+        self._publish_download(EventType.ERROR, download_id)
 
     def _record_lifecycle(
         self,
         download_id: int,
-        event: str,
-        data: dict,
         status: DownloadStatus,
-        extra: dict | None = None,
+        error: str | None = None,
     ) -> None:
-        """Authoritatively record a lifecycle state change.
+        """Authoritatively record a lifecycle state change in the database.
 
         This runs on the event loop thread (the progress callbacks are dispatched
-        there). It:
-
-        1. Persists the new status to the database (authoritative state).
-        2. Updates the in-memory last-known state used for snapshot delivery.
-        3. Appends the event to a bounded, ordered reconciliation log.
-
-        The database write happens first so a client can always reconcile from the
-        database even if no live event was delivered.
+        there), before the change's event is published, so a snapshot taken
+        after the event always holds the change.
 
         The write also takes a *shared* database coordination lock (Scope A) so
         it cannot proceed while another process holds the exclusive lock
@@ -449,57 +328,19 @@ class DownloadService:
         deadlock. The lock is released on every path.
         """
         def do_record():
-            downloaded_bytes = 0
-            total_bytes = None
-            
-            if self.database is not None:
-                download = self.database.get_download(download_id)
-                if download is not None:
-                    download.status = status
-                    if download.status == DownloadStatus.FAILED and extra:
-                        download.error = extra.get("error")
-                    elif download.status == DownloadStatus.COMPLETED:
-                        download.error = None
-                    self.database.update_download(download)
-
-                    # Use the persisted values after database update
-                    downloaded_bytes = download.downloaded_bytes
-                    total_bytes = download.total_bytes
-
-            # Refresh the in-memory last-known state (authoritative in-memory copy).
-            # Use the actual downloaded_bytes from the database after it was updated.
-            self._download_states[download_id] = {
-                "downloaded_bytes": downloaded_bytes,
-                "total_bytes": total_bytes,
-                "status": status.value,
-                "percentage": 0.0 if status != DownloadStatus.COMPLETED else 100.0,
-            }
-            if extra:
-                self._download_states[download_id]["error"] = extra.get("error")
-
-            # Persist the authoritative totals into the reconciliation log so the
-            # lifecycle event (COMPLETE/PAUSED/ERROR) carries them. Without this a
-            # client that missed all DOWNLOAD_PROGRESS frames -- e.g. a client
-            # that connected after the download finished -- receives a COMPLETE
-            # event with only ``download_id`` and no byte counts, leaving its
-            # store at zero.
-            log_entry = {"event": event, "timestamp": time.time()}
-            if status == DownloadStatus.COMPLETED:
-                if total_bytes is not None:
-                    log_entry["total_bytes"] = total_bytes
-                if downloaded_bytes:
-                    log_entry["downloaded_bytes"] = downloaded_bytes
-            log_entry.update(extra or {})
-            self._event_log[download_id] = log_entry
-            self._enforce_event_log_bounds()
-            self._snapshot_timestamp = time.time()
+            if self.database is None:
+                return
+            download = self.database.get_download(download_id)
+            if download is None:
+                return
+            download.status = status
+            if status == DownloadStatus.FAILED and error is not None:
+                download.error = error
+            elif status == DownloadStatus.COMPLETED:
+                download.error = None
+            self.database.update_download(download)
 
         self._with_shared_lock(do_record)
-
-    def _enforce_event_log_bounds(self) -> None:
-        """Evict oldest reconciliation-log entries when the limit is exceeded."""
-        while len(self._event_log) > self.MAX_EVENT_LOG_SIZE:
-            self._event_log.popitem(last=False)
 
     def _with_shared_lock(self, func: Callable[[], T]) -> T:
         """Run a normal database operation under a shared coordination lock.
@@ -528,114 +369,6 @@ class DownloadService:
         finally:
             if acquired:
                 self.lifecycle.release_database_lock()
-
-    def _notify_lifecycle(self, event: str, download_id: int) -> None:
-        """Best-effort delivery of a lifecycle event to connected clients.
-
-        Runs on the event loop thread via ``call_soon_threadsafe``. The state
-        change is already authoritative in the database; this only tries to push
-        the live event through the bounded lifecycle queue, which the broadcaster
-        task drains. If the queue saturates we do not stall a download thread;
-        instead we reconcile *already-connected* clients directly (via a fresh
-        INITIAL_SYNC) so they discover the missed transition without waiting for
-        a reconnect or a manual GET_DOWNLOAD.
-        """
-        if self._ipc_server is None:
-            return
-
-        event_data = self._event_log.get(download_id)
-        if event_data is None:
-            return
-
-        event = {
-            "event": event_data["event"],
-            "data": {"download_id": download_id, **{
-                k: v for k, v in event_data.items()
-                if k not in ("event", "timestamp")
-            }},
-        }
-
-        try:
-            self._lifecycle_queue.put_nowait(event)
-            return
-        except asyncio.QueueFull:
-            pass
-
-        # The lifecycle queue is full (a slow client is likely blocking the
-        # broadcaster). Do not block the download thread. Schedule the reconcile
-        # on the event loop so it never starves unrelated clients.
-        loop = asyncio.get_running_loop()
-
-        async def _reconcile() -> None:
-            try:
-                await self._ipc_server.reconcile_connected_clients([download_id])
-            except Exception:
-                pass
-
-        loop.create_task(_reconcile())
-
-    def _reconcile_connected_clients(self, download_ids: list[int]) -> None:
-        """Push missed transitions to currently connected clients.
-
-        Called when a lifecycle event cannot enter the notification queue. Rather
-        than relying on the client to reconnect, we give each connected client a
-        fresh INITIAL_SYNC so it can pick up the authoritative database state.
-        """
-        if self._ipc_server is None:
-            return
-        try:
-            # The IPC server exposes a broadcast-style reconcile; if it does not
-            # support per-client sync, a full INITIAL_SYNC broadcast is the safe
-            # fallback so no connected client shows stale state.
-            reconcile = getattr(self._ipc_server, "reconcile_connected_clients", None)
-            if callable(reconcile):
-                reconcile(download_ids)
-        except Exception:
-            pass
-
-    async def get_snapshot_async(self) -> dict:
-        """Get current state snapshot for reconnection sync (async version).
-
-        This method runs database operations in an executor to avoid
-        blocking the event loop.
-        """
-        if not self.database:
-            return {"downloads": [], "active": {}, "timestamp": 0.0, "dirty_downloads": {}}
-
-        loop = asyncio.get_running_loop()
-
-        def _read_snapshots():
-            downloads = self.database.list_downloads()
-            download_list = [self._download_to_dict(d) for d in downloads]
-            return {
-                "downloads": download_list,
-                "active": dict((did, state) for did, state in self._download_states.items()
-                              if did in self.download_tasks),
-                "timestamp": self._snapshot_timestamp,
-                "dirty_downloads": dict(self._event_log)
-            }
-
-        return await loop.run_in_executor(None, _read_snapshots)
-
-    def get_snapshot(self, client_id: int = 0) -> dict:
-        """Get current state snapshot for reconnection sync.
-
-        This is the synchronous version used by IPC state provider.
-        For async contexts, use get_snapshot_async().
-        """
-        if not self.database:
-            return {"downloads": [], "active": {}, "timestamp": 0.0, "dirty_downloads": {}}
-
-        downloads = self.database.list_downloads()
-        download_list = [self._download_to_dict(d) for d in downloads]
-
-        return {
-            "downloads": download_list,
-            "active": dict((did, state) for did, state in self._download_states.items()
-                          if did in self.download_tasks),
-            "timestamp": self._snapshot_timestamp,
-            "dirty_downloads": dict(self._event_log)
-        }
 
     def health(self, params: dict) -> dict:
         """Handle HEALTH request."""
@@ -756,17 +489,20 @@ class DownloadService:
                 if self.database and download.id in self.download_tasks:
                     download.status = DownloadStatus.PAUSED
                     self.database.update_download(download)
+                    self._publish_download(EventType.PAUSED, download.id)
             except Exception as e:
                 if self.database and download.id in self.download_tasks:
                     download.status = DownloadStatus.FAILED
                     download.error = str(e)
                     self.database.update_download(download)
+                    self._publish_download(EventType.ERROR, download.id)
             finally:
                 if download.id in self.download_tasks:
                     del self.download_tasks[download.id]
 
         task = asyncio.create_task(run_download())
         self.download_tasks[download.id] = task
+        self._publish_download(EventType.ADDED, download.id)
 
         return {
             "download_id": download.id,
@@ -788,6 +524,8 @@ class DownloadService:
             if download:
                 download.status = DownloadStatus.PAUSED
                 self.database.update_download(download)
+                self._telemetry_collector.pause_download(download_id)
+                self._publish_download(EventType.PAUSED, download_id)
 
         return {"status": "paused"}
 
@@ -821,11 +559,13 @@ class DownloadService:
                 if self.database:
                     download.status = DownloadStatus.PAUSED
                     self.database.update_download(download)
+                    self._publish_download(EventType.PAUSED, download.id)
             except Exception as e:
                 if self.database:
                     download.status = DownloadStatus.FAILED
                     download.error = str(e)
                     self.database.update_download(download)
+                    self._publish_download(EventType.ERROR, download.id)
             finally:
                 if download.id in self.download_tasks:
                     del self.download_tasks[download.id]
@@ -835,6 +575,8 @@ class DownloadService:
 
         download.status = DownloadStatus.DOWNLOADING
         self.database.update_download(download)
+        self._telemetry_collector.remove_download(download.id)
+        self._publish_download(EventType.RESUMED, download.id)
 
         return {"status": "resumed"}
 
@@ -854,6 +596,8 @@ class DownloadService:
                 download.status = DownloadStatus.CANCELLED
                 download.error = "Cancelled by user"
                 self.database.update_download(download)
+                self._telemetry_collector.set_status(download_id, "cancelled")
+                self._publish_download(EventType.CANCELLED, download_id)
 
         return {"status": "cancelled"}
 
@@ -907,17 +651,21 @@ class DownloadService:
                 if self.database:
                     download.status = DownloadStatus.PAUSED
                     self.database.update_download(download)
+                    self._publish_download(EventType.PAUSED, download.id)
             except Exception as e:
                 if self.database:
                     download.status = DownloadStatus.FAILED
                     download.error = str(e)
                     self.database.update_download(download)
+                    self._publish_download(EventType.ERROR, download.id)
             finally:
                 if download.id in self.download_tasks:
                     del self.download_tasks[download.id]
 
         task = asyncio.create_task(run_download())
         self.download_tasks[download.id] = task
+        self._telemetry_collector.remove_download(download.id)
+        self._publish_download(EventType.RESUMED, download.id)
 
         return {"status": "scheduled"}
 
@@ -1023,7 +771,9 @@ class DownloadService:
         if not self.database:
             return {"error": {"code": 500, "message": "Database not initialized"}}
 
+        existing = [d for d in download_ids if self.database.get_download(d) is not None]
         deleted = self.database.delete_downloads(download_ids)
+        self._publish_removed(existing)
         return {"deleted": deleted}
 
     async def shutdown(self, timeout: float = 30.0) -> dict:
@@ -1031,16 +781,6 @@ class DownloadService:
         print(f"[Service] Shutdown initiated, {len(self.download_tasks)} active downloads")
 
         self.running = False
-
-        # Stop the broadcast task
-        if self._broadcast_task:
-            self._broadcast_task.cancel()
-            try:
-                await self._broadcast_task
-            except asyncio.CancelledError:
-                pass
-            except Exception:
-                pass
 
         # Wait for active downloads.
         #
@@ -1071,7 +811,9 @@ class DownloadService:
                 if self.database is not None and self.lifecycle is not None and acquire_ok:
                     self.lifecycle.release_database_lock()
 
+        await self.stream.close()
         return {"status": "shutdown_complete"}
+
     def verify_download(self, params: dict) -> dict:
         """Handle VERIFY_DOWNLOAD request.
 
@@ -1268,6 +1010,9 @@ class DownloadService:
                 return
 
         self._with_shared_lock(lambda: self.database.update_download(download))
+        event_type = _STATUS_EVENTS.get(download.status)
+        if event_type is not None:
+            self._publish_download(event_type, download.id)
 
     def _sha256_stream(self, destination: Path, size: int) -> str:
         """Compute the SHA-256 of a file, streaming bounded chunks."""
@@ -1349,17 +1094,21 @@ class DownloadService:
                         if self.database:
                             download.status = DownloadStatus.PAUSED
                             self.database.update_download(download)
+                            self._publish_download(EventType.PAUSED, download.id)
                     except Exception as e:
                         if self.database:
                             download.status = DownloadStatus.FAILED
                             download.error = str(e)
                             self.database.update_download(download)
+                            self._publish_download(EventType.ERROR, download.id)
                     finally:
                         if download.id in self.download_tasks:
                             del self.download_tasks[download.id]
 
                 task = asyncio.create_task(run_retry())
                 self.download_tasks[download.id] = task
+                self._telemetry_collector.remove_download(download.id)
+                self._publish_download(EventType.RESUMED, download.id)
 
                 results.append({
                     "download_id": download.id,
@@ -1442,11 +1191,13 @@ class DownloadService:
                         if self.database:
                             download.status = DownloadStatus.PAUSED
                             self.database.update_download(download)
+                            self._publish_download(EventType.PAUSED, download.id)
                     except Exception as e:
                         if self.database:
                             download.status = DownloadStatus.FAILED
                             download.error = str(e)
                             self.database.update_download(download)
+                            self._publish_download(EventType.ERROR, download.id)
                     finally:
                         if download.id in self.download_tasks:
                             del self.download_tasks[download.id]
@@ -1456,6 +1207,8 @@ class DownloadService:
 
                 download.status = DownloadStatus.DOWNLOADING
                 self.database.update_download(download)
+                self._telemetry_collector.remove_download(download.id)
+                self._publish_download(EventType.RESUMED, download.id)
 
                 results.append({
                     "download_id": download.id,
@@ -1594,6 +1347,8 @@ class DownloadService:
                 # Update status to PAUSED in database
                 download.status = DownloadStatus.PAUSED
                 self.database.update_download(download)
+                self._telemetry_collector.pause_download(download.id)
+                self._publish_download(EventType.PAUSED, download.id)
 
                 results.append({
                     "download_id": download.id,
@@ -1678,6 +1433,7 @@ class DownloadService:
         download.status = DownloadStatus.VERIFIED
 
         self.database.update_download(download)
+        self._publish_download(EventType.VERIFIED, download.id)
 
         return {
             "verified": True,
@@ -1685,13 +1441,17 @@ class DownloadService:
             "size": size,
         }
 
-    def get_telemetry_snapshot(self) -> dict:
-        """Get the current telemetry snapshot from the collector.
 
-        This is used by the TelemetryServer to provide real-time telemetry
-        data to connected dashboard clients on a dedicated socket.
-        """
-        if self._telemetry_collector is None:
-            return {"downloads": [], "timestamp": 0.0}
-        return self._telemetry_collector.get_snapshot().to_dict()
+
+def _chunk_state(chunk: ChunkTelemetry) -> ChunkState:
+    """A chunk's live telemetry as the stream shows it."""
+    return ChunkState(
+        id=chunk.id,
+        start_byte=chunk.start_byte,
+        end_byte=chunk.end_byte,
+        downloaded_bytes=chunk.downloaded_bytes,
+        status=chunk.status,
+        retries=chunk.retries,
+        error=chunk.error,
+    )
 

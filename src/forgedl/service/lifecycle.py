@@ -8,11 +8,8 @@ This module handles:
 """
 
 import hashlib
-import json
 import os
-import socket
 import stat
-import struct
 import subprocess
 import sys
 import tempfile
@@ -20,18 +17,14 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from .client import IPCClient, socket_accepts
+
 # fcntl is Unix-specific
 try:
     import fcntl
     FLOCK_AVAILABLE = True
 except ImportError:
     FLOCK_AVAILABLE = False
-
-# IPC types
-IPC_TYPE_REQUEST = 1
-IPC_TYPE_RESPONSE = 2
-IPC_TYPE_EVENT = 3
-FRAME_HEADER_SIZE = 8  # 4 bytes length + 4 bytes type
 
 
 # Database lock types used to track which lock the object currently holds.
@@ -104,31 +97,27 @@ def private_dir_problem(folder: Path, uid: int) -> str | None:
     return None
 
 
-def resolve_socket_paths(
-    runtime_dir: Path, socket_name: str, telemetry_socket_name: str
-) -> tuple[Path, Path, str | None]:
-    """Return the IPC and telemetry socket paths for a runtime folder.
+def resolve_socket_path(
+    runtime_dir: Path, socket_name: str
+) -> tuple[Path, str | None]:
+    """Return the IPC socket's path for a runtime folder.
 
-    The sockets live in the runtime folder when their paths fit the Unix
-    limit. When one would not, both move to a short fallback folder,
-    ``forgedl-<uid>`` (0700, owned by the user) under the system temporary
-    folder, named for a hash of the runtime folder's real path: the service
-    and every client of the same runtime folder find the same paths there,
-    and services of different runtime folders do not meet.
+    The socket lives in the runtime folder when its path fits the Unix limit.
+    When it would not, it moves to a short fallback folder, ``forgedl-<uid>``
+    (0700, owned by the user) under the system temporary folder, named for a
+    hash of the runtime folder's real path: the service and every client of
+    the same runtime folder find the same path there, and services of
+    different runtime folders do not meet.
 
     Returns:
-        (socket path, telemetry socket path, error). error is None when the
-        sockets can be bound; otherwise it names the path that is too long,
-        the limit and why no fallback folder can be used, and the paths
-        returned are the runtime folder's own.
+        (socket path, error). error is None when the socket can be bound;
+        otherwise it names the path that is too long, the limit and why no
+        fallback folder can be used, and the path returned is the runtime
+        folder's own.
     """
     socket_path = runtime_dir / socket_name
-    telemetry_path = runtime_dir / telemetry_socket_name
-    too_long = next(
-        (p for p in (socket_path, telemetry_path) if not socket_path_fits(p)), None
-    )
-    if too_long is None:
-        return socket_path, telemetry_path, None
+    if socket_path_fits(socket_path):
+        return socket_path, None
 
     digest = hashlib.sha256(
         os.fsencode(os.path.realpath(runtime_dir))
@@ -138,22 +127,21 @@ def resolve_socket_paths(
     for base in socket_fallback_bases():
         folder = base / f"forgedl-{uid}"
         short_socket = folder / f"{digest}.sock"
-        short_telemetry = folder / f"{digest}-telemetry.sock"
-        if not socket_path_fits(short_telemetry):
-            problems.append(f"{short_telemetry} is too long as well")
+        if not socket_path_fits(short_socket):
+            problems.append(f"{short_socket} is too long as well")
             continue
         problem = private_dir_problem(folder, uid)
         if problem is not None:
             problems.append(problem)
             continue
-        return short_socket, short_telemetry, None
+        return short_socket, None
 
     error = (
-        f"The socket path {too_long} is {len(os.fsencode(too_long))} bytes, and a "
-        f"Unix socket path must be shorter than {UNIX_SOCKET_PATH_LIMIT} bytes. "
-        f"No short fallback folder can be used: {'; '.join(problems)}."
+        f"The socket path {socket_path} is {len(os.fsencode(socket_path))} bytes, "
+        f"and a Unix socket path must be shorter than {UNIX_SOCKET_PATH_LIMIT} "
+        f"bytes. No short fallback folder can be used: {'; '.join(problems)}."
     )
-    return socket_path, telemetry_path, error
+    return socket_path, error
 
 
 def read_start_error(
@@ -196,7 +184,6 @@ class ServiceLifecycle:
 
     SERVICE_LOCK_NAME = "forgedl-service.lock"
     SOCKET_NAME = "forgedl.sock"
-    TELEMETRY_SOCKET_NAME = "forgedl-telemetry.sock"
     PID_FILE_NAME = "forgedl.pid"
 
     # Database lock file name (shared for CLI reads, exclusive for flush/recovery)
@@ -217,15 +204,11 @@ class ServiceLifecycle:
             self.runtime_dir = Path(runtime_dir)
 
         self.lock_path = self.runtime_dir / self.SERVICE_LOCK_NAME
-        # The sockets are in the runtime folder unless its path is too long
-        # for a Unix socket; see resolve_socket_paths. socket_path_error says
-        # why the service cannot start when no short path can be used.
-        (
-            self.socket_path,
-            self.telemetry_socket_path,
-            self.socket_path_error,
-        ) = resolve_socket_paths(
-            self.runtime_dir, self.SOCKET_NAME, self.TELEMETRY_SOCKET_NAME
+        # The socket is in the runtime folder unless its path is too long for
+        # a Unix socket; see resolve_socket_path. socket_path_error says why
+        # the service cannot start when no short path can be used.
+        self.socket_path, self.socket_path_error = resolve_socket_path(
+            self.runtime_dir, self.SOCKET_NAME
         )
         self.pid_path = self.runtime_dir / self.PID_FILE_NAME
         self.db_lock_path = self.runtime_dir / self.DB_LOCK_NAME
@@ -238,10 +221,6 @@ class ServiceLifecycle:
     def get_socket_path(self) -> Path:
         """Return the socket path."""
         return self.socket_path
-
-    def get_telemetry_socket_path(self) -> Path:
-        """Return the telemetry socket path."""
-        return self.telemetry_socket_path
 
     def get_pid_path(self) -> Path:
         """Return the PID file path."""
@@ -272,18 +251,7 @@ class ServiceLifecycle:
         Returns:
             True if socket exists and accepts connections, False otherwise.
         """
-        if not self.socket_path.exists():
-            return False
-
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(0.5)
-        try:
-            sock.connect(str(self.socket_path))
-            sock.close()
-            return True
-        except (ConnectionRefusedError, OSError, FileNotFoundError):
-            sock.close()
-            return False
+        return socket_accepts(self.socket_path, timeout=0.5)
 
     def acquire_singleton_lock(self) -> bool:
         """Try to acquire the singleton lock non-blocking.
@@ -548,14 +516,8 @@ class ServiceLifecycle:
             return False
 
         # Check if there's an active listener
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(0.5)
-        try:
-            sock.connect(str(self.socket_path))
-            sock.close()
+        if socket_accepts(self.socket_path, timeout=0.5):
             return False  # Active service, don't touch
-        except (ConnectionRefusedError, OSError, FileNotFoundError):
-            sock.close()
 
         # Socket exists but no listener - remove it
         try:
@@ -584,20 +546,6 @@ class ServiceLifecycle:
                 os.unlink(str(self.pid_path))
         except OSError:
             pass
-
-    def _read_exact(self, sock: socket.socket, size: int, timeout: float = 5.0) -> bytes | None:
-        """Read exactly 'size' bytes from socket."""
-        data = b""
-        sock.settimeout(timeout)
-        while len(data) < size:
-            try:
-                chunk = sock.recv(size - len(data))
-                if not chunk:
-                    return None
-                data += chunk
-            except TimeoutError:
-                return None
-        return data
 
     def send_shutdown(self, timeout: float = 5.0) -> bool:
         """Send shutdown request to the service.
@@ -679,17 +627,10 @@ class ServiceLifecycle:
 
         # Check for stale socket - but DO NOT remove it
         # The service will clean up any stale socket after acquiring lock
-        if self.socket_path.exists():
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            sock.settimeout(0.5)
-            try:
-                sock.connect(str(self.socket_path))
-                sock.close()
-                return True, None  # Active service exists
-            except (ConnectionRefusedError, OSError):
-                sock.close()
-                # Socket exists but no listener - stale socket
-                # Will be cleaned up by the service after it acquires lock
+        if socket_accepts(self.socket_path, timeout=0.5):
+            return True, None  # Active service exists
+        # A socket with no listener is stale: the service cleans it up after
+        # it acquires the lock
 
         # Start detached process
         log_path = self.runtime_dir / "service.log"
@@ -778,87 +719,19 @@ class ServiceLifecycle:
             timeout: Request timeout in seconds.
 
         Returns:
-            Tuple of (success, response_dict, error_message).
+            Tuple of (success, response_dict, error_message). The response is
+            the reply's ``result``, unwrapped from ``{"id", "result", "error"}``.
         """
         if not self.is_service_running():
             return False, None, "Service not running"
 
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(timeout)
-
-        try:
-            sock.connect(str(self.socket_path))
-
-            # Read any pending INITIAL_SYNC event that arrives on connect
-            # The server sends INITIAL_SYNC immediately after a new connection
-            # This may arrive before we send our request
-            try:
-                header = self._read_exact(sock, FRAME_HEADER_SIZE, timeout=0.5)
-                if header:
-                    length = struct.unpack(">I", header[:4])[0]
-                    msg_type = struct.unpack("<I", header[4:8])[0]
-                    if msg_type == IPC_TYPE_EVENT:
-                        # Read and discard the event payload
-                        self._read_exact(sock, length, timeout=0.5)
-                        # Event received and discarded, client is ready for request
-            except Exception:
-                pass  # Ignore errors during event discard
-
-            request = {
-                "id": f"req-{int(time.time() * 1000)}",
-                "method": method,
-                "params": params
-            }
-            payload = json.dumps(request).encode("utf-8")
-
-            frame = (
-                struct.pack(">I", len(payload)) +
-                struct.pack("<I", IPC_TYPE_REQUEST) +
-                payload
-            )
-            sock.sendall(frame)
-
-            # Read response header
-            header = self._read_exact(sock, FRAME_HEADER_SIZE)
-            if not header:
-                return False, None, "Connection closed"
-
-            length = struct.unpack(">I", header[:4])[0]
-            msg_type = struct.unpack("<I", header[4:8])[0]
-
-            # Loop to discard any interleaved EVENT frames (like INITIAL_SYNC or
-            # progress events) until we get a RESPONSE.
-            # The service may push lifecycle events at any time.
-            while msg_type == IPC_TYPE_EVENT:
-                # Read and discard the event payload
-                event_payload = self._read_exact(sock, length)
-                if event_payload is None:
-                    return False, None, "Connection closed while reading event"
-                # Read the next frame header
-                header = self._read_exact(sock, FRAME_HEADER_SIZE)
-                if not header:
-                    return False, None, "Connection closed"
-                length = struct.unpack(">I", header[:4])[0]
-                msg_type = struct.unpack("<I", header[4:8])[0]
-
-            if msg_type != IPC_TYPE_RESPONSE:
-                return False, None, f"Unexpected message type: {msg_type}"
-
-            # Read payload
-            response_data = self._read_exact(sock, length)
-            if not response_data:
-                return False, None, "Connection closed"
-
-            response = json.loads(response_data.decode("utf-8"))
-            # Unwrap the IPC response structure: {"id": ..., "result": <data>, "error": ...}
-            # The IPC server wraps responses, so extract the actual result
-            if "result" in response:
-                return True, response["result"], None
-            return True, response, None
-
-        except json.JSONDecodeError as e:
-            return False, None, f"Invalid JSON response: {e}"
-        except (TimeoutError, ConnectionRefusedError, OSError):
-            return False, None, "Connection failed"
-        finally:
-            sock.close()
+        # One connection per request. The client's reader thread routes the
+        # reply by its id. The connection does not subscribe, so the service
+        # sends it no events.
+        with IPCClient(self.socket_path) as client:
+            if not client.connect(timeout=timeout):
+                return False, None, "Connection failed"
+            result, error = client.send_request(method, params, timeout=timeout)
+        if error is not None:
+            return False, None, error
+        return True, result, None

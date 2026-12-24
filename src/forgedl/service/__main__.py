@@ -10,7 +10,6 @@ from pathlib import Path
 from .download_handler import DownloadService
 from .ipc import IPCServer
 from .lifecycle import SERVICE_ERROR_PREFIX, ServiceLifecycle
-from .telemetry import TelemetryServer
 
 
 class ServiceHandler:
@@ -89,37 +88,18 @@ async def run_service(lifecycle: ServiceLifecycle, download_service: DownloadSer
     def handler_factory():
         return ServiceHandler(download_service, shutdown_event)
 
-    ipc_server = IPCServer(socket_path, handler_factory)
-    
-    # Set IPC server reference in download service for broadcasting
-    download_service.set_ipc_server(ipc_server)
-    
-    # Connect state provider for reconnection synchronization
-    # This enables INITIAL_SYNC to be sent to new clients
-    # Use synchronous version for initial sync (database is already open)
-    ipc_server.set_state_provider(download_service.get_snapshot)
+    # A connection that sends SUBSCRIBE gets the service's event stream: a
+    # snapshot of every download, then every change.
+    ipc_server = IPCServer(socket_path, handler_factory, stream=download_service.stream)
 
     # Start the IPC server
     await ipc_server.start()
 
-    # Create and start the telemetry server (DEDICATED SOCKET)
-    telemetry_socket_path = lifecycle.get_telemetry_socket_path()
-    telemetry_server = TelemetryServer(
-        telemetry_socket_path,
-        download_service._telemetry_collector,
-        update_interval=1.0,  # Send updates every second
-    )
-    await telemetry_server.start()
-
     print(f"[Service] Download service running on {socket_path}")
-    print(f"[Service] Telemetry server running on {telemetry_socket_path}")
 
     # Wait for shutdown signal
     await shutdown_event.wait()
     print("[Service] Shutdown initiated")
-
-    # Cancel telemetry server task
-    telemetry_server.stop()
 
     # Shutdown download service gracefully
     try:
@@ -179,7 +159,6 @@ def main() -> None:
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
 
-    download_service: DownloadService | None = None
     failed = False
     try:
         for sig in (signal.SIGTERM, signal.SIGINT):
@@ -204,14 +183,6 @@ def main() -> None:
         import traceback
         traceback.print_exc()
     finally:
-        # A start that failed after initialize() leaves the download service's
-        # broadcast task on the loop; left there, it spins once the loop is
-        # closed and the process never exits. Stop it first.
-        if download_service is not None and download_service.running:
-            try:
-                loop.run_until_complete(download_service.shutdown(timeout=5.0))
-            except Exception:
-                pass
         if failed:
             lifecycle.cleanup_runtime_files()
 

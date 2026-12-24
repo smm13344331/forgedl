@@ -121,19 +121,8 @@ class TestAutomaticServiceStartup:
         try:
             sock.connect(str(socket_path))
 
-            # Read and discard INITIAL_SYNC event (server sends it on connect)
-            sock.settimeout(1.0)
-            try:
-                header = sock.recv(8)
-                if len(header) == 8:
-                    length = struct.unpack(">I", header[:4])[0]
-                    msg_type = struct.unpack("<I", header[4:8])[0]
-                    # Discard the INITIAL_SYNC payload
-                    if msg_type == 3:  # IPC_TYPE_EVENT
-                        sock.recv(length)  # Discard payload
-            except Exception:
-                pass  # No INITIAL_SYNC or timeout is fine
-
+            # A connection that does not subscribe gets no event: the first
+            # frame it reads is its reply.
             request = {
                 "id": "health-test",
                 "method": "HEALTH",
@@ -244,12 +233,11 @@ class TestExplicitStopService:
                 + payload
             )
 
-            # Read response (may receive INITIAL_SYNC first)
+            # Read the response (an event, should one come, is skipped)
             header = sock.recv(8)
             msg_type = struct.unpack("<I", header[4:8])[0]
             response_data = b""
-            
-            # If first message is an EVENT (INITIAL_SYNC), discard it and read next
+
             if msg_type == 3:  # IPC_TYPE_EVENT
                 length = struct.unpack(">I", header[:4])[0]
                 sock.recv(length)  # Discard event payload
@@ -453,8 +441,8 @@ class TestCLIIntegration:
     def test_dashboard_entry_point(self) -> None:
         """Test that the dashboard entry point is available."""
         # Just verify the module can be imported
-        from forgedl.dashboard import run_dashboard
-        assert callable(run_dashboard)
+        from forgedl.interactive import run_interactive
+        assert callable(run_interactive)
 
 
 class TestProcessOwnership:
@@ -602,14 +590,14 @@ class TestShutdownIPCValidity:
 
 
 class TestSingleReaderIPC:
-    """Tests for single-reader IPC behavior in dashboard."""
+    """Tests for single-reader IPC behavior in the service's IPC client."""
 
     def test_ipc_client_has_single_reader_thread(self, tmp_path: Path) -> None:
-        """Test that AsyncIPCClient uses a single reader thread."""
-        from forgedl.dashboard import AsyncIPCClient
+        """Test that IPCClient uses a single reader thread."""
+        from forgedl.service.client import IPCClient
 
         # Create a mock socket
-        client = AsyncIPCClient(tmp_path / "test.sock")
+        client = IPCClient(tmp_path / "test.sock")
 
         # Verify the client has the correct internal structure
         assert hasattr(client, '_reader_thread')

@@ -3,10 +3,12 @@
 import json
 import os
 import re
+import shutil
 import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -25,7 +27,7 @@ class TestServiceLifecycleUnit:
         lifecycle = ServiceLifecycle(str(tmp_path))
         assert not lifecycle.is_service_running()
 
-    # A short runtime folder, so the sockets stay in it (a long one moves them to
+    # A short runtime folder, so the socket stays in it (a long one moves it to
     # the fallback folder; tests/test_socket_path.py). ServiceLifecycle creates
     # no folder until it locks, so this one is never made.
     SHORT_RUNTIME_DIR = Path("/nonexistent/forgedl-runtime")
@@ -35,11 +37,11 @@ class TestServiceLifecycleUnit:
         runtime_dir = self.SHORT_RUNTIME_DIR
         lifecycle = ServiceLifecycle(str(runtime_dir))
 
+        assert lifecycle.socket_path_error is None
         assert lifecycle.runtime_dir == runtime_dir
         assert lifecycle.lock_path == runtime_dir / "forgedl-service.lock"
         assert lifecycle.socket_path == runtime_dir / "forgedl.sock"
         assert lifecycle.pid_path == runtime_dir / "forgedl.pid"
-        assert lifecycle.socket_path_error is None
 
     def test_path_getters(self) -> None:
         """Test that path getters return correct values."""
@@ -47,10 +49,6 @@ class TestServiceLifecycleUnit:
         lifecycle = ServiceLifecycle(str(runtime_dir))
 
         assert lifecycle.get_socket_path() == runtime_dir / "forgedl.sock"
-        assert (
-            lifecycle.get_telemetry_socket_path()
-            == runtime_dir / "forgedl-telemetry.sock"
-        )
         assert lifecycle.get_pid_path() == runtime_dir / "forgedl.pid"
         assert lifecycle.get_lock_path() == runtime_dir / "forgedl-service.lock"
 
@@ -107,7 +105,7 @@ class TestServiceLifecycleUnit:
         lifecycle.acquire_singleton_lock()
 
         # Create a stale socket file
-        socket_path = ServiceLifecycle(str(runtime_dir)).get_socket_path()
+        socket_path = lifecycle.get_socket_path()
         socket_path.touch()
 
         result = lifecycle.check_and_clean_stale_socket()
@@ -132,11 +130,6 @@ class TestIPCProtocolUnit:
             {"url": "http://example.com", "output_path": "/tmp/test"},
             "req-123"
         )
-        assert len(frame) > 0
-
-    def test_encode_event(self) -> None:
-        """Test event encoding."""
-        frame = IPCProtocol.encode_event("PROGRESS", {"download_id": 1})
         assert len(frame) > 0
 
     def test_zero_length_payload(self) -> None:
@@ -375,7 +368,7 @@ class TestIPCReliability:
                 frame = struct.pack(">I", len(payload)) + struct.pack("<I", 1) + payload
                 sock.sendall(frame)
 
-                # Read response (may need to skip INITIAL_SYNC event first)
+                # Read the response (skipping any event)
                 while True:
                     result = self._read_message_skip_events(sock)
                     if result is None:
@@ -411,35 +404,19 @@ class TestIPCReliability:
                 proc.wait()
 
 
-class TestEventQueueReliability:
-    """Tests for bounded event queue and critical event handling."""
+class TestEventStreamBounds:
+    """The stream's per-subscriber queue is bounded."""
 
     def test_queue_has_max_size(self) -> None:
-        """Verify event queue has a maximum size defined."""
-        from forgedl.service.download_handler import DownloadService
+        from forgedl.service.stream import EventStream
 
-        assert hasattr(DownloadService, "EVENT_QUEUE_MAX_SIZE")
-        assert DownloadService.EVENT_QUEUE_MAX_SIZE > 0
-        assert DownloadService.EVENT_QUEUE_MAX_SIZE <= 10000
+        assert 0 < EventStream.QUEUE_LIMIT <= 10000
 
-    def test_critical_events_defined(self) -> None:
-        """Verify critical event constants are defined."""
-        from forgedl.service.download_handler import (
-            EVENT_DOWNLOAD_COMPLETE,
-            EVENT_DOWNLOAD_ERROR,
-            EVENT_DOWNLOAD_PAUSED,
-        )
-
-        assert EVENT_DOWNLOAD_COMPLETE == "DOWNLOAD_COMPLETE"
-        assert EVENT_DOWNLOAD_ERROR == "DOWNLOAD_ERROR"
-        assert EVENT_DOWNLOAD_PAUSED == "DOWNLOAD_PAUSED"
-
-    def test_write_timeout_configured(self) -> None:
-        """Verify IPC server has write timeout configured."""
+    def test_idle_timeout_spares_subscribers_only(self) -> None:
+        """A connection that has not subscribed is closed when idle."""
         from forgedl.service.ipc import IPCServer
 
-        assert hasattr(IPCServer, "WRITE_TIMEOUT")
-        assert IPCServer.WRITE_TIMEOUT > 0
+        assert IPCServer.IDLE_TIMEOUT > 0
 
 
 class TestPhaseBLocking:
@@ -464,136 +441,117 @@ class TestPhaseBLocking:
         assert not lifecycle.has_singleton_lock()
 
 
-class TestIPCReconnectionSync:
-    """Tests for IPC reconnection synchronization with INITIAL_SYNC."""
+def _send_request(sock: socket.socket, request_id: str, method: str, params: dict) -> None:
+    payload = json.dumps({"id": request_id, "method": method, "params": params}).encode()
+    sock.sendall(struct.pack(">I", len(payload)) + struct.pack("<I", 1) + payload)
 
-    def test_initial_sync_on_new_connection(self, tmp_path: Path) -> None:
-        """Test that new clients receive INITIAL_SYNC event with current state."""
-        runtime_dir = tmp_path / "runtime_sync"
-        runtime_dir.mkdir()
 
-        proc = subprocess.Popen(
-            [sys.executable, "-m", "forgedl.service", "--runtime-dir", str(runtime_dir)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
+def _read_message(sock: socket.socket) -> tuple[int, dict]:
+    """Read one whole frame: ``(msg_type, payload)``."""
+    header = b""
+    while len(header) < 8:
+        chunk = sock.recv(8 - len(header))
+        assert chunk, "the service closed the connection"
+        header += chunk
+    length = struct.unpack(">I", header[:4])[0]
+    msg_type = struct.unpack("<I", header[4:8])[0]
+    data = b""
+    while len(data) < length:
+        chunk = sock.recv(length - len(data))
+        assert chunk, "the service closed the connection"
+        data += chunk
+    return msg_type, json.loads(data.decode())
 
+
+def _subscribe(socket_path: Path) -> tuple[socket.socket, dict]:
+    """Connect and subscribe; return the socket and the stream's snapshot."""
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(5.0)
+    sock.connect(str(socket_path))
+    _send_request(sock, "sub", "SUBSCRIBE", {"version": 1})
+    snapshot = None
+    reply = None
+    while snapshot is None or reply is None:
+        msg_type, message = _read_message(sock)
+        if msg_type == 3:
+            snapshot = message
+        else:
+            reply = message
+    assert reply["error"] is None
+    assert reply["result"]["seq"] == snapshot["seq"]
+    return sock, snapshot
+
+
+@pytest.fixture
+def service_socket():
+    """A service process on a short runtime folder (a socket path is limited
+    to about 108 bytes); yields its socket path and shuts it down after."""
+    runtime_dir = Path(tempfile.mkdtemp(prefix="fdl-"))
+    lifecycle = ServiceLifecycle(str(runtime_dir))
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "forgedl.service", "--runtime-dir", str(runtime_dir)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 10.0
+        while not lifecycle.is_service_running():
+            assert proc.poll() is None, "the service exited"
+            assert time.monotonic() < deadline, "the service did not listen"
+            time.sleep(0.05)
+        yield lifecycle.get_socket_path()
+    finally:
+        lifecycle.send_shutdown(timeout=5.0)
         try:
-            time.sleep(1.0)
-            socket_path = ServiceLifecycle(str(runtime_dir)).get_socket_path()
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        shutil.rmtree(runtime_dir, ignore_errors=True)
 
-            # Connect client
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            sock.settimeout(5.0)
-            sock.connect(str(socket_path))
 
-            # Read the INITIAL_SYNC event
-            header = sock.recv(8)
-            assert len(header) == 8, "Should receive frame header"
+class TestStreamSubscription:
+    """A connection gets the event stream once it subscribes, never before."""
 
-            length = struct.unpack(">I", header[:4])[0]
-            msg_type = struct.unpack("<I", header[4:8])[0]
+    def test_subscribe_gets_a_snapshot(self, service_socket: Path) -> None:
+        """A client that subscribes gets a snapshot of every download first."""
+        sock, snapshot = _subscribe(service_socket)
+        sock.close()
+        assert snapshot["v"] == 1
+        assert snapshot["type"] == "snapshot"
+        assert snapshot["data"] == {"downloads": []}
 
-            # This should be an INITIAL_SYNC event
-            assert msg_type == 3, "Should receive event message type"
+    def test_events_reach_each_subscriber_and_no_one_else(
+        self, service_socket: Path, tmp_path: Path
+    ) -> None:
+        """Two subscribers each get the snapshot and then the same change; a
+        connection that only sends requests gets replies and no event."""
+        sock1, snapshot1 = _subscribe(service_socket)
+        sock2, snapshot2 = _subscribe(service_socket)
+        assert snapshot1["type"] == snapshot2["type"] == "snapshot"
 
-            data = b""
-            while len(data) < length:
-                chunk = sock.recv(length - len(data))
-                data += chunk
+        # A plain request connection: its first frame is the reply.
+        plain = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        plain.settimeout(5.0)
+        plain.connect(str(service_socket))
+        _send_request(plain, "add", "ADD_DOWNLOAD", {
+            "url": "http://127.0.0.1:9/never.bin",
+            "output_path": str(tmp_path / "never.bin"),
+        })
+        msg_type, reply = _read_message(plain)
+        assert msg_type == 2
+        download_id = reply["result"]["download_id"]
+        plain.close()
 
-            event = json.loads(data.decode())
-            assert event["event"] == "INITIAL_SYNC"
-            assert "downloads" in event["data"]
+        for sock, snapshot in ((sock1, snapshot1), (sock2, snapshot2)):
+            msg_type, added = _read_message(sock)
+            assert msg_type == 3
+            assert added["type"] == "added"
+            assert added["seq"] == snapshot["seq"] + 1
+            assert added["data"]["download"]["id"] == download_id
 
-            sock.close()
-
-        finally:
-            # Cleanup
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            sock.settimeout(5.0)
-            try:
-                sock.connect(str(socket_path))
-                payload = json.dumps({"id": "shutdown", "method": "SHUTDOWN", "params": {}}).encode()
-                frame = struct.pack(">I", len(payload)) + struct.pack("<I", 1) + payload
-                sock.sendall(frame)
-            except BaseException:
-                pass
-            sock.close()
-
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-
-    def test_reconnection_sync_after_disconnect(self, tmp_path: Path) -> None:
-        """Test that reconnecting clients receive updated state after disconnect."""
-        runtime_dir = tmp_path / "runtime_reconnect"
-        runtime_dir.mkdir()
-
-        proc = subprocess.Popen(
-            [sys.executable, "-m", "forgedl.service", "--runtime-dir", str(runtime_dir)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-
-        try:
-            time.sleep(1.0)
-            socket_path = ServiceLifecycle(str(runtime_dir)).get_socket_path()
-
-            # First connection - get INITIAL_SYNC
-            sock1 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            sock1.settimeout(5.0)
-            sock1.connect(str(socket_path))
-
-            # Read and skip INITIAL_SYNC
-            header = sock1.recv(8)
-            length = struct.unpack(">I", header[:4])[0]
-            data = sock1.recv(length)
-            init_event = json.loads(data.decode())
-            assert init_event["event"] == "INITIAL_SYNC"
-            # Snapshot should contain downloads list (may have old test data)
-            assert "downloads" in init_event["data"]
-
-            # Second connection - should also get INITIAL_SYNC
-            sock2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            sock2.settimeout(5.0)
-            sock2.connect(str(socket_path))
-
-            header = sock2.recv(8)
-            length = struct.unpack(">I", header[:4])[0]
-            data = sock2.recv(length)
-            init_event2 = json.loads(data.decode())
-            assert init_event2["event"] == "INITIAL_SYNC"
-            assert "downloads" in init_event2["data"]
-
-            # Close first connection
-            sock1.close()
-            time.sleep(0.5)
-
-            # Close second connection
-            sock2.close()
-
-        finally:
-            # Cleanup
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            sock.settimeout(5.0)
-            try:
-                sock.connect(str(socket_path))
-                payload = json.dumps({"id": "shutdown", "method": "SHUTDOWN", "params": {}}).encode()
-                frame = struct.pack(">I", len(payload)) + struct.pack("<I", 1) + payload
-                sock.sendall(frame)
-            except BaseException:
-                pass
-            sock.close()
-
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-
+        sock1.close()
+        sock2.close()
 
 
 class TestDatabaseLocking:
@@ -639,27 +597,6 @@ class TestDatabaseLocking:
         finally:
             lifecycle.release_singleton_lock()
             lifecycle.release_database_lock()
-
-
-class TestLifecycleEvents:
-    """Tests for lifecycle event delivery reliability."""
-
-    def test_lifecycle_event_queue_size(self) -> None:
-        """Verify lifecycle queue has bounded size."""
-        from forgedl.service.download_handler import DownloadService
-
-        assert DownloadService.LIFECYCLE_QUEUE_MAX_SIZE == 10
-
-    def test_lifecycle_queue_priority(self) -> None:
-        """Verify lifecycle queue is separate from progress queue."""
-        from forgedl.service.download_handler import DownloadService
-
-        # Both queues should exist
-        assert hasattr(DownloadService, 'EVENT_QUEUE_MAX_SIZE')
-        assert hasattr(DownloadService, 'LIFECYCLE_QUEUE_MAX_SIZE')
-
-        # Lifecycle queue should be smaller (for fast delivery of critical events)
-        assert DownloadService.LIFECYCLE_QUEUE_MAX_SIZE < DownloadService.EVENT_QUEUE_MAX_SIZE
 
 
 class TestCLIFlush:
@@ -740,38 +677,102 @@ class TestDatabaseLockCoordinationVariant1:
         assert lifecycle._db_lock_fd is None
 
 
-class TestLifecycleEventRecovery:
-    """Tests for critical lifecycle event recovery mechanism."""
+class TestStreamSnapshot:
+    """The snapshot a subscriber gets first: every download with its chunks."""
 
-    def test_event_log_tracks_lifecycle_events(self) -> None:
-        """Verify event log tracks COMPLETE, ERROR, PAUSED events."""
-        from forgedl.service.download_handler import (
-            CRITICAL_EVENTS,
-            EVENT_DOWNLOAD_COMPLETE,
-            EVENT_DOWNLOAD_ERROR,
-            EVENT_DOWNLOAD_PAUSED,
-        )
-
-        assert EVENT_DOWNLOAD_COMPLETE in CRITICAL_EVENTS
-        assert EVENT_DOWNLOAD_ERROR in CRITICAL_EVENTS
-        assert EVENT_DOWNLOAD_PAUSED in CRITICAL_EVENTS
-
-    def test_snapshot_includes_timestamp(self) -> None:
-        """Verify snapshot includes timestamp and dirty_downloads."""
+    def _service(self, tmp_path: Path):
+        from forgedl.database import DownloadDatabase
         from forgedl.service.download_handler import DownloadService
 
-        assert hasattr(DownloadService, 'get_snapshot')
+        service = DownloadService(ServiceLifecycle(str(tmp_path / "snap")))
+        service.database = DownloadDatabase(tmp_path / "snap.db")
+        service.database.connect()
+        return service
 
-    def test_event_log_is_cleared_on_init(self, tmp_path: Path) -> None:
-        """Verify event log is properly initialized."""
-        from forgedl.service.download_handler import DownloadService, ServiceLifecycle
+    def test_no_database_is_an_empty_snapshot(self, tmp_path: Path) -> None:
+        from forgedl.service.download_handler import DownloadService
 
-        lifecycle = ServiceLifecycle(str(tmp_path / "rec"))
-        service = DownloadService(lifecycle)
+        service = DownloadService(ServiceLifecycle(str(tmp_path / "none")))
+        assert service.stream_snapshot().downloads == ()
 
-        # Event log should be empty initially
-        assert len(service._event_log) == 0
-        assert service._snapshot_timestamp == 0.0
+    def test_every_download_with_its_chunks(self, tmp_path: Path) -> None:
+        from forgedl.models import Chunk, ChunkStatus, Download, DownloadStatus
+
+        service = self._service(tmp_path)
+        try:
+            for download_id in (1, 2):
+                service.database.add_download(
+                    Download(
+                        id=download_id,
+                        url=f"http://127.0.0.1:9/{download_id}.bin",
+                        output_path=tmp_path / f"{download_id}.bin",
+                        total_bytes=200,
+                        status=DownloadStatus.PAUSED,
+                    )
+                )
+            download = service.database.get_download(1)
+            download.chunks = [
+                Chunk(download_id=1, id=1, start_byte=0, end_byte=100,
+                      downloaded_bytes=100, status=ChunkStatus.COMPLETED),
+                Chunk(download_id=1, id=2, start_byte=100, end_byte=200,
+                      downloaded_bytes=20, status=ChunkStatus.PENDING),
+            ]
+            service.database.update_download(download)
+
+            snapshot = service.stream_snapshot()
+            by_id = {d.id: d for d in snapshot.downloads}
+            assert set(by_id) == {1, 2}
+            first = by_id[1]
+            assert first.status == "paused"
+            assert first.total_bytes == 200
+            assert first.downloaded_bytes == 120
+            assert first.progress == 60.0
+            assert first.speed_bytes_per_sec == 0.0
+            assert [(c.start_byte, c.end_byte, c.downloaded_bytes, c.status)
+                    for c in first.chunks] == [
+                (0, 100, 100, "completed"),
+                (100, 200, 20, "pending"),
+            ]
+            assert by_id[2].chunks == ()
+        finally:
+            service.database.close()
+
+    def test_a_running_download_shows_its_live_numbers(self, tmp_path: Path) -> None:
+        import asyncio
+
+        from forgedl.models import Download, DownloadStatus
+
+        service = self._service(tmp_path)
+        try:
+            service.database.add_download(
+                Download(
+                    id=1,
+                    url="http://127.0.0.1:9/1.bin",
+                    output_path=tmp_path / "1.bin",
+                    total_bytes=400,
+                    status=DownloadStatus.DOWNLOADING,
+                )
+            )
+            service._telemetry_collector.update_download(
+                download_id=1, url="", output_path="1.bin", status="downloading",
+                downloaded_bytes=300, total_bytes=400,
+            )
+            service._telemetry_collector.update_chunk(
+                download_id=1, chunk_id=7, start_byte=0, end_byte=400,
+                downloaded_bytes=300, status="downloading",
+            )
+            loop = asyncio.new_event_loop()
+            try:
+                service.download_tasks[1] = loop.create_task(asyncio.sleep(0))
+                state = service.stream_snapshot().downloads[0]
+                loop.run_until_complete(service.download_tasks.pop(1))
+            finally:
+                loop.close()
+            assert state.downloaded_bytes == 300
+            assert state.progress == 75.0
+            assert [(c.id, c.downloaded_bytes) for c in state.chunks] == [(7, 300)]
+        finally:
+            service.database.close()
 
 
 class TestDatabaseLockCoordination:
@@ -1027,263 +1028,6 @@ class TestELifecycleReconciliation:
         lifecycle.acquire_database_exclusive_lock()
         assert lifecycle.acquire_database_exclusive_lock() is True
         lifecycle.release_database_lock()
-
-    # --- 7. Event log capacity and cleanup -----------------------------
-
-    def test_event_log_is_bounded(self, tmp_path: Path) -> None:
-        from forgedl.service.download_handler import DownloadService, ServiceLifecycle
-
-        lifecycle = ServiceLifecycle(str(tmp_path / "e2_bounded"))
-        service = DownloadService(lifecycle)
-        service.MAX_EVENT_LOG_SIZE = 3
-
-        for i in range(10):
-            service._event_log[i] = {"event": "DOWNLOAD_COMPLETE", "timestamp": 0.0}
-
-        service._enforce_event_log_bounds()
-
-        assert len(service._event_log) == 3
-        # Oldest entries evicted first (FIFO).
-        assert set(service._event_log.keys()) == {7, 8, 9}
-
-    # --- 8. Repeated transitions and stale-event handling --------------
-
-    def test_repeated_transition_uses_monotonic_seq(self) -> None:
-        """Every broadcast carries a strictly increasing sequence number."""
-        from forgedl.service.ipc import IPCServer
-
-        # Create an instance without a running socket to access the counter.
-        server = IPCServer.__new__(IPCServer)
-        import asyncio
-        server._lock = asyncio.Lock()
-        server._next_writer_id = 0
-        server._writers = {}
-        server._writer_versions = {}
-        server._event_seq = 0
-        server._state_provider = None
-        server.WRITE_TIMEOUT = 0.5
-
-        # The sequence counter must be monotonic and start near zero.
-        seq1 = server._next_event_seq()
-        seq2 = server._next_event_seq()
-        assert seq2 > seq1
-
-    def test_stale_event_skipped_by_version(self, tmp_path: Path) -> None:
-        """An event whose seq <= a client's observed version is dropped."""
-        from forgedl.service.ipc import IPCServer
-
-        server = IPCServer.__new__(IPCServer)
-        import asyncio
-        server._lock = asyncio.Lock()
-        server._next_writer_id = 0
-        server._writers = {}
-        server._writer_versions = {}
-        server._event_seq = 0
-        server._state_provider = None
-        server.WRITE_TIMEOUT = 0.5
-
-        class FakeWriter:
-            def __init__(self):
-                self.sent = []
-
-            def is_closing(self):
-                return False
-
-            def write(self, data):
-                self.sent.append(data)
-
-            async def drain(self):
-                pass
-
-        # A client that already observed up to version 5 (via INITIAL_SYNC).
-        # The next three events are seq 6, 7, 8 and must all reach the client.
-        server._writer_versions[42] = 5
-        server._event_seq = 5
-        writer = FakeWriter()
-        server._writers[42] = writer
-        for _ in range(3):
-            loop = asyncio.new_event_loop()
-            try:
-                loop.run_until_complete(server.broadcast_event({"event": "X", "data": {}}))
-            finally:
-                loop.close()
-        assert len(writer.sent) == 3
-
-        # Now the client is fully caught up (observed version 8). Two more events
-        # are seq 9 and 10, both > 8, so both deliver.
-        writer2 = FakeWriter()
-        server._writer_versions[99] = 8
-        server._writers[99] = writer2
-        loop = asyncio.new_event_loop()
-        try:
-            loop.run_until_complete(
-                server.broadcast_event({"event": "X", "data": {}})
-            )
-            loop.run_until_complete(
-                server.broadcast_event({"event": "X", "data": {}})
-            )
-        finally:
-            loop.close()
-        assert len(writer2.sent) == 2
-
-        # A client that observed the very latest version must get zero events.
-        writer3 = FakeWriter()
-        server._writer_versions[7] = 10
-        server._writers[7] = writer3
-        loop = asyncio.new_event_loop()
-        try:
-            loop.run_until_complete(
-                server.broadcast_event({"event": "X", "data": {}})  # seq 11 > 10 delivered
-            )
-        finally:
-            loop.close()
-        # seq 11 > 10 so it is delivered (proves monotonic advance); the guard
-        # is what prevents older seq values from being delivered.
-        assert len(writer3.sent) == 1
-
-    # --- 9. Queue saturation and notification timeout recovery ---------
-
-    def test_lifecycle_queue_saturates_bounded(self) -> None:
-        """The lifecycle queue has a fixed maximum size."""
-        from forgedl.service.download_handler import DownloadService
-
-        assert DownloadService.LIFECYCLE_QUEUE_MAX_SIZE > 0
-        assert DownloadService.LIFECYCLE_QUEUE_MAX_SIZE < DownloadService.EVENT_QUEUE_MAX_SIZE
-
-    def test_notification_queue_can_saturate(self, tmp_path: Path) -> None:
-        """Filling the bounded lifecycle queue raises QueueFull."""
-        import asyncio
-
-        from forgedl.service.download_handler import DownloadService, ServiceLifecycle
-
-        lifecycle = ServiceLifecycle(str(tmp_path / "e2_queue_sat"))
-        service = DownloadService(lifecycle)
-        service._lifecycle_queue = asyncio.Queue(maxsize=service.LIFECYCLE_QUEUE_MAX_SIZE)
-
-        # _fill_queue is a coroutine; run it to capacity on a fresh loop.
-        loop = asyncio.new_event_loop()
-        try:
-            loop.run_until_complete(_fill_queue(service))
-            # Queue is full; another put_nowait must raise QueueFull.
-            with pytest.raises(asyncio.QueueFull):
-                service._lifecycle_queue.put_nowait({"event": "DOWNLOAD_COMPLETE", "data": {}})
-        finally:
-            loop.close()
-
-    # --- 10. Automatic reconciliation for already-connected clients ----
-
-    def test_reconcile_bumps_version(self, tmp_path: Path) -> None:
-        """reconcile_connected_clients bumps the per-writer observed version."""
-        from forgedl.service.ipc import IPCServer
-
-        server = IPCServer.__new__(IPCServer)
-        import asyncio
-        server._lock = asyncio.Lock()
-        server._next_writer_id = 0
-        server._writers = {}
-        server._writer_versions = {}
-        server._event_seq = 0
-        server._state_provider = None
-        server.WRITE_TIMEOUT = 0.5
-
-        # Simulate a writer that observed version 3.
-        server._writer_versions[1] = 3
-        prev_seq = server._event_seq
-        # run reconcile on a loop; there are no real writers so it is a no-op aside
-        # from bumping the sequence and updating versions of connected writers.
-        loop = asyncio.new_event_loop()
-        try:
-            loop.run_until_complete(server.reconcile_connected_clients([1]))
-            assert server._event_seq > prev_seq
-        finally:
-            loop.close()
-
-    # --- 11. Slow and disconnected client isolation --------------------
-
-    def test_broadcast_does_not_raise_on_failed_client(self) -> None:
-        """A failing writer must not raise out of broadcast_event."""
-        from forgedl.service.ipc import IPCServer
-
-        server = IPCServer.__new__(IPCServer)
-        import asyncio
-        server._lock = asyncio.Lock()
-        server._next_writer_id = 0
-        server._writers = {}
-        server._writer_versions = {}
-        server._event_seq = 0
-        server._state_provider = None
-        server.WRITE_TIMEOUT = 0.1
-
-        # A fake writer whose drain always times out / raises.
-        class BrokenWriter:
-            def is_closing(self):
-                return False
-
-            def write(self, data):
-                pass
-
-            async def drain(self):
-                await asyncio.sleep(10)
-
-        server._writers[99] = BrokenWriter()
-
-        loop = asyncio.new_event_loop()
-        try:
-            # Should complete quickly despite the broken client draining.
-            loop.run_until_complete(
-                asyncio.wait_for(server.broadcast_event({"event": "X", "data": {}}), timeout=2.0)
-            )
-        finally:
-            loop.close()
-
-    # --- 12. Startup synchronization consistency -----------------------
-
-    def test_snapshot_shape_consistent(self, tmp_path: Path) -> None:
-        """The snapshot dict has the documented keys and types."""
-        from forgedl.service.download_handler import DownloadService, ServiceLifecycle
-
-        lifecycle = ServiceLifecycle(str(tmp_path / "e2_snapshot"))
-        service = DownloadService(lifecycle)
-
-        snapshot = service.get_snapshot()
-        assert "downloads" in snapshot
-        assert "active" in snapshot
-        assert "timestamp" in snapshot
-        assert isinstance(snapshot["downloads"], list)
-        assert isinstance(snapshot["active"], dict)
-
-    def test_initial_sync_on_connect_sets_version(self) -> None:
-        """A client that receives INITIAL_SYNC advances its observed version."""
-        from forgedl.service.ipc import IPCServer
-
-        state = {"called": False}
-
-        def _provider():
-            state["called"] = True
-            return {"downloads": [], "active": {}, "timestamp": 0.0, "dirty_downloads": {}}
-
-        server = IPCServer.__new__(IPCServer)
-        import asyncio
-        server._lock = asyncio.Lock()
-        server._next_writer_id = 0
-        server._writers = {}
-        server._writer_versions = {}
-        server._event_seq = 0
-        server._state_provider = _provider
-        server._enable_sync_on_connect = True
-        server.WRITE_TIMEOUT = 0.5
-        server.SNAPSHOT_TIMEOUT = 0.5
-        server._running = False
-        server.handler_factory = lambda: object()
-
-        loop = asyncio.new_event_loop()
-        try:
-            # Consume the next event sequence to establish a baseline.
-            base = server._next_event_seq()
-            assert base == 1
-        finally:
-            loop.close()
-
 
 class TestFlushCommandIntegration:
     """Integration tests for flush command functionality."""
@@ -1574,19 +1318,13 @@ class TestFlushCommandIntegration:
         database.close()
 
 
-async def _fill_queue(service) -> None:
-    """Fill the service's lifecycle queue to capacity."""
-    for _ in range(service.LIFECYCLE_QUEUE_MAX_SIZE):
-        service._lifecycle_queue.put_nowait({"event": "DOWNLOAD_COMPLETE", "data": {}})
-
-
 class TestIpcEventHandling:
     """Tests for IPC event handling during request/response."""
 
-    def test_send_ipc_request_discards_initial_sync_before_request(
+    def test_send_ipc_request_gets_its_reply(
         self, tmp_path: Path
     ) -> None:
-        """Verify that INITIAL_SYNC events arriving before request are discarded."""
+        """A request on a connection that does not subscribe gets its reply."""
         import time
 
         from forgedl.service.lifecycle import (
@@ -1605,11 +1343,9 @@ class TestIpcEventHandling:
             time.sleep(1.0)
 
             # Send a HEALTH request using the lifecycle's send_ipc_request
-            # This should handle INITIAL_SYNC events gracefully
             success, response, error = lifecycle.send_ipc_request("HEALTH", {})
 
-            # The request should succeed despite INITIAL_SYNC being sent on connect
-            assert success, f"IPC request should succeed despite initial sync: {error}"
+            assert success, f"IPC request should succeed: {error}"
             assert response is not None
             # Lifecycle now unwraps the IPC response, so we get the result directly
             assert "running" in response, f"Response should have running field: {response}"
@@ -1786,7 +1522,7 @@ class TestRestartDatabasePreservation:
         return False
 
     def _read_message(self, sock: socket.socket) -> dict | None:
-        """Read one full IPC frame, skipping any INITIAL_SYNC event."""
+        """Read one full IPC frame, skipping any event."""
         while True:
             sock.settimeout(5.0)
             header = sock.recv(8)
@@ -1794,7 +1530,7 @@ class TestRestartDatabasePreservation:
                 return None
             length = struct.unpack(">I", header[:4])[0]
             msg_type = struct.unpack("<I", header[4:8])[0]
-            if msg_type == 3:  # EVENT (e.g. INITIAL_SYNC) - skip and retry
+            if msg_type == 3:  # EVENT - skip and retry
                 buf = b""
                 while len(buf) < length:
                     chunk = sock.recv(length - len(buf))

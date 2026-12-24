@@ -1,5 +1,9 @@
 # Forge-DL CLI Commands
 
+`forgedl` with no arguments opens the interactive dashboard (see README.md); with a
+command, it runs that command. Every command that talks to the background service
+uses the service's one IPC client (`forgedl.service.client`).
+
 ## Download Commands
 
 ### `forgedl download <URL>`
@@ -8,7 +12,16 @@ Download a file from a URL.
 
 ```bash
 forgedl download https://example.com/file.zip
+
+# Show live progress until the downloads finish
+forgedl download https://example.com/file.zip --watch
 ```
+
+With `--watch` (`-w`), Ctrl+C stops watching and the downloads go on in the
+background. If the service closes the connection, the watch stops and says so.
+The watch reads the service's event stream, the same one the dashboard reads: a
+download's bar follows its progress, and it ends when the download completes,
+fails, is cancelled or is removed.
 
 ### `forgedl retry <ID> [--all]`
 
@@ -141,7 +154,7 @@ If the service cannot start, the command prints the service's own error (also in
 Error: Service exited with code 1: [Errno 20] Not a directory: '/home/user/data/forgedl' (log: /run/user/1000/service.log)
 ```
 
-When the runtime folder's path is too long for the service's sockets and no short
+When the runtime folder's path is too long for the service's socket and no short
 fallback folder can be used, the error names the socket path and the limit.
 
 ### `forgedl service stop`

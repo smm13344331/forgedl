@@ -1,12 +1,11 @@
 """Interactive CLI layer for Forge-DL.
 
-This package implements the coordinated command interface that replaces the
-blocking monolith in ``forgedl.dashboard``. The design separates three
-concerns so that input, command execution, and dashboard rendering never
-block one another:
+This package implements the coordinated command interface that ``forgedl``
+opens when run with no arguments. The design separates three concerns so that
+input, command execution, and dashboard rendering never block one another:
 
 - :class:`interactive.app_state.AppState` -- immutable download snapshots
-  with a thread-safe publish/subscribe bus. Producers (IPC/telemetry) and
+  with a thread-safe publish/subscribe bus. Producers (the service's stream) and
   consumers (rendering, command UI) never share mutable state.
 - :class:`interactive.command_interface.CommandInterface` -- collects and
   validates command text, runs commands, and produces formatted output. It

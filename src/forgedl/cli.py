@@ -1,9 +1,6 @@
 """Command-line interface for Forge-DL."""
 
-import json
 import os
-import socket
-import struct
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -172,14 +169,26 @@ class RichProgressHandler:
 class WatchProgressHandler:
     """Handles live progress display for watched downloads.
 
-    This class connects to the service IPC and displays live progress
-    for downloads submitted through the --watch flag.
+    It subscribes to the service's event stream through the service's one
+    :class:`~forgedl.service.client.IPCClient`: the typed stream the
+    interactive app reads too (:mod:`forgedl.service.events`), a snapshot of
+    every download and then each change. A watched download's bar follows its
+    ``progress`` events; ``completed`` or ``verified`` finishes it, and
+    ``error``, ``cancelled`` or ``removed`` ends it as failed. A gap in the
+    stream's sequence numbers asks the service for a fresh snapshot.
     """
 
-    IPC_TYPE_RESPONSE = 2
-    IPC_TYPE_EVENT = 3
+    # How long one read_events() call waits for the next event.
+    EVENT_WAIT = 1.0
+    # How long the subscribe request waits for its reply.
+    SUBSCRIBE_TIMEOUT = 5.0
+
+    _DONE = ("completed", "verified")
+    _FAILED = ("failed", "cancelled")
 
     def __init__(self, console: Console, socket_path: Path):
+        from .service.events import StreamState
+
         self.console = console
         self.socket_path = socket_path
         self.progress = Progress(
@@ -195,30 +204,35 @@ class WatchProgressHandler:
         self.download_info: dict[int, dict] = {}
         self.completed_downloads: set[int] = set()
         self.error_downloads: set[int] = set()
-        self._socket: socket.socket | None = None
+        # The connection: the service's one IPC client. (The name is from when
+        # the handler opened a socket of its own.)
+        self._socket: IPCClient | None = None
         self._running = False
+        # The downloads as the stream shows them.
+        self._stream = StreamState()
 
     def connect(self) -> bool:
-        """Connect to the service IPC socket."""
-        if not self.socket_path.exists():
-            return False
+        """Connect to the service IPC socket and subscribe to its stream."""
+        from .service.client import IPCClient
 
-        try:
-            self._socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            self._socket.settimeout(0.5)
-            self._socket.connect(str(self.socket_path))
-            return True
-        except (ConnectionRefusedError, OSError):
+        client = IPCClient(self.socket_path)
+        if not client.connect(timeout=0.5):
             return False
+        if client.subscribe(timeout=self.SUBSCRIBE_TIMEOUT) is not None:
+            client.disconnect()
+            return False
+        self._socket = client
+        return True
 
     def disconnect(self) -> None:
         """Disconnect from the service IPC socket."""
-        if self._socket:
-            try:
-                self._socket.close()
-            except Exception:
-                pass
+        if self._socket is not None:
+            self._socket.disconnect()
             self._socket = None
+
+    def is_connected(self) -> bool:
+        """Whether the connection to the service is still up."""
+        return self._socket is not None and self._socket.is_connected()
 
     def start(self) -> None:
         """Start the progress display."""
@@ -240,150 +254,96 @@ class WatchProgressHandler:
             pass
         self.disconnect()
 
-    def _read_frame(self, sock: socket.socket, size: int, timeout: float = 5.0) -> bytes | None:
-        """Read exactly size bytes from socket."""
-        data = b""
-        sock.settimeout(timeout)
-        while len(data) < size:
-            try:
-                chunk = sock.recv(size - len(data))
-                if not chunk:
-                    return None
-                data += chunk
-            except TimeoutError:
-                return None
-        return data
-
-    def _discard_initial_sync(self) -> None:
-        """Discard any INITIAL_SYNC event that arrives on connect."""
-        if not self._socket:
-            return
-
-        try:
-            header = self._read_frame(self._socket, 8, timeout=0.5)
-            if header:
-                length = struct.unpack(">I", header[:4])[0]
-                msg_type = struct.unpack("<I", header[4:8])[0]
-                if msg_type == self.IPC_TYPE_EVENT:
-                    # Read and discard the event payload
-                    self._read_frame(self._socket, length, timeout=0.5)
-        except Exception:
-            pass
-
     async def read_events(self, download_ids: set[int] | None = None) -> None:
         """Read and process events from the service.
+
+        Returns when no event arrives within ``EVENT_WAIT`` seconds, so the
+        caller can look at what finished; call it again to go on.
 
         Args:
             download_ids: Set of download IDs to watch. If None, watch all.
         """
-        if not self._socket:
+        if self._socket is None:
             return
 
-        # Discard any INITIAL_SYNC that arrives on connect
-        self._discard_initial_sync()
-
         while self._running:
-            try:
-                # Read frame header
-                header = self._read_frame(self._socket, 8, timeout=1.0)
-                if not header:
-                    break
-
-                length = struct.unpack(">I", header[:4])[0]
-                msg_type = struct.unpack("<I", header[4:8])[0]
-
-                if msg_type == self.IPC_TYPE_EVENT:
-                    # Read event payload
-                    payload_bytes = self._read_frame(self._socket, length, timeout=1.0)
-                    if payload_bytes:
-                        event = json.loads(payload_bytes.decode("utf-8"))
-                        await self._handle_event(event, download_ids)
-
-            except TimeoutError:
-                continue
-            except Exception:
+            message = self._socket.read_event(timeout=self.EVENT_WAIT)
+            if message is None:
                 break
+            self.handle_message(message, download_ids)
 
-    async def _handle_event(self, event: dict, download_ids: set[int] | None) -> None:
-        """Handle an incoming event."""
-        event_name = event.get("event", "")
-        data = event.get("data", {})
+    def handle_message(self, message: dict, download_ids: set[int] | None) -> None:
+        """Apply one message of the stream and show what it changed.
 
-        if event_name == "DOWNLOAD_PROGRESS":
-            download_id = data.get("download_id")
-            if download_ids is not None and download_id not in download_ids:
-                return
+        Args:
+            message: One event as the service sent it.
+            download_ids: Set of download IDs to watch. If None, watch all.
+        """
+        from .service.events import Outcome
 
-            # Extract progress info
-            filename = data.get("filename", f"ID {download_id}")
-            downloaded = data.get("downloaded_bytes", 0)
-            total = data.get("total_bytes")
+        outcome = self._stream.receive(message)
+        if outcome is Outcome.GAP:
+            # An event was lost: subscribing again brings a fresh snapshot.
+            if self._socket is not None:
+                self._socket.subscribe(timeout=self.SUBSCRIBE_TIMEOUT)
+            return
+        if outcome is Outcome.APPLIED:
+            self._show(download_ids)
 
-            # Update or create progress task
-            if download_id not in self.download_tasks:
-                task = self.progress.add_task(
-                    f"ID {download_id}: {filename}",
-                    total=total,
+    def _show(self, download_ids: set[int] | None) -> None:
+        """Bring each watched download's bar up to the stream's state."""
+        watched = set(self._stream.downloads) if download_ids is None else download_ids
+        for download_id in sorted(watched):
+            if download_id in self.completed_downloads or download_id in self.error_downloads:
+                continue
+            download = self._stream.downloads.get(download_id)
+            if download is None:
+                # The stream holds every download, so one it lacks was removed.
+                self._finish_failed(download_id, "removed")
+                continue
+
+            filename = Path(download.output_path).name or f"ID {download_id}"
+            task_id = self.download_tasks.get(download_id)
+            if task_id is None:
+                task_id = self.progress.add_task(
+                    f"ID {download_id}: {markup.escape(filename)}",
+                    total=download.total_bytes,
+                    completed=download.downloaded_bytes,
                 )
-                self.download_tasks[download_id] = task
+                self.download_tasks[download_id] = task_id
                 self.download_info[download_id] = {
                     "filename": filename,
-                    "total_bytes": total,
-                    "downloaded_bytes": downloaded,
+                    "total_bytes": download.total_bytes,
+                    "downloaded_bytes": download.downloaded_bytes,
                 }
             else:
-                task_id = self.download_tasks[download_id]
                 self.progress.update(
                     task_id,
-                    completed=downloaded,
-                    total=total,
+                    completed=download.downloaded_bytes,
+                    total=download.total_bytes,
                 )
+                info = self.download_info[download_id]
+                info["downloaded_bytes"] = download.downloaded_bytes
+                info["total_bytes"] = download.total_bytes
 
-                # Update stored info
-                if download_id in self.download_info:
-                    self.download_info[download_id]["downloaded_bytes"] = downloaded
+            if download.status in self._DONE:
+                total = download.total_bytes or download.downloaded_bytes
+                self.progress.update(task_id, completed=total, total=total)
+                self.completed_downloads.add(download_id)
+            elif download.status in self._FAILED:
+                self._finish_failed(download_id, download.error or download.status)
 
-        elif event_name == "DOWNLOAD_COMPLETE":
-            download_id = data.get("download_id")
-            if download_ids is not None and download_id not in download_ids:
-                return
-
-            # Mark as complete - finalize the progress bar
-            # Handle both cases: with existing task or without
-            if download_id in self.download_tasks:
-                task_id = self.download_tasks[download_id]
-                self.progress.update(task_id, status="[green]✓[/]")
-            else:
-                # Task doesn't exist yet - create a small marker task
-                task = self.progress.add_task(
-                    f"ID {download_id}: [green]COMPLETE[/]",
-                    total=1,
-                    completed=1,
-                )
-                self.download_tasks[download_id] = task
-
-            self.completed_downloads.add(download_id)
-
-        elif event_name == "DOWNLOAD_ERROR":
-            download_id = data.get("download_id")
-            error_msg = data.get("error", "Unknown error")
-            if download_ids is not None and download_id not in download_ids:
-                return
-
-            # Mark as error - handle both cases
-            if download_id in self.download_tasks:
-                task_id = self.download_tasks[download_id]
-                self.progress.update(task_id, status="[red]✗[/]")
-            else:
-                # Task doesn't exist yet - create a small marker task
-                task = self.progress.add_task(
-                    f"ID {download_id}: [red]FAILED: {error_msg[:30]}[/]",
-                    total=1,
-                    completed=1,
-                )
-                self.download_tasks[download_id] = task
-
-            self.error_downloads.add(download_id)
+    def _finish_failed(self, download_id: int, reason: str) -> None:
+        """End a watched download's bar as failed."""
+        description = f"ID {download_id}: [red]FAILED: {markup.escape(reason[:30])}[/]"
+        task_id = self.download_tasks.get(download_id)
+        if task_id is None:
+            self.download_tasks[download_id] = self.progress.add_task(
+                description, total=1, completed=1
+            )
+        else:
+            self.progress.update(task_id, description=description)
+        self.error_downloads.add(download_id)
 
 
 def get_database_path() -> Path:
@@ -723,6 +683,9 @@ def download(
                 finished_ids = set()
 
                 while finished_ids != watch_ids and watch_handler._running:
+                    # Read before the call: once the connection is gone, the
+                    # call below drains every event that arrived before it.
+                    connected = watch_handler.is_connected()
                     try:
                         await asyncio.wait_for(
                             watch_handler.read_events(watch_ids),
@@ -740,6 +703,14 @@ def download(
                     # Track error downloads
                     for dl_id in watch_handler.error_downloads:
                         finished_ids.add(dl_id)
+
+                    if not connected and finished_ids != watch_ids:
+                        # The service closed the connection: no more events.
+                        console.print(
+                            "[yellow]Lost the connection to the service. "
+                            "Downloads continue running in background.[/]"
+                        )
+                        break
 
                 # Brief pause to allow any final updates
                 await asyncio.sleep(0.1)
@@ -1491,6 +1462,7 @@ flush_downloads = flush
 
 
 if TYPE_CHECKING:
+    from .service.client import IPCClient
     from .service.lifecycle import ServiceLifecycle
 
 
