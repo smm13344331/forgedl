@@ -147,6 +147,16 @@ forgedl flush --completed
 
 Start the background download service.
 
+If the service cannot start, the command prints the service's own error (also in
+`service.log` in the runtime folder) and exits with code 1, for example:
+
+```
+Error: Service exited with code 1: [Errno 20] Not a directory: '/home/user/data/forgedl' (log: /run/user/1000/service.log)
+```
+
+When the runtime folder's path is too long for the service's socket and no short
+fallback folder can be used, the error names the socket path and the limit.
+
 ### `forgedl service stop`
 
 Stop the background download service gracefully.

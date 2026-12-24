@@ -385,6 +385,11 @@ shows the app disconnected and reconnects with a backoff that doubles from
 - Controlled failure injection
 - Checksum verification
 - Concurrent write testing
+- Service cleanup (`tests/conftest.py`): every process a test starts inherits a mark of
+  that test in its environment; when the test ends, each live `forgedl.service` process
+  that carries it is stopped by its pid (SIGTERM, then SIGKILL), also when its start
+  failed. At the end of the session any service still carrying the run's mark is stopped
+  and the run fails.
 
 ### Key Test Cases
 1. **Parallel Downloads**: Verify multiple chunks download concurrently
@@ -558,3 +563,31 @@ Process ownership rules ensure safety:
 - PID files are for informational purposes only
 - No process is killed based solely on PID
 - Unix socket presence does not indicate active service (stale socket check)
+
+### 15.7 Socket Paths
+
+`ServiceLifecycle` resolves the IPC socket's path (`resolve_socket_path`), so the
+service and every client (CLI, `download --watch`, interactive app) agree on it:
+
+1. It is in the runtime folder (`$XDG_RUNTIME_DIR`, or `~/.cache/forgedl`), as
+   `forgedl.sock`, when its path fits the Unix limit: `sun_path` holds 108 bytes on
+   Linux (104 on macOS and the BSDs), the terminating NUL byte included.
+2. When it would not fit, it goes to a short fallback folder, `forgedl-<uid>` under
+   `/tmp` (under `$TMPDIR` if `/tmp` cannot be used), as `<hash>.sock`, where `<hash>`
+   is taken from the runtime folder's real path. The folder is created 0700; an
+   existing one must be a real folder (not a link) owned by the user, and is made 0700
+   if its mode is anything else.
+3. When no fallback folder can be used, `socket_path_error` names the path, its length,
+   the limit and why each folder was refused. The launcher reports it without starting a
+   service, and the service exits with it.
+
+The lock, pid and log files stay in the runtime folder.
+
+### 15.8 Start Errors
+
+The service writes its log, `service.log` in the runtime folder, a line at a time. A start
+that fails prints `[Service] Error: <cause>`, removes its socket and pid files and exits
+with code 1. The launcher
+(`start_detached_service`) reads what this start wrote to the log when the service exits
+or does not answer in time, and returns that cause in its error, which
+`forgedl service start` prints.

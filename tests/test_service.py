@@ -27,19 +27,25 @@ class TestServiceLifecycleUnit:
         lifecycle = ServiceLifecycle(str(tmp_path))
         assert not lifecycle.is_service_running()
 
-    def test_runtime_directory_handling(self, tmp_path: Path) -> None:
+    # A short runtime folder, so the socket stays in it (a long one moves it to
+    # the fallback folder; tests/test_socket_path.py). ServiceLifecycle creates
+    # no folder until it locks, so this one is never made.
+    SHORT_RUNTIME_DIR = Path("/nonexistent/forgedl-runtime")
+
+    def test_runtime_directory_handling(self) -> None:
         """Test that runtime directory is created correctly."""
-        runtime_dir = tmp_path / "runtime"
+        runtime_dir = self.SHORT_RUNTIME_DIR
         lifecycle = ServiceLifecycle(str(runtime_dir))
 
+        assert lifecycle.socket_path_error is None
         assert lifecycle.runtime_dir == runtime_dir
         assert lifecycle.lock_path == runtime_dir / "forgedl-service.lock"
         assert lifecycle.socket_path == runtime_dir / "forgedl.sock"
         assert lifecycle.pid_path == runtime_dir / "forgedl.pid"
 
-    def test_path_getters(self, tmp_path: Path) -> None:
+    def test_path_getters(self) -> None:
         """Test that path getters return correct values."""
-        runtime_dir = tmp_path / "runtime"
+        runtime_dir = self.SHORT_RUNTIME_DIR
         lifecycle = ServiceLifecycle(str(runtime_dir))
 
         assert lifecycle.get_socket_path() == runtime_dir / "forgedl.sock"
@@ -99,7 +105,7 @@ class TestServiceLifecycleUnit:
         lifecycle.acquire_singleton_lock()
 
         # Create a stale socket file
-        socket_path = runtime_dir / "forgedl.sock"
+        socket_path = lifecycle.get_socket_path()
         socket_path.touch()
 
         result = lifecycle.check_and_clean_stale_socket()
@@ -151,7 +157,7 @@ class TestServiceSubprocess:
             time.sleep(1.0)
 
             # Service should have created socket and PID
-            socket_path = runtime_dir / "forgedl.sock"
+            socket_path = ServiceLifecycle(str(runtime_dir)).get_socket_path()
             assert socket_path.exists(), "Socket should exist"
 
         finally:
@@ -225,7 +231,7 @@ class TestServiceDownloadIntegration:
         )
 
         try:
-            socket_path = runtime_dir / "forgedl.sock"
+            socket_path = ServiceLifecycle(str(runtime_dir)).get_socket_path()
             for _ in range(50):
                 if socket_path.exists():
                     break
@@ -343,7 +349,7 @@ class TestIPCReliability:
 
         try:
             time.sleep(1.0)
-            socket_path = runtime_dir / "forgedl.sock"
+            socket_path = ServiceLifecycle(str(runtime_dir)).get_socket_path()
 
             # Client 1
             sock1 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -1598,7 +1604,7 @@ class TestRestartDatabasePreservation:
 
         service_proc = self._spawn_service(tmp_path / "runtime")
         try:
-            socket_path = tmp_path / "runtime" / "forgedl.sock"
+            socket_path = ServiceLifecycle(str(tmp_path / "runtime")).get_socket_path()
             if self._wait_socket(socket_path):
                 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 sock.settimeout(5.0)
@@ -1608,7 +1614,7 @@ class TestRestartDatabasePreservation:
                 assert resp is not None and resp.get("error") is None
         finally:
             self._shutdown(tmp_path / "runtime", service_proc,
-                           tmp_path / "runtime" / "forgedl.sock")
+                           ServiceLifecycle(str(tmp_path / "runtime")).get_socket_path())
 
     def test_existing_records_survive_restart(self, tmp_path) -> None:
         """A COMPLETED download created before restart is queryable after."""
@@ -1622,7 +1628,7 @@ class TestRestartDatabasePreservation:
 
         runtime_dir = tmp_path / "runtime"
         runtime_dir.mkdir()
-        socket_path = runtime_dir / "forgedl.sock"
+        socket_path = ServiceLifecycle(str(runtime_dir)).get_socket_path()
 
         # --- First service run: record is present. ---
         first = self._spawn_service(runtime_dir)
@@ -1679,7 +1685,7 @@ class TestRestartDatabasePreservation:
 
         runtime_dir = tmp_path / "runtime"
         runtime_dir.mkdir()
-        socket_path = runtime_dir / "forgedl.sock"
+        socket_path = ServiceLifecycle(str(runtime_dir)).get_socket_path()
         proc = self._spawn_service(runtime_dir)
         try:
             assert self._wait_socket(socket_path), "service socket missing"
@@ -1702,7 +1708,7 @@ class TestRestartDatabasePreservation:
 
         runtime_dir = tmp_path / "runtime"
         runtime_dir.mkdir()
-        socket_path = runtime_dir / "forgedl.sock"
+        socket_path = ServiceLifecycle(str(runtime_dir)).get_socket_path()
 
         proc = self._spawn_service(runtime_dir)
         try:

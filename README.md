@@ -158,6 +158,13 @@ When you run `forgedl`:
 4. You can quit the dashboard without stopping downloads - the service continues running
 5. Use `forgedl service stop` to explicitly shut down the service
 
+The service's socket lives in `$XDG_RUNTIME_DIR` (or `~/.cache/forgedl`). A Unix socket
+path must be shorter than 108 bytes, so when that folder's path is too long the socket
+goes to a private folder instead, `/tmp/forgedl-<uid>` (mode 0700, owned by you; under
+`$TMPDIR` if `/tmp` cannot be used), where the service and every client find it. If the
+service cannot start, `forgedl service start` prints its error, which is also in
+`service.log` in the runtime folder.
+
 ### Service Commands
 
 ```bash
@@ -185,9 +192,9 @@ pytest
 A test that runs longer than 60 seconds fails instead of stalling the run (pytest-timeout;
 `timeout` in `[tool.pytest.ini_options]` of `pyproject.toml`).
 
-The service tests bind Unix sockets under pytest's temporary folder, and a socket path is
-limited to about 108 bytes. When the temporary folder's path is long, give pytest a short
-one, for example `pytest --basetemp=/tmp/fdl`.
+Every service a test starts is stopped when the test ends, also when its start failed,
+and the run fails if a `forgedl.service` process started by the tests is still running
+when they finish (`tests/conftest.py`).
 
 Check code quality:
 
@@ -207,8 +214,8 @@ stable Python. Each run:
 1. installs the project and its dev tools from `uv.lock` (`uv sync --locked --extra dev`);
 2. runs `ruff check .`;
 3. runs the whole test suite, the pseudo-terminal tests in
-   `tests/test_interactive_pty.py` included, with `pytest --basetemp=/tmp/fdl`. The
-   short temporary folder keeps the service tests' socket paths under the length limit.
+   `tests/test_interactive_pty.py` included, with `pytest`, in the runner's own
+   temporary folder.
 
 ## Documentation
 

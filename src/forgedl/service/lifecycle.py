@@ -7,9 +7,12 @@ This module handles:
 - Graceful shutdown
 """
 
+import hashlib
 import os
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -27,6 +30,153 @@ except ImportError:
 # Database lock types used to track which lock the object currently holds.
 _SHARED = "shared"
 _EXCLUSIVE = "exclusive"
+
+# sun_path in struct sockaddr_un holds 108 bytes on Linux (104 on macOS and the
+# BSDs); a socket path must fit in it with its terminating NUL byte.
+UNIX_SOCKET_PATH_LIMIT = (
+    104 if sys.platform == "darwin" or "bsd" in sys.platform else 108
+)
+
+# The service prints its own start error on a line that starts with this; the
+# launcher reads it back from the service's log when a start fails.
+SERVICE_ERROR_PREFIX = "[Service] Error:"
+
+# How much of the service's log a failed start reads back.
+_START_LOG_READ_LIMIT = 64 * 1024
+
+
+def socket_path_fits(path: Path) -> bool:
+    """Return True if a Unix socket can be bound at path (it is short enough)."""
+    return len(os.fsencode(path)) < UNIX_SOCKET_PATH_LIMIT
+
+
+def socket_fallback_bases() -> list[Path]:
+    """Folders the short fallback socket folder may be made in, in order.
+
+    The system temporary folder comes first, so the service and every client
+    find the same folder whatever their TMPDIR; TMPDIR's folder is the second
+    choice.
+    """
+    bases: list[Path] = []
+    for base in ("/tmp", tempfile.gettempdir()):
+        path = Path(base)
+        if path not in bases:
+            bases.append(path)
+    return bases
+
+
+def private_dir_problem(folder: Path, uid: int) -> str | None:
+    """Make folder a private 0700 folder owned by uid, or say why it cannot be.
+
+    The folder is created if it is missing. An existing one must be a real
+    folder (not a link) owned by uid; its mode is set to 0700 if it is not.
+
+    Returns:
+        None when the folder is usable, otherwise the reason it is not.
+    """
+    try:
+        os.mkdir(folder, 0o700)
+    except FileExistsError:
+        pass
+    except OSError as e:
+        return f"{folder} cannot be created ({e.strerror})"
+
+    try:
+        info = os.lstat(folder)
+    except OSError as e:
+        return f"{folder} cannot be read ({e.strerror})"
+    if not stat.S_ISDIR(info.st_mode):
+        return f"{folder} is not a folder"
+    if info.st_uid != uid:
+        return f"{folder} is owned by user id {info.st_uid}, not {uid}"
+    if stat.S_IMODE(info.st_mode) != 0o700:
+        try:
+            os.chmod(folder, 0o700)
+        except OSError as e:
+            return f"{folder} cannot be made private ({e.strerror})"
+    return None
+
+
+def resolve_socket_path(
+    runtime_dir: Path, socket_name: str
+) -> tuple[Path, str | None]:
+    """Return the IPC socket's path for a runtime folder.
+
+    The socket lives in the runtime folder when its path fits the Unix limit.
+    When it would not, it moves to a short fallback folder, ``forgedl-<uid>``
+    (0700, owned by the user) under the system temporary folder, named for a
+    hash of the runtime folder's real path: the service and every client of
+    the same runtime folder find the same path there, and services of
+    different runtime folders do not meet.
+
+    Returns:
+        (socket path, error). error is None when the socket can be bound;
+        otherwise it names the path that is too long, the limit and why no
+        fallback folder can be used, and the path returned is the runtime
+        folder's own.
+    """
+    socket_path = runtime_dir / socket_name
+    if socket_path_fits(socket_path):
+        return socket_path, None
+
+    digest = hashlib.sha256(
+        os.fsencode(os.path.realpath(runtime_dir))
+    ).hexdigest()[:16]
+    uid = os.getuid()
+    problems = []
+    for base in socket_fallback_bases():
+        folder = base / f"forgedl-{uid}"
+        short_socket = folder / f"{digest}.sock"
+        if not socket_path_fits(short_socket):
+            problems.append(f"{short_socket} is too long as well")
+            continue
+        problem = private_dir_problem(folder, uid)
+        if problem is not None:
+            problems.append(problem)
+            continue
+        return short_socket, None
+
+    error = (
+        f"The socket path {socket_path} is {len(os.fsencode(socket_path))} bytes, "
+        f"and a Unix socket path must be shorter than {UNIX_SOCKET_PATH_LIMIT} "
+        f"bytes. No short fallback folder can be used: {'; '.join(problems)}."
+    )
+    return socket_path, error
+
+
+def read_start_error(
+    log_path: Path, offset: int = 0, last_line: bool = True
+) -> str | None:
+    """Return the service's own start error from its log.
+
+    Only what was written after ``offset`` (the log's size when the start
+    began) is read. The cause is, in order: the service's last
+    ``[Service] Error:`` line, the last line of a traceback, or, when
+    ``last_line`` is True, the log's last line.
+    """
+    try:
+        with open(log_path, "rb") as log:
+            log.seek(offset)
+            text = log.read(_START_LOG_READ_LIMIT).decode("utf-8", "replace")
+    except OSError:
+        return None
+
+    lines = [line.rstrip() for line in text.splitlines() if line.strip()]
+    for line in reversed(lines):
+        if line.startswith(SERVICE_ERROR_PREFIX):
+            cause = line[len(SERVICE_ERROR_PREFIX):].strip()
+            if cause:
+                return cause
+    tracebacks = [i for i, line in enumerate(lines) if line.startswith("Traceback ")]
+    if tracebacks:
+        # The exception's own line is the first unindented line after the
+        # last traceback's frames.
+        for line in lines[tracebacks[-1] + 1:]:
+            if not line[0].isspace():
+                return line.strip()
+    if last_line and lines:
+        return lines[-1].strip()
+    return None
 
 
 class ServiceLifecycle:
@@ -54,7 +204,12 @@ class ServiceLifecycle:
             self.runtime_dir = Path(runtime_dir)
 
         self.lock_path = self.runtime_dir / self.SERVICE_LOCK_NAME
-        self.socket_path = self.runtime_dir / self.SOCKET_NAME
+        # The socket is in the runtime folder unless its path is too long for
+        # a Unix socket; see resolve_socket_path. socket_path_error says why
+        # the service cannot start when no short path can be used.
+        self.socket_path, self.socket_path_error = resolve_socket_path(
+            self.runtime_dir, self.SOCKET_NAME
+        )
         self.pid_path = self.runtime_dir / self.PID_FILE_NAME
         self.db_lock_path = self.runtime_dir / self.DB_LOCK_NAME
 
@@ -457,8 +612,15 @@ class ServiceLifecycle:
             socket_timeout: Max seconds to wait for socket readiness.
 
         Returns:
-            Tuple of (success, error_message).
+            Tuple of (success, error_message). When the service exits or
+            times out, error_message carries the service's own start error
+            from its log (``service.log`` in the runtime folder).
         """
+        # No socket path can be bound: say why instead of starting a service
+        # that would fail.
+        if self.socket_path_error:
+            return False, self.socket_path_error
+
         # Don't start if already running
         if self.is_service_running():
             return True, None
@@ -474,19 +636,26 @@ class ServiceLifecycle:
         log_path = self.runtime_dir / "service.log"
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
 
+        # The log is appended to: what this start writes begins at its size now.
         try:
-            proc = subprocess.Popen(
-                [
-                    sys.executable,
-                    "-m", "forgedl.service",
-                    "--runtime-dir", str(self.runtime_dir),
-                ],
-                stdin=subprocess.DEVNULL,
-                stdout=open(str(log_path), "a"),
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-                close_fds=True,
-            )
+            log_offset = log_path.stat().st_size
+        except OSError:
+            log_offset = 0
+
+        try:
+            with open(log_path, "ab") as log_file:
+                proc = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-m", "forgedl.service",
+                        "--runtime-dir", str(self.runtime_dir),
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_file,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                    close_fds=True,
+                )
         except Exception as e:
             return False, f"Failed to start service: {e}"
 
@@ -498,7 +667,12 @@ class ServiceLifecycle:
 
             # Check if process died
             if proc.poll() is not None:
-                return False, f"Service exited with code {proc.returncode}"
+                return False, self._start_failure(
+                    f"Service exited with code {proc.returncode}",
+                    log_path,
+                    log_offset,
+                    last_line=True,
+                )
 
             time.sleep(0.05)
 
@@ -509,7 +683,27 @@ class ServiceLifecycle:
         except (ProcessLookupError, subprocess.TimeoutExpired):
             pass
 
-        return False, "Service failed to start within timeout"
+        return False, self._start_failure(
+            "Service failed to start within timeout",
+            log_path,
+            log_offset,
+            last_line=False,
+        )
+
+    @staticmethod
+    def _start_failure(
+        summary: str, log_path: Path, log_offset: int, last_line: bool
+    ) -> str:
+        """Describe a failed start with the service's own error from its log.
+
+        A service that exited said why on its last line, so that line is the
+        cause when there is no error line; a slow service's last line is not
+        an error, so a timeout names only an error line or a traceback.
+        """
+        cause = read_start_error(log_path, log_offset, last_line=last_line)
+        if cause:
+            return f"{summary}: {cause} (log: {log_path})"
+        return f"{summary} (log: {log_path})"
 
     def send_ipc_request(
         self,

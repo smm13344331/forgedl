@@ -38,10 +38,7 @@ jobs:
       - name: ruff check
         run: uv run --no-sync ruff check .
 
-      # --basetemp=/tmp/fdl: the service tests bind Unix sockets under pytest's
-      # temporary folder, and a socket path is limited to about 108 bytes; #14 gives
-      # the service a short fallback socket path, after which this can go.
       # tests/test_interactive_pty.py runs here as well: it opens its own
       # pseudo-terminals (pty.openpty), so the runner needs no terminal of its own.
       - name: pytest
-        run: uv run --no-sync pytest -ra --basetemp=/tmp/fdl
+        run: uv run --no-sync pytest -ra

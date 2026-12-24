@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .download_handler import DownloadService
 from .ipc import IPCServer
-from .lifecycle import ServiceLifecycle
+from .lifecycle import SERVICE_ERROR_PREFIX, ServiceLifecycle
 
 
 class ServiceHandler:
@@ -122,11 +122,22 @@ def main() -> None:
     parser.add_argument("--runtime-dir", type=str, help="Runtime directory for socket and lock files")
     args = parser.parse_args()
 
+    # The launcher reads the log back when a start fails, so every line is
+    # written out as soon as it is printed, even if the service is killed.
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+    except (AttributeError, ValueError):
+        pass
+
     runtime_dir = args.runtime_dir or os.environ.get(
         "XDG_RUNTIME_DIR",
         str(Path.home() / ".cache" / "forgedl")
     )
     lifecycle = ServiceLifecycle(runtime_dir)
+
+    if lifecycle.socket_path_error:
+        print(f"{SERVICE_ERROR_PREFIX} {lifecycle.socket_path_error}")
+        sys.exit(1)
 
     Path(runtime_dir).mkdir(parents=True, exist_ok=True)
 
@@ -148,6 +159,7 @@ def main() -> None:
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
 
+    failed = False
     try:
         for sig in (signal.SIGTERM, signal.SIGINT):
             try:
@@ -166,10 +178,14 @@ def main() -> None:
     except KeyboardInterrupt:
         print("[Service] Interrupted")
     except Exception as e:
-        print(f"[Service] Error: {e}")
+        failed = True
+        print(f"{SERVICE_ERROR_PREFIX} {e}")
         import traceback
         traceback.print_exc()
     finally:
+        if failed:
+            lifecycle.cleanup_runtime_files()
+
         try:
             lifecycle.release_singleton_lock()
         except OSError:
@@ -180,6 +196,9 @@ def main() -> None:
             loop.close()
         except Exception:
             pass
+
+    if failed:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
