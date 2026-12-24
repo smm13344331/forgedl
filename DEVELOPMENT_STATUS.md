@@ -55,6 +55,17 @@
 - Also added streaming progress to `_download_chunks()` for parallel downloads
 - Thread-safe aggregate counter using `threading.Lock`
 
+### ✅ COMPLETED - Servers That Compress Responses
+- Every request of a download sends `Accept-Encoding: identity`, so sizes, ETags
+  and byte ranges are those of the file (raw.githubusercontent.com gzips
+  otherwise, and the 1-byte range probe failed)
+- A probe answer that cannot be used for chunks (a 200, a compressed 206, a body
+  of the wrong length) falls back to one stream instead of failing
+- The one-stream fallback never takes its size from a compressed Content-Length,
+  and a weak ETag is never sent in `If-Range`
+- Tests: a local fake server that gzips unless asked for identity, and one that
+  gzips even when asked (as a proxy may), in `tests/test_downloader.py`
+
 ### ⚠️ PENDING - Verification
 - Chunk verification methods implemented
 - State transition infrastructure available
