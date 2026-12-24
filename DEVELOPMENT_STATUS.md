@@ -295,6 +295,37 @@
   refused connection in one stream and in chunks, a host that does not resolve)
   and `tests/test_telemetry_e2e.py` (the error the service keeps for `info`)
 
+### ✅ COMPLETED - The App's Bar and Speed (#16)
+- A row of the interactive app drew its filled cells and then a full 20 blank
+  ones, so the bar was 40 cells and only half full at 100%. It is 20 cells in
+  all: the filled ones are the percentage's share of 20, rounded down (none at
+  0%, 10 at 50%, all 20 at 100.0%), and the rest are blank. The bar is drawn from
+  the percentage as shown, so a row that shows 100.0% has a full bar
+- Only a downloading download shows a speed; a pending, verifying, verified,
+  completed, paused, failed or cancelled one shows none, whatever speed the
+  service last sent
+- Tests: `tests/test_dashboard_row.py` (rows at 0, 50 and 100%, rounding down, and
+  a row in each of the eight states with a speed above zero)
+
+### ✅ COMPLETED - The CLI Prints Its Help and Hints as Written (#17)
+- After `forgedl download` the hint printed `forgedl resume <ID>[]`: its closing
+  tag was `[]`, which Rich printed as it was. It is `[/]`
+- Every value from outside the code that `cli.py` puts in Rich markup (a URL, a
+  path or file name, a status, an error text from the user, the network or the
+  service, table cells among them) goes through `rich.markup.escape`, so a part
+  Rich would read as a tag, such as `[hd]`, prints as written; before, it was
+  dropped. `service stop` and `service restart` printed their errors with a
+  stray closing tag, which made Rich raise instead, or with `markup=False`,
+  which printed the tags themselves; they print the error now
+- Typer 0.29's Rich help put `<bool>` after every flag. `cli.py` makes its Rich
+  help leave a flag's type out, as its plain help does, for Typer's own
+  `--help` and completion flags too; an option that takes a value keeps its type
+  (`--output <path>`)
+- Tests: `tests/test_cli.py` (`forgedl --help` and each command's help, the
+  download hint, a download to `[hd] clip.mp4` from a URL holding `[hd]` in the
+  Submitted line and in list's Destination column, an error holding `[hd]`, and
+  `service stop`'s errors)
+
 ### ⚠️ PENDING - Verification
 - Chunk verification methods implemented
 - State transition infrastructure available

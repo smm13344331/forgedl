@@ -57,12 +57,16 @@ from ..api import (
     UnexpectedReply,
     get_lifecycle,
 )
+from ..models import DownloadStatus
 from ..utils import read_url_file
 from .app_state import AppSnapshot, AppState, DownloadView
 from .command_interface import CommandExecutorProtocol, CommandInterface, ParsedCommand
 from .producer import ServiceProducer
 
 logger = logging.getLogger(__name__)
+
+# The cells of a download row's progress bar, filled and blank together.
+PROGRESS_BAR_WIDTH = 20
 
 # ---------------------------------------------------------------------------
 # Rich segment helpers
@@ -532,9 +536,10 @@ class InteractiveDashboard:
         return Text.from_markup("\n".join(parts))
 
     def _render_download_row(self, dl: DownloadView) -> str:
-        pct = self._progress_pct(dl)
-        filled = self._progress_bar(pct)
-        blank = self._progress_bar(0.0)
+        # The bar is drawn from the percentage as shown, so "100.0%" is a
+        # full bar.
+        pct = round(self._progress_pct(dl), 1)
+        filled, blank = self._progress_bar(pct)
         line = (
             f"  [bold]#{dl.id:<4}[/] "
             f"[white]{_truncate(dl.filename, 30)}[/] "
@@ -542,20 +547,27 @@ class InteractiveDashboard:
             f"[green]{filled}[/][black]{blank}[/] "
             f"[yellow]{pct:5.1f}%[/]"
         )
-        if dl.speed_bytes_per_sec > 0:
+        # Only a running download has a speed: the service may still carry
+        # the last one it measured for a download that has stopped, and no
+        # bytes come in while a finished file is verified.
+        if dl.status == DownloadStatus.DOWNLOADING and dl.speed_bytes_per_sec > 0:
             line += f" [cyan]{self._format_bytes(dl.speed_bytes_per_sec)}[/]/s"
         return line
 
     def _progress_pct(self, dl: DownloadView) -> float:
         if dl.total_bytes:
             return min(100.0, 100.0 * dl.downloaded_bytes / dl.total_bytes)
-        return 0.0 if dl.status != "downloading" else 99.0
+        return 0.0 if dl.status != DownloadStatus.DOWNLOADING else 99.0
 
     @staticmethod
-    def _progress_bar(pct: float) -> str:
-        width = 20
-        filled = int(width * pct / 100.0)
-        return "#" * filled + "-" * (width - filled)
+    def _progress_bar(pct: float, width: int = PROGRESS_BAR_WIDTH) -> tuple[str, str]:
+        """The bar's filled and blank cells, ``width`` cells in all.
+
+        The filled cells are the percentage's share of ``width``, rounded
+        down: none at 0%, half at 50%, all of them at 100%.
+        """
+        filled = max(0, min(width, int(width * pct / 100.0)))
+        return "#" * filled, "-" * (width - filled)
 
     @staticmethod
     def _format_bytes(size: int) -> str:

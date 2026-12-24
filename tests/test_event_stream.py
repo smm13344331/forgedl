@@ -18,6 +18,7 @@ import time
 from dataclasses import replace
 
 import pytest
+from rich.text import Text
 
 from forgedl.interactive.app import InteractiveDashboard
 from forgedl.interactive.app_state import AppState
@@ -588,8 +589,9 @@ class TestProducer:
         await _until(lambda: state.snapshot.download(1).progress == 50.0)
         view = state.snapshot.download(1)
         assert view.downloaded_bytes == 100
-        assert " 50.0%" in dashboard._render_download_row(view)
-        assert "##########----------" in dashboard._render_download_row(view)
+        row = Text.from_markup(dashboard._render_download_row(view)).plain
+        assert " 50.0%" in row
+        assert " ##########---------- " in row
 
     async def test_the_app_redraws_on_each_progress_update_and_not_between(
         self, scripted

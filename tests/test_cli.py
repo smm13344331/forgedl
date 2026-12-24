@@ -1,5 +1,6 @@
 """Command-level tests for Forge-DL CLI IPC usage."""
 
+import re
 from pathlib import Path
 
 import pytest
@@ -1170,3 +1171,166 @@ class TestBulkPauseIPC:
         assert result.exit_code == 0
         assert "Paused:" in result.output
         assert "Skipped:" in result.output
+
+
+# A part Rich would read as a tag (#17).
+TAGGED_URL = "https://example.com/[hd]/clip.mp4"
+TAGGED_FILE = "[hd] clip.mp4"
+
+COMMANDS = [
+    [],
+    ["download"],
+    ["list"],
+    ["info"],
+    ["flush"],
+    ["pause"],
+    ["resume"],
+    ["cancel"],
+    ["retry"],
+    ["verify"],
+    ["service"],
+    ["service", "start"],
+    ["service", "stop"],
+    ["service", "restart"],
+    ["service", "status"],
+]
+
+# A colour or style code. Typer's help is in colour where it forces a terminal
+# (on CI, GITHUB_ACTIONS), and a code can sit inside '--help' or '<bool>'.
+STYLE_CODE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _help(args: list[str]) -> str:
+    """The help of ``forgedl ARGS --help`` as plain text."""
+    result = CliRunner().invoke(cli.app, [*args, "--help"])
+    assert result.exit_code == 0, result.output
+    return STYLE_CODE.sub("", result.output)
+
+
+class TestPrintedAsWritten:
+    """#17: the help and the hints print as written. Rich read a bracketed
+    part as markup (the hint's broken closing tag printed '[]', a '[hd]' in a
+    URL or a file name vanished), and Typer 0.29's Rich help put '<bool>'
+    after every flag."""
+
+    @pytest.fixture
+    def wide(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A plain console wide enough that no line wraps."""
+        monkeypatch.setattr(
+            cli, "console", Console(width=200, force_terminal=False, color_system=None)
+        )
+
+    @pytest.fixture
+    def service(self, monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, dict]]:
+        """A running service that takes a download and lists it."""
+        import forgedl.service.lifecycle as lifecycle_module
+
+        calls: list[tuple[str, dict]] = []
+
+        def send(method: str, params: dict):
+            calls.append((method, params))
+            if method == "ADD_DOWNLOAD":
+                return True, {"download_id": 1, "status": "pending"}, None
+            if method == "LIST_DOWNLOADS":
+                record = {
+                    "id": 1,
+                    "url": TAGGED_URL,
+                    "output_path": TAGGED_FILE,
+                    "status": "downloading",
+                    "downloaded_bytes": 10,
+                    "total_bytes": 100,
+                }
+                return True, {"downloads": [record]}, None
+            return False, None, "Unexpected method"
+
+        class MockLifecycle:
+            def is_service_running(self):
+                return True
+
+        monkeypatch.setattr(api, "send_ipc_request", send)
+        monkeypatch.setattr(lifecycle_module, "ServiceLifecycle", lambda: MockLifecycle())
+        return calls
+
+    @pytest.mark.parametrize("command", COMMANDS, ids=lambda c: " ".join(c) or "forgedl")
+    def test_help_shows_no_bool_and_no_empty_tag(self, command: list[str]) -> None:
+        text = _help(command)
+
+        assert "--help" in text
+        assert "<bool>" not in text
+        assert "[]" not in text
+
+    def test_a_flag_shows_no_type_and_an_option_keeps_its_own(self) -> None:
+        text = _help(["download"])
+
+        def row(option: str) -> str:
+            # The options table's row, not the docstring's "Use --watch ...".
+            return next(
+                line for line in text.splitlines() if line.lstrip("│ ").startswith(option)
+            )
+
+        assert "-w" in row("--watch")
+        assert "<" not in row("--watch")
+        assert "<path>" in row("--output")
+
+    def test_the_download_hint_prints_as_written(self, wide, service) -> None:
+        result = CliRunner().invoke(cli.app, ["download", "https://example.com/a.bin"])
+
+        assert result.exit_code == 0, result.output
+        assert "forgedl resume <ID>, or forgedl cancel <ID>" in result.output
+        assert "[]" not in result.output
+        assert "<bool>" not in result.output
+
+    def test_a_tagged_url_and_file_print_as_written(self, wide, service) -> None:
+        result = CliRunner().invoke(cli.app, ["download", TAGGED_URL, "-o", TAGGED_FILE])
+
+        assert result.exit_code == 0, result.output
+        assert ("ADD_DOWNLOAD", {"url": TAGGED_URL, "output_path": TAGGED_FILE}) in service
+        submitted = next(
+            line for line in result.output.splitlines() if line.startswith("Submitted ")
+        )
+        assert submitted == f"Submitted  ID 1: {TAGGED_URL}  →  {TAGGED_FILE}"
+
+    def test_list_shows_a_tagged_file_as_written(self, wide, service) -> None:
+        result = CliRunner().invoke(cli.app, ["list"])
+
+        assert result.exit_code == 0, result.output
+        row = next(line for line in result.output.splitlines() if "downloading" in line)
+        assert row.rstrip(" │").endswith(TAGGED_FILE)
+
+    def test_a_tagged_error_prints_as_written(self, wide, service, monkeypatch) -> None:
+        def refuse(method: str, params: dict):
+            return True, {"error": {"code": 400, "message": "bad [hd] name"}}, None
+
+        monkeypatch.setattr(api, "send_ipc_request", refuse)
+        result = CliRunner().invoke(cli.app, ["download", TAGGED_URL, "-o", TAGGED_FILE])
+
+        assert result.exit_code == 1, result.output
+        assert f"Failed     {TAGGED_URL}: " in result.output
+        assert "bad [hd] name" in result.output
+
+    @pytest.mark.parametrize(
+        ("error", "printed"),
+        [
+            (api.ShutdownFailed("x"), "Error: Failed to send shutdown request."),
+            (api.StopTimeout("x"), "Error: Service did not stop within timeout."),
+            (
+                RuntimeError("socket [hd] gone"),
+                "Error waiting for service termination: socket [hd] gone",
+            ),
+        ],
+    )
+    def test_service_stop_errors_print_as_written(
+        self, wide, monkeypatch: pytest.MonkeyPatch, error: Exception, printed: str
+    ) -> None:
+        """A stray closing tag made Rich raise instead of printing the error,
+        and markup=False printed the tags themselves."""
+
+        def fail(*args, **kwargs):
+            raise error
+
+        monkeypatch.setattr(api, "stop_service", fail)
+        result = CliRunner().invoke(cli.app, ["service", "stop"])
+
+        assert result.exit_code == 1, result.output
+        assert isinstance(result.exception, SystemExit), result.exception
+        assert result.output.strip() == printed
