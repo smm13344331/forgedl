@@ -51,6 +51,9 @@ ext.downloads.onCreated.addListener(async (item) => {
     url,
     referer: named.referrer,
     filename: baseName(named.filename) || undefined,
+    // In the browser's folder ForgeDL saves at this very path, the browser's
+    // name, and never removes a file there.
+    browserPath: named.filename || undefined,
     browserDownload: named.id,
     expectSize: size > 0 ? size : undefined,
     cookieStoreId: named.cookieStoreId,
@@ -99,7 +102,8 @@ function otherSuffixes(text) {
 
 // -- a hand-over -----------------------------------------------------------------------
 // request: url, referer, filename, tabId, cookieStoreId, source ("menu" or
-// "browser"), browserDownload (the browser's download id) and expectSize.
+// "browser"), browserDownload (the browser's download id), browserPath (its
+// file's full path) and expectSize.
 async function handOver(request) {
   request.id ??= crypto.randomUUID();
   const settings = await getSettings();
@@ -142,6 +146,7 @@ async function send(request, settings) {
       site,
       confirm: takenOver,
       expect_size: request.expectSize,
+      browser_path: request.browserPath,
     });
   } catch (problem) {
     error = problem.message;
@@ -159,12 +164,18 @@ async function send(request, settings) {
 }
 
 // ForgeDL took the browser's download: the browser's stops and leaves its list,
-// unless it was done first, when ForgeDL's copy is taken back instead.
+// unless it was done first, when ForgeDL's copy is taken back instead. The
+// browser's file is named, so the helper never removes it: it removes only a
+// file ForgeDL began at another path.
 async function settle(downloadId, reply) {
   const [item] = await ext.downloads.search({ id: downloadId });
   if (item?.state === "complete") {
     try {
-      await askHelper("withdraw", { download_id: reply.download_id, remove_file: reply.result === "added" });
+      await askHelper("withdraw", {
+        download_id: reply.download_id,
+        remove_file: reply.result === "added",
+        browser_path: item.filename,
+      });
     } catch (problem) {
       console.warn("ForgeDL: could not take its copy back:", problem.message);
     }

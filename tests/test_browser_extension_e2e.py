@@ -7,7 +7,9 @@ own pages and windows against a local server: a link handed over is added to
 the service's downloads; a refused login passes no cookie; the popup pauses
 and resumes a download; "Ask each time" and ForgeDL's folder each save where
 they should; the settings' switch takes a browser download over, and leaves
-one ForgeDL cannot fetch to the browser.
+one ForgeDL cannot fetch to the browser; in one Downloads folder for both (the
+default), the file taken over keeps the browser's name, and one the browser
+finishes first stays.
 
 It runs only with ``FORGEDL_BROWSER_E2E=1``: on CI, and locally in a container
 (browser/README.md says how). It needs Selenium (the ``e2e`` extra), Firefox
@@ -48,6 +50,7 @@ pytestmark = pytest.mark.timeout(240)
 
 FIREFOX_UUID = "6f0d1c39-6a8c-4c58-9d55-0f6b1a1e2b7d"
 BIG = bytes(i % 253 for i in range(3 * 1024 * 1024))
+MID = BIG[: 3 * 512 * 1024]
 SMALL = b"a small file\n" * 100
 
 
@@ -285,19 +288,35 @@ def _chromium(profile: Path, downloads: Path, env: dict):
     return Browser(driver, f"chrome-extension://{CHROME_ID}/", "chromium")
 
 
+@pytest.fixture
+def folders() -> str:
+    """Where ForgeDL and the browser save. ``apart``: ForgeDL in
+    ``forgedl-downloads`` (its output-dir), the browser in ``browser-downloads``.
+    ``shared`` (a test parametrizes it): ForgeDL's default, the desktop's
+    Downloads folder, which is the browser's ``browser-downloads`` too; and
+    ForgeDL makes one request at a time, so a held one keeps its copies
+    waiting."""
+    return "apart"
+
+
 @pytest.fixture(params=["firefox", "chromium"])
-def browser(request, tmp_path, monkeypatch):
+def browser(request, tmp_path, monkeypatch, folders):
     """A browser with the extension and the helper registered, a home folder
-    of the test's own, and ForgeDL's folder set to ``forgedl-downloads``."""
+    of the test's own, and ForgeDL's folder as ``folders`` says."""
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
     config = Path(os.environ["XDG_CONFIG_HOME"])
     (config / "forgedl").mkdir(parents=True, exist_ok=True)
-    (config / "forgedl" / "config.toml").write_text(
-        f'download_dir = "{tmp_path / "forgedl-downloads"}"\n')
     downloads = tmp_path / "browser-downloads"
     downloads.mkdir()
+    settings = config / "forgedl" / "config.toml"
+    if folders == "shared":
+        # No output-dir: ForgeDL saves in the desktop's Downloads folder.
+        (config / "user-dirs.dirs").write_text(f'XDG_DOWNLOAD_DIR="{downloads}"\n')
+        settings.write_text("max_http_requests = 1\ntimeout = 120\n")
+    else:
+        settings.write_text(f'download_dir = "{tmp_path / "forgedl-downloads"}"\n')
     profile = tmp_path / "chromium-profile"
 
     places = setup.Places(home, config, Path(os.environ["XDG_DATA_HOME"]) / "forgedl")
@@ -329,7 +348,8 @@ def browser(request, tmp_path, monkeypatch):
 @pytest.fixture
 def server():
     files = FileServer({"/files/big.iso": BIG, "/files/small.txt": SMALL,
-                        "/files/other.iso": BIG}, rate=256 * 1024).start()
+                        "/files/other.iso": BIG, "/files/mid.iso": MID},
+                       rate=256 * 1024).start()
     yield files
     files.stop()
 
@@ -490,6 +510,60 @@ def test_the_switch_takes_browser_downloads_and_leaves_the_failed_ones(
     browser.page("popup.html")
     text = wait_until(lambda: browser.driver.find_element(By.ID, "handovers").text)
     assert "other.iso: not handed over" in text and "The browser downloads it." in text
+
+
+@pytest.mark.parametrize("folders", ["shared"])
+def test_in_one_downloads_folder_forgedl_keeps_the_browsers_name_and_file(
+    browser, server, tmp_path
+):
+    """ForgeDL's default folder is the browser's: the file ForgeDL takes over
+    keeps the browser's name, and one the browser finishes first is left."""
+    downloads = tmp_path / "browser-downloads"
+    browser.page("options.html")
+    browser.click("#take-over")
+    size = browser.driver.find_element(By.ID, "size")
+    size.clear()
+    size.send_keys("1" + Keys.TAB)
+    browser.wait_for_settings(takeOver=True, minSizeMb=1)
+
+    # Taken over: saved under the browser's own name (Firefox keeps an empty
+    # big.iso while it writes big.iso.part), and nothing else is left.
+    big = server.url("/files/big.iso")
+    browser.driver.get(server.url("/page.html"))
+    browser.driver.find_element(By.ID, "files-big.iso").click()
+    browser.page("options.html")
+    added = wait_until(_forgedl_download(big), what="ForgeDL to take the download")
+    assert Path(added.output_path) == downloads / "big.iso"
+    wait_until(lambda: browser.downloads(big) == [], what="the browser's copy to go")
+    wait_until(lambda: _status(added.id) == "completed", timeout=90, what="ForgeDL's copy")
+    try:
+        wait_until(lambda: sorted(p.name for p in downloads.iterdir()) == ["big.iso"],
+                   what="big.iso alone in the folder")
+    except AssertionError as exc:
+        raise AssertionError(f"{exc}; there: {sorted(os.listdir(downloads))}") from None
+    assert (downloads / "big.iso").read_bytes() == BIG
+
+    # The browser finishes first, while ForgeDL's copy waits behind a held
+    # request: ForgeDL takes its copy back, and the browser's file stays.
+    reply = browser.background({"type": "handover", "url": server.url("/hold/files/small.txt")})
+    assert reply["ok"] and reply["result"] == "added", reply
+    wait_until(lambda: server.requests_for("/hold/files/small.txt"), what="the held request")
+    mid = server.url("/files/mid.iso")
+    browser.driver.get(server.url("/page.html"))
+    browser.driver.find_element(By.ID, "files-mid.iso").click()
+    browser.page("options.html")
+    waiting = wait_until(_forgedl_download(mid), what="ForgeDL to be handed mid.iso")
+    assert Path(waiting.output_path) == downloads / "mid.iso"
+    finished = wait_until(
+        lambda: [d for d in browser.downloads(mid) if d["state"] == "complete"],
+        timeout=60, what="the browser to finish mid.iso")
+    assert Path(finished[0]["filename"]) == downloads / "mid.iso"
+    wait_until(lambda: _forgedl_download(mid)() is None, timeout=60,
+               what="ForgeDL to take its copy back")
+    assert (downloads / "mid.iso").read_bytes() == MID, "the browser's file went"
+    assert not [p.name for p in downloads.iterdir() if p.name.startswith("mid")
+                and p.name != "mid.iso"]
+    server.release()
 
 
 @pytest.mark.skipif(not os.environ.get("FORGEDL_E2E_SHOTS"),

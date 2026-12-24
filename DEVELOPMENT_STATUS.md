@@ -378,6 +378,11 @@
   opens the extension: Mozilla's signed file in Firefox, the extensions page in the
   Chrome family. `download_dir` in `config.toml` (the `output-dir` setting) is read,
   and kept when the service saves the other settings
+- In one Downloads folder for both (the default), a download the switch takes keeps
+  the browser's name (ForgeDL takes the browser's path, beside its `.part` or
+  `.crdownload`), and when the browser finishes first ForgeDL's copy is dropped and
+  the browser's file kept: the helper removes only a file it began at a path of its
+  own, never one at the browser's
 - Every release carries the extension: the wheel has its folder, the manifest's
   version is the package's (a test), and `.github/workflows/release.yml` signs it
   unlisted on addons.mozilla.org with the key in the repository's secrets (skipped,

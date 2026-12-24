@@ -564,12 +564,22 @@ extension (browser/extension/)  --native messaging (stdin/stdout)-->  helper
   (`api.start_service`). `add` picks the path: the folder given, else ForgeDL's
   `output-dir` (`download_dir` in `config.toml`, else the desktop's Downloads
   folder), the name the browser suggests or the URL's, numbered when taken. A
-  paused, failed or cancelled download of the same URL in the same folder is
-  resumed with the new `site` instead of added again. With `confirm` (a browser
-  download the switch took), it waits on the event stream until ForgeDL fetches
-  the file; when the download fails, or its size is not the browser's, it takes
-  the download back (cancelled, its record deleted, its file removed) and says
-  why, and the browser goes on with its own.
+  browser download the switch took names its file (`browser_path`); saved in
+  that file's folder (as by default, when ForgeDL's folder and the browser's
+  are the desktop's Downloads folder), ForgeDL takes that very path while
+  nothing is there yet (the Chrome family writes `NAME.crdownload`) or only
+  Firefox's empty placeholder (beside `NAME.part`), so the file keeps the
+  browser's name. A paused, failed or cancelled download of the same URL in the
+  same folder is resumed with the new `site` instead of added again. With
+  `confirm` (a browser download the switch took), it waits on the event stream
+  until ForgeDL fetches the file; when the download fails, or its size is not
+  the browser's, it takes the download back (cancelled, its record deleted) and
+  says why, and the browser goes on with its own. When the browser finishes
+  first, the extension sends `withdraw`, which takes ForgeDL's copy back the
+  same way. Either removes only a file ForgeDL began at a path of its own: a
+  file at the browser's path is the browser's (it moves its finished file
+  there), whatever ForgeDL wrote before, and without `browser_path` no file is
+  removed.
 - **Its registration** (`forgedl.browser.install`, `forgedl browser install`): a
   manifest in each installed browser's folder for native messaging hosts names
   the helper (a script in the data folder that runs this forgedl's Python) and

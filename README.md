@@ -152,7 +152,10 @@ extensions page.
   or of the types you pick (disk images, archives, videos, Linux packages, or others you
   name). Some downloads only the browser can fetch, such as a file made by a form or a
   link that works once: when ForgeDL cannot take or fetch one, the browser downloads it
-  as before. The ones ForgeDL takes leave the browser's own downloads list.
+  as before. The ones ForgeDL takes leave the browser's own downloads list, and keep the
+  name the browser gave them when ForgeDL saves in the browser's folder (as it does by
+  default: both use the desktop's Downloads folder). When the browser finishes one
+  before ForgeDL could start, the browser's file is kept and ForgeDL's copy dropped.
 - **The ForgeDL button** in the toolbar opens a popup of ForgeDL's downloads, live, with
   their progress, **Pause** and **Resume**, and the last hand-overs: added, or the error.
 - **Where files are saved.** In ForgeDL's folder, its `output-dir` setting (`download_dir`

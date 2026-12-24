@@ -8,7 +8,9 @@ cookies, referer and user agent). It also serves:
 - ``/login``: sets a cookie, as a site's sign-in does;
 - ``/redirect?to=URL``: a redirect to URL;
 - ``/once/NAME``: the file NAME to the first request only, then 403, as a
-  download link that works once.
+  download link that works once;
+- ``/hold/NAME``: the file NAME, once the test calls :meth:`FileServer.release`
+  (or stops the server): a request that keeps a client's one connection busy.
 
 It runs in a thread of its own, so a test's synchronous code can use it.
 """
@@ -45,6 +47,11 @@ class FileServer:
     def __post_init__(self) -> None:
         self._lock = threading.Lock()
         self._server: http.server.ThreadingHTTPServer | None = None
+        self.released = threading.Event()
+
+    def release(self) -> None:
+        """Let the requests for ``/hold/`` go on."""
+        self.released.set()
 
     def start(self) -> FileServer:
         handler = _handler(self)
@@ -54,6 +61,7 @@ class FileServer:
         return self
 
     def stop(self) -> None:
+        self.release()
         if self._server is not None:
             self._server.shutdown()
             self._server.server_close()
@@ -133,6 +141,9 @@ def _handler(server: FileServer):
                 if not head:
                     server.served_once.add(path)
                 path = name
+            elif path.startswith("/hold/"):
+                server.released.wait(timeout=180)
+                path = "/" + path[len("/hold/"):]
             data = server.files.get(path)
             if data is None:
                 self._plain(404, b"Not found")

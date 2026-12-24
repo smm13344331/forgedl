@@ -63,7 +63,8 @@ hand-over) and `tests/test_site_request.py`.
 `tests/test_browser_extension_e2e.py` loads the extension in Firefox and in Chromium, registers the helper, and drives
 the extension's pages against a local server: a link handed over is added to the service's downloads, a refused login
 passes no cookie, the popup pauses and resumes a download, "Ask each time" and ForgeDL's folder save where they should,
-and the switch takes a browser download over and leaves one ForgeDL cannot fetch to the browser.
+and the switch takes a browser download over and leaves one ForgeDL cannot fetch to the browser. With one Downloads
+folder for both (the default), the file taken over keeps the browser's name, and one the browser finishes first stays.
 
 It starts browsers, so the suite skips it unless `FORGEDL_BROWSER_E2E=1`. CI runs it on GitHub's Ubuntu runners, in a
 Debian container (`browser/e2e.sh`). Run it locally only in the same container, never on your own desktop; from the

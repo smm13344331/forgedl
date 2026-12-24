@@ -296,14 +296,114 @@ def test_confirm_takes_back_a_file_of_another_size(tmp_path):
         (EventType.SNAPSHOT, Snapshot((_state(1, path),))),
         (EventType.PROGRESS, Progress(1, 100, 777, 0.0, 0.0, "downloading", (), 1.0)),
     )
-    service = FakeService()
+
+    class Begins(FakeService):
+        def add(self, url, path, site=None):
+            added = super().add(url, path, site)
+            Path(path).write_bytes(b"partial")  # what ForgeDL began
+            return added
+
+    service = Begins()
     helper, _ = _host(service, events)
-    path.write_bytes(b"partial")  # what ForgeDL began
+    # The browser saves in a folder of its own.
     reply = _ask(helper, cmd="add", url="http://h/a.iso", folder=str(tmp_path),
-                 confirm=True, expect_size=5000)
+                 confirm=True, expect_size=5000,
+                 browser_path=str(tmp_path / "browser" / "a.iso"))
     assert reply["ok"] is False
     assert "777 bytes" in reply["error"] and "5000" in reply["error"]
     assert ("cancel", 1) in service.calls and ("delete", [1]) in service.calls
+    assert not path.exists(), "the file ForgeDL began stayed"
+
+
+# -- the browser's folder: ForgeDL takes the browser's name, and never its file -------
+@pytest.mark.parametrize("placeholder", [False, True], ids=["chrome", "firefox"])
+def test_a_takeover_in_the_browsers_folder_keeps_the_browsers_name(tmp_path, placeholder):
+    # The Chrome family writes a.iso.crdownload until it finishes; Firefox
+    # keeps an empty a.iso while it writes a.iso.part.
+    target = tmp_path / "a.iso"
+    if placeholder:
+        target.touch()
+    service = FakeService()
+    helper, _ = _host(service)
+    reply = _ask(helper, cmd="add", url="http://h/a.iso", filename="a.iso",
+                 folder=str(tmp_path), browser_path=str(target))
+    assert reply["output_path"] == str(target)
+    assert service.calls[-1][:3] == ("add", "http://h/a.iso", target)
+
+
+def test_a_takeover_numbers_its_copy_when_the_browser_finished_first(tmp_path):
+    target = tmp_path / "a.iso"
+    target.write_bytes(b"the browser's file")
+    helper, _ = _host(FakeService())
+    reply = _ask(helper, cmd="add", url="http://h/a.iso", filename="a.iso",
+                 folder=str(tmp_path), browser_path=str(target))
+    assert reply["output_path"] == str(tmp_path / "a (1).iso")
+
+
+def test_a_takeover_into_another_folder_keeps_the_browsers_name_there(tmp_path):
+    forgedl = tmp_path / "forgedl"
+    helper, _ = _host(FakeService())
+    reply = _ask(helper, cmd="add", url="http://h/x?id=1", filename="a.iso",
+                 folder=str(forgedl), browser_path=str(tmp_path / "browser" / "a.iso"))
+    assert reply["output_path"] == str(forgedl / "a.iso")
+
+
+@pytest.mark.parametrize("value", ["a.iso", "relative/a.iso", "/", 7, ""])
+def test_a_browser_path_that_is_not_a_full_file_path_is_not_taken(tmp_path, value):
+    helper, _ = _host(FakeService())
+    reply = _ask(helper, cmd="add", url="http://h/a.iso", folder=str(tmp_path),
+                 browser_path=value)
+    assert reply["output_path"] == str(tmp_path / "a.iso")
+    assert host.browser_file(value) is None
+
+
+def test_a_takeover_that_fails_after_the_browser_finished_keeps_its_file(tmp_path):
+    # The browser finishes at a.iso while ForgeDL's copy waits for a free
+    # slot; ForgeDL then finds the file there and fails. The file is the
+    # browser's: it stays.
+    target = tmp_path / "a.iso"
+
+    class BrowserFinishes(FakeService):
+        def add(self, url, path, site=None):
+            added = super().add(url, path, site)
+            target.write_bytes(b"the browser's file")
+            return added
+
+    events = _events(
+        (EventType.SNAPSHOT, Snapshot((_state(1, target),))),
+        (EventType.ERROR, DownloadChanged(_state(
+            1, target, "failed", error="File already exists and cannot be safely resumed"))),
+    )
+    service = BrowserFinishes()
+    helper, _ = _host(service, events)
+    reply = _ask(helper, cmd="add", url="http://h/a.iso", filename="a.iso",
+                 folder=str(tmp_path), confirm=True, expect_size=18,
+                 browser_path=str(target))
+    assert reply["ok"] is False and "File already exists" in reply["error"]
+    assert ("delete", [1]) in service.calls
+    assert target.read_bytes() == b"the browser's file"
+
+
+def test_a_takeover_without_the_browsers_path_removes_no_file(tmp_path):
+    # Without browser_path the helper cannot tell the browser's file from its
+    # own: it removes none.
+    path = tmp_path / "a.iso"
+
+    class BrowserFinishes(FakeService):
+        def add(self, url, path, site=None):
+            added = super().add(url, path, site)
+            Path(path).write_bytes(b"the browser's file")
+            return added
+
+    events = _events(
+        (EventType.SNAPSHOT, Snapshot((_state(1, path),))),
+        (EventType.ERROR, DownloadChanged(_state(1, path, "failed", error="HTTP 403"))),
+    )
+    helper, _ = _host(BrowserFinishes(), events)
+    reply = _ask(helper, cmd="add", url="http://h/a.iso", folder=str(tmp_path),
+                 confirm=True)
+    assert reply["ok"] is False
+    assert path.read_bytes() == b"the browser's file"
 
 
 def test_confirm_reports_a_download_forgedl_cannot_fetch(tmp_path):
@@ -357,7 +457,7 @@ def test_pause_needs_a_number():
 
 
 def test_withdraw_removes_only_a_file_its_hand_over_began(tmp_path):
-    new, old = tmp_path / "new.iso", tmp_path / "old.iso"
+    new, old = tmp_path / "new (1).iso", tmp_path / "old.iso"
     new.write_bytes(b"x")
     old.write_bytes(b"x")
     service = FakeService(
@@ -366,10 +466,40 @@ def test_withdraw_removes_only_a_file_its_hand_over_began(tmp_path):
         api.DownloadInfo(2, "http://h/old", str(old), "completed", created_at=1000),
     )
     helper, _ = _host(service)
-    assert _ask(helper, cmd="withdraw", download_id=1, remove_file=True)["ok"]
-    assert _ask(helper, cmd="withdraw", download_id=2, remove_file=True)["ok"]
+    assert _ask(helper, cmd="withdraw", download_id=1, remove_file=True,
+                browser_path=str(tmp_path / "new.iso"))["ok"]
+    assert _ask(helper, cmd="withdraw", download_id=2, remove_file=True,
+                browser_path=str(tmp_path / "old (1).iso"))["ok"]
     assert not new.exists() and old.exists()
     assert service.downloads == []
+
+
+@pytest.mark.parametrize("status", ["pending", "downloading", "completed"])
+def test_withdraw_never_removes_the_file_the_browser_finished(tmp_path, status):
+    # In one folder for both, ForgeDL's copy was given the browser's own path;
+    # the browser finished there first (the Chrome family moves NAME.crdownload
+    # to NAME, Firefox NAME.part over its placeholder).
+    target = tmp_path / "a.iso"
+    target.write_bytes(b"the browser's file")
+    service = FakeService(api.DownloadInfo(1, "http://h/a.iso", str(target), status,
+                                           created_at=int(time.time())))
+    helper, _ = _host(service)
+    reply = _ask(helper, cmd="withdraw", download_id=1, remove_file=True,
+                 browser_path=str(target))
+    assert reply["ok"]
+    assert target.read_bytes() == b"the browser's file"
+    assert service.downloads == []
+    assert (("cancel", 1) in service.calls) == (status != "completed")
+
+
+def test_withdraw_without_the_browsers_path_removes_no_file(tmp_path):
+    path = tmp_path / "a.iso"
+    path.write_bytes(b"x")
+    service = FakeService(api.DownloadInfo(1, "http://h/a.iso", str(path), "downloading",
+                                           created_at=int(time.time())))
+    helper, _ = _host(service)
+    assert _ask(helper, cmd="withdraw", download_id=1, remove_file=True)["ok"]
+    assert path.exists() and service.downloads == []
 
 
 def test_downloads_are_the_popups_rows():

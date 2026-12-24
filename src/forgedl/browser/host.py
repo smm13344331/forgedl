@@ -17,10 +17,13 @@ true, ...}``, or ``{"id": N, "ok": false, "error": TEXT}``. The commands:
   ``folder`` (ForgeDL's own by default), ``site`` (the cookies, referer and
   user agent for this download only, :mod:`forgedl.site_request`) and
   ``confirm`` with ``expect_size``: wait until ForgeDL is fetching the file
-  (or it failed, or its size is not the browser's). A download of the same
-  address in the same folder that is paused, failed or cancelled is resumed
-  with the new ``site`` instead of added again. The reply's ``result`` is
-  ``added``, ``resumed`` or ``active`` (it was running already).
+  (or it failed, or its size is not the browser's). A download the browser
+  began names its file as ``browser_path``: saved in that file's folder,
+  ForgeDL takes that very path, so the file keeps the browser's name, and
+  never removes a file there. A download of the same address in the same
+  folder that is paused, failed or cancelled is resumed with the new
+  ``site`` instead of added again. The reply's ``result`` is ``added``,
+  ``resumed`` or ``active`` (it was running already).
 - ``pause``, ``resume``: one download (``download_id``); a resume of a failed
   or cancelled download retries it.
 - ``downloads``: every download, as the popup shows them.
@@ -32,7 +35,8 @@ true, ...}``, or ``{"id": N, "ok": false, "error": TEXT}``. The commands:
   ``start``: ``{"folder": PATH}``, or ``{"cancelled": true}``.
 - ``withdraw``: the browser finished a download it handed over before ForgeDL
   could: ForgeDL's copy is cancelled and its record deleted, and with
-  ``remove_file`` the file that hand-over began.
+  ``remove_file`` the file that hand-over began, unless it is at the
+  browser's own ``browser_path``, where the file is the browser's.
 
 Nothing a request carries is logged: the helper's own warnings go to its
 standard error, which the browser keeps in its log, and name no cookie, URL or
@@ -45,6 +49,7 @@ import json
 import logging
 import os
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -185,6 +190,32 @@ def unique_path(path: Path, taken: set[Path]) -> Path:
         number += 1
         candidate = numbered(path, number)
     return candidate
+
+
+def browser_file(value: object) -> Path | None:
+    """The file a browser download is saved as, from its full path; None when
+    ``value`` is not one."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    path = Path(value.strip())
+    if not path.is_absolute() or not path.name or safe_name(path.name) != path.name:
+        return None
+    return path
+
+
+def free_for_takeover(path: Path) -> bool:
+    """Whether a browser that is still downloading to ``path`` leaves it to
+    ForgeDL: nothing is there yet (the Chrome family writes NAME.crdownload
+    until it finishes), or only Firefox's empty placeholder (it writes
+    NAME.part beside it). A file with bytes in it is the browser's own,
+    finished already."""
+    try:
+        status = path.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return stat.S_ISREG(status.st_mode) and status.st_size == 0
 
 
 def folder_dialogs(start: Path) -> list[list[str]]:
@@ -351,6 +382,7 @@ class Host:
             raise HandOverFailed(str(exc)) from None
         folder = self._folder(message.get("folder"))
         name = safe_name(message.get("filename")) or filename_from_url(url)
+        browser = browser_file(message.get("browser_path"))
 
         self._ensure_service()
         downloads = self._service.list_downloads()
@@ -379,9 +411,22 @@ class Host:
                 logger.info("Download %s cannot be resumed: %s", again.id, exc)
         if download_id is None:
             taken = {Path(d.output_path) for d in downloads if d.output_path}
-            path = unique_path(folder / name, taken)
+            if (
+                browser is not None
+                and browser.parent == folder
+                and browser not in taken
+                and free_for_takeover(browser)
+            ):
+                # The browser's own name. Should the browser finish first, the
+                # file there is its own, so it is never removed (made: None).
+                path = browser
+            else:
+                path = unique_path(folder / name, taken)
+                # A file ForgeDL began is removed with it, when the browser's
+                # file is known to be elsewhere: without browser_path, a path
+                # free now may be the one the browser is about to finish at.
+                made = path if browser is not None and path != browser else None
             download_id = self._service.add(url, path, site).download_id
-            made = path
 
         if message.get("confirm"):
             expect = message.get("expect_size")
@@ -466,14 +511,18 @@ class Host:
     def _withdraw_command(self, message: dict) -> dict:
         """The browser finished a download it handed over first: ForgeDL's
         copy is cancelled and its record deleted; with ``remove_file``, its
-        file too, when the record is a new one (made by that hand-over)."""
+        file too, when the record is a new one (made by that hand-over) and
+        its path is not the browser's (``browser_path``): a file there is the
+        one the browser finished, whatever ForgeDL wrote before."""
         download_id = _download_id(message)
+        browser = browser_file(message.get("browser_path"))
         self._ensure_service()
         info = self._service.info(download_id)
         made = None
         recent = info.created_at is not None and time.time() - info.created_at < 600
-        if message.get("remove_file") and recent and info.output_path:
-            made = Path(info.output_path)
+        if message.get("remove_file") and recent and info.output_path and browser:
+            path = Path(info.output_path)
+            made = path if path != browser else None
         self._withdraw(download_id, made, keep=False)
         return {"download_id": download_id}
 
