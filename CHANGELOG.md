@@ -69,5 +69,11 @@ is made.
   backslash, not two: `-o back\` showed `back\\` (#44).
 - `info` shows Created and Updated as a local date and time, as it shows Verified
   at, not as Unix seconds (#44).
+- The interactive app prints a value that ends in a backslash with one backslash, as
+  the CLI does: a download saved as `back\` showed `back\\` in `list` and `info`
+  (#58).
+- The interactive app's `list` gives a total it does not know as `Unknown`, as the
+  CLI's `info` does: a download that failed before its size came showed
+  `0/None bytes` (#58).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD
