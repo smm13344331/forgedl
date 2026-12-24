@@ -5,14 +5,15 @@
   and catches a gap in its sequence numbers.
 - ``forgedl.service.stream``: the service's subscribers, their sequence
   numbers and their bounded queues.
-- ``forgedl.interactive.producer``: the app's reader of the stream, driven by
-  a scripted client (the service itself runs in test_telemetry_e2e.py).
+- ``forgedl.interactive.producer``: the app's reader of the stream, a task on
+  the test's loop driven by a scripted client (the service itself runs in
+  test_telemetry_e2e.py; the whole app on its loop in test_app_loop.py).
 """
 
 from __future__ import annotations
 
 import asyncio
-import queue
+import threading
 import time
 from dataclasses import replace
 
@@ -385,44 +386,55 @@ class TestEventStream:
 # The app's producer, driven by a scripted client
 # ---------------------------------------------------------------------------
 class ScriptedClient:
-    """Stands in for IPCClient: the test feeds events and watches requests."""
+    """Stands in for AsyncIPCClient: the test feeds events and watches requests.
+
+    Each connection has its own event queue, as the client's do; :meth:`went`
+    ends it as a service that goes.
+    """
+
+    _END = object()
 
     def __init__(self) -> None:
-        self.events: queue.Queue = queue.Queue()
+        self.events: asyncio.Queue = asyncio.Queue()
         self.connected = False
         self.reachable = True
         self.subscribes = 0
         self.connects = 0
         self.on_subscribe = None  # called with the subscribe count
 
-    def connect(self, timeout: float = 5.0) -> bool:
+    async def connect(self, timeout: float = 5.0) -> bool:
         self.connects += 1
         self.connected = self.reachable
+        if self.connected:
+            self.events = asyncio.Queue()
         return self.connected
 
-    def disconnect(self) -> None:
-        self.connected = False
+    async def disconnect(self) -> None:
+        self.went()
+
+    def went(self) -> None:
+        """The connection goes: its events end."""
+        if self.connected:
+            self.connected = False
+            self.events.put_nowait(self._END)
 
     def is_connected(self) -> bool:
         return self.connected
 
-    def subscribe(self, timeout: float = 5.0):
+    async def subscribe(self, timeout: float = 5.0):
         self.subscribes += 1
         if self.on_subscribe is not None:
             self.on_subscribe(self.subscribes)
         return None
 
-    def clear_events(self) -> None:
-        while not self.events.empty():
-            self.events.get_nowait()
-
-    def read_event(self, timeout: float = 1.0):
+    async def read_event(self, timeout: float | None = None):
         try:
-            return self.events.get(timeout=max(0.0, timeout))
-        except queue.Empty:
+            message = await asyncio.wait_for(self.events.get(), timeout)
+        except asyncio.TimeoutError:
             return None
+        return None if message is self._END else message
 
-    def send_request(self, method, params, timeout=30.0):
+    async def send_request(self, method, params, timeout=30.0):
         return {}, None
 
 
@@ -431,46 +443,46 @@ class FakeLifecycle:
         return True
 
 
-def _wait_for(predicate, timeout: float = 5.0) -> None:
+async def _until(predicate, timeout: float = 5.0) -> None:
     deadline = time.monotonic() + timeout
     while not predicate():
         if time.monotonic() > deadline:
             raise AssertionError("condition not met in time")
-        time.sleep(0.01)
+        await asyncio.sleep(0.01)
 
 
 @pytest.fixture
-def scripted():
+async def scripted():
     client = ScriptedClient()
     state = AppState()
     producer = ServiceProducer(
         state, FakeLifecycle(), client, reconnect_first=0.05, reconnect_cap=0.2
     )
     yield client, state, producer
-    producer.stop()
+    await producer.stop()
 
 
 class TestProducer:
-    def test_a_progress_event_moves_the_shown_progress(self, scripted) -> None:
+    async def test_a_progress_event_moves_the_shown_progress(self, scripted) -> None:
         """#4: the service sent "percentage" and the app read "progress", so
         pushed progress never moved the bar. Both now use the one model."""
         client, state, producer = scripted
-        client.on_subscribe = lambda n: client.events.put(
+        client.on_subscribe = lambda n: client.events.put_nowait(
             wire(EventType.SNAPSHOT, Snapshot((DOWNLOAD,)), 1)
         )
-        assert producer.connect()
+        assert await producer.connect()
         producer.start()
         dashboard = InteractiveDashboard(app_state=state)
         assert "  0.0%" in dashboard._render_download_row(state.snapshot.download(1))
 
-        client.events.put(progress(1, 100, 200, seq=2))
-        _wait_for(lambda: state.snapshot.download(1).progress == 50.0)
+        client.events.put_nowait(progress(1, 100, 200, seq=2))
+        await _until(lambda: state.snapshot.download(1).progress == 50.0)
         view = state.snapshot.download(1)
         assert view.downloaded_bytes == 100
         assert " 50.0%" in dashboard._render_download_row(view)
         assert "##########----------" in dashboard._render_download_row(view)
 
-    def test_the_app_redraws_on_each_progress_update_and_not_between(
+    async def test_the_app_redraws_on_each_progress_update_and_not_between(
         self, scripted
     ) -> None:
         """#5: each progress update the stream brings redraws the app (the
@@ -478,17 +490,17 @@ class TestProducer:
         is redrawn: there is no tick. A row looks as before: the chunks an
         update carries change the stored download, not the row."""
         client, state, producer = scripted
-        client.on_subscribe = lambda n: client.events.put(
+        client.on_subscribe = lambda n: client.events.put_nowait(
             wire(EventType.SNAPSHOT, Snapshot((DOWNLOAD,)), 1)
         )
-        assert producer.connect()
+        assert await producer.connect()
         redraws: list[float] = []
         state.subscribe(lambda snapshot: redraws.append(time.monotonic()))
         redraws.clear()  # subscribing draws the current state once
         producer.start()
         dashboard = InteractiveDashboard(app_state=state)
 
-        time.sleep(1.2)  # longer than any tick would wait
+        await asyncio.sleep(1.2)  # longer than any tick would wait
         assert redraws == []
 
         chunk = replace(CHUNK, downloaded_bytes=100, status="completed")
@@ -497,8 +509,8 @@ class TestProducer:
             Progress(1, 150, 200, 75.0, 8.0, "downloading", (), 1.1),
         ]
         for seq, body in enumerate(updates, start=2):
-            client.events.put(wire(EventType.PROGRESS, body, seq))
-        _wait_for(lambda: state.snapshot.download(1).progress == 75.0)
+            client.events.put_nowait(wire(EventType.PROGRESS, body, seq))
+        await _until(lambda: state.snapshot.download(1).progress == 75.0)
         assert len(redraws) == len(updates)
         view = state.snapshot.download(1)
         assert [c.downloaded_bytes for c in view.chunks] == [100]
@@ -518,80 +530,112 @@ class TestProducer:
         assert dashboard._render_download_row(view) == old_row
         assert " 75.0%" in old_row
 
-    def test_removing_the_last_download_empties_the_list(self, scripted) -> None:
+    async def test_removing_the_last_download_empties_the_list(self, scripted) -> None:
         """#4: the 2 s poll published only a non-empty list, so the last
         download stayed on screen after it was removed or flushed."""
         client, state, producer = scripted
-        client.on_subscribe = lambda n: client.events.put(
+        client.on_subscribe = lambda n: client.events.put_nowait(
             wire(EventType.SNAPSHOT, Snapshot((DOWNLOAD,)), 1)
         )
-        assert producer.connect()
+        assert await producer.connect()
         producer.start()
         assert state.snapshot.download_count == 1
 
-        client.events.put(wire(EventType.REMOVED, Removed((1,)), 2))
-        _wait_for(lambda: state.snapshot.download_count == 0)
+        client.events.put_nowait(wire(EventType.REMOVED, Removed((1,)), 2))
+        await _until(lambda: state.snapshot.download_count == 0)
         assert state.snapshot.downloads == ()
         dashboard = InteractiveDashboard(app_state=state)
         assert "No downloads" in dashboard._render(state.snapshot).plain
 
-    def test_an_empty_snapshot_empties_the_list(self, scripted) -> None:
+    async def test_an_empty_snapshot_empties_the_list(self, scripted) -> None:
         client, state, producer = scripted
         snapshots = iter([Snapshot((DOWNLOAD,)), Snapshot(())])
-        client.on_subscribe = lambda n: client.events.put(
+        client.on_subscribe = lambda n: client.events.put_nowait(
             wire(EventType.SNAPSHOT, next(snapshots), 1)
         )
-        assert producer.connect()
+        assert await producer.connect()
         assert state.snapshot.download_count == 1
-        producer._request_snapshot()
-        producer._handle(client.events.get(timeout=1.0))
+        await producer._request_snapshot()
+        await producer._handle(client.events.get_nowait())
         assert state.snapshot.downloads == ()
 
-    def test_a_gap_asks_for_a_fresh_snapshot(self, scripted) -> None:
+    async def test_a_gap_asks_for_a_fresh_snapshot(self, scripted) -> None:
         client, state, producer = scripted
         fresh = replace(DOWNLOAD, downloaded_bytes=150, progress=75.0)
         snapshots = iter([Snapshot((DOWNLOAD,)), Snapshot((fresh,))])
         snapshot_seq = iter([1, 10])
-        client.on_subscribe = lambda n: client.events.put(
+        client.on_subscribe = lambda n: client.events.put_nowait(
             wire(EventType.SNAPSHOT, next(snapshots), next(snapshot_seq))
         )
-        assert producer.connect()
+        assert await producer.connect()
         assert client.subscribes == 1
 
-        producer._handle(progress(1, 20, 200, seq=2))
+        await producer._handle(progress(1, 20, 200, seq=2))
         assert state.snapshot.download(1).downloaded_bytes == 20
         # seq 3 was lost: the next event is not shown; a snapshot is asked for.
-        producer._handle(progress(1, 120, 200, seq=4))
+        await producer._handle(progress(1, 120, 200, seq=4))
         assert client.subscribes == 2
         assert state.snapshot.download(1).downloaded_bytes == 20
-        producer._handle(progress(1, 130, 200, seq=5))  # before the snapshot
+        await producer._handle(progress(1, 130, 200, seq=5))  # before the snapshot
         assert state.snapshot.download(1).downloaded_bytes == 20
 
-        producer._handle(client.events.get(timeout=1.0))  # the fresh snapshot
+        await producer._handle(client.events.get_nowait())  # the fresh snapshot
         assert state.snapshot.download(1).downloaded_bytes == 150
-        producer._handle(progress(1, 160, 200, seq=11))
+        await producer._handle(progress(1, 160, 200, seq=11))
         assert state.snapshot.download(1).downloaded_bytes == 160
 
-    def test_a_lost_connection_shows_disconnected_and_reconnects(self, scripted) -> None:
+    async def test_a_lost_connection_shows_disconnected_and_reconnects(
+        self, scripted
+    ) -> None:
         client, state, producer = scripted
         snapshots = iter([Snapshot((DOWNLOAD,)), Snapshot((DOWNLOAD, replace(DOWNLOAD, id=2)))])
-        client.on_subscribe = lambda n: client.events.put(
+        client.on_subscribe = lambda n: client.events.put_nowait(
             wire(EventType.SNAPSHOT, next(snapshots), 1)
         )
-        assert producer.connect()
+        assert await producer.connect()
         producer.start()
         assert state.snapshot.connection.service_connected
 
         client.reachable = False
-        client.connected = False  # the service went
-        _wait_for(lambda: not state.snapshot.connection.service_connected)
+        client.went()  # the service went
+        await _until(lambda: not state.snapshot.connection.service_connected)
         assert state.snapshot.connection.last_error == CONNECTION_LOST
         attempts = client.connects
-        _wait_for(lambda: client.connects >= attempts + 2)  # it keeps trying
+        await _until(lambda: client.connects >= attempts + 2)  # it keeps trying
 
         client.reachable = True  # the service is back
-        _wait_for(lambda: state.snapshot.connection.service_connected)
-        _wait_for(lambda: state.snapshot.download_count == 2)
+        await _until(lambda: state.snapshot.connection.service_connected)
+        await _until(lambda: state.snapshot.download_count == 2)
+
+    async def test_the_state_changes_only_on_the_loop(self, scripted) -> None:
+        """#7: every snapshot is published on the app's loop, in its one
+        thread: on connect, on each event, when the connection goes and when
+        it comes back."""
+        client, state, producer = scripted
+        loop = asyncio.get_running_loop()
+        published: list[tuple[threading.Thread, asyncio.AbstractEventLoop | None]] = []
+
+        def where(snapshot) -> None:
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            published.append((threading.current_thread(), running))
+
+        state.subscribe(where)
+        published.clear()
+        client.on_subscribe = lambda n: client.events.put_nowait(
+            wire(EventType.SNAPSHOT, Snapshot((DOWNLOAD,)), 1)
+        )
+        assert await producer.connect()
+        producer.start()
+        client.events.put_nowait(progress(1, 100, 200, seq=2))
+        await _until(lambda: state.snapshot.download(1).progress == 50.0)
+        client.went()
+        await _until(lambda: not state.snapshot.connection.service_connected)
+        await _until(lambda: state.snapshot.connection.service_connected)
+        assert len(published) >= 5  # connected, snapshot, progress, lost, back
+        assert set(published) == {(threading.main_thread(), loop)}
 
     def test_the_backoff_doubles_up_to_its_cap(self) -> None:
         delays = [0.25]

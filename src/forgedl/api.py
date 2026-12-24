@@ -7,11 +7,16 @@ only through this module:
 - :class:`ServiceAPI`: the requests (add, list, info, pause, resume, cancel,
   retry, verify, their ``--all`` forms, flush and health), each with typed
   parameters and a typed result. The CLI sends each request on a connection of
-  its own (:func:`send_ipc_request`); the app sends them on its subscribed
-  connection (:meth:`EventStream.send`).
+  its own (:func:`send_ipc_request`).
 - :class:`EventStream`: a connection subscribed to the service's event stream
   (:mod:`forgedl.service.events`): a snapshot of every download, then each
-  change.
+  change. ``download --watch`` reads it.
+- The async forms, :class:`AsyncServiceAPI` and :class:`AsyncEventStream`: the
+  same requests and stream on an asyncio loop
+  (:class:`~forgedl.service.async_client.AsyncIPCClient`). The interactive app
+  uses them on prompt_toolkit's loop, sending its requests on its subscribed
+  connection (:meth:`AsyncEventStream.send`). Each request is defined once
+  (:class:`_Call`) and sent by both forms, so they ask and answer alike.
 - The service itself: :func:`ensure_service`, :func:`start_service`,
   :func:`stop_service`, :func:`is_running` and :func:`service_status`.
 
@@ -23,13 +28,14 @@ module imports no Rich, Typer or prompt_toolkit.
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
 from .models import DownloadStatus
 from .service import lifecycle as _lifecycle
+from .service.async_client import AsyncIPCClient
 from .service.client import IPCClient
 from .service.ipc import DEFAULT_TIMEOUT
 from .utils import filename_from_url
@@ -78,6 +84,8 @@ NOT_CONNECTED = "Not connected to service"
 # says why no reply came.
 Reply = tuple[bool, dict | None, str | None]
 Send = Callable[[str, dict], Reply]
+# The same on an asyncio loop: (method, params) -> awaitable (ok, result, error).
+AsyncSend = Callable[[str, dict], Awaitable[Reply]]
 
 
 # -- errors ---------------------------------------------------------------
@@ -457,18 +465,143 @@ def send_ipc_request(method: str, params: dict) -> Reply:
     return lifecycle.send_ipc_request(method, params)
 
 
+async def send_ipc_request_async(method: str, params: dict) -> Reply:
+    """Send one request on a connection of its own, on the running loop.
+
+    The async form of :func:`send_ipc_request`, and :class:`AsyncServiceAPI`'s
+    transport when it is given none.
+    """
+    client = AsyncIPCClient(get_lifecycle().get_socket_path())
+    if not await client.connect():
+        return False, None, NOT_RUNNING
+    try:
+        result, error = await client.send_request(method, params)
+    finally:
+        await client.disconnect()
+    if error is not None:
+        return False, None, error
+    return True, result, None
+
+
 def default_output_path(url: str) -> Path:
     """Where a download of ``url`` saves when no path is given: the URL's
     file name in the current folder."""
     return Path(filename_from_url(url))
 
 
+# -- the requests, defined once -------------------------------------------
+@dataclass(frozen=True)
+class _Call:
+    """One request: its method and parameters, and how its result is read.
+
+    :class:`ServiceAPI` and :class:`AsyncServiceAPI` send the same calls, so
+    the sync and the async form ask the same and read the answer alike.
+    """
+
+    method: str
+    params: dict
+    read: Callable[[dict | None], Any]
+
+
+def _check(result: dict | None) -> None:
+    """:raises ServiceRefused: when the reply holds the service's error."""
+    if result and result.get("error"):
+        raise ServiceRefused.from_error(result["error"])
+
+
+def _add(url: str, output_path: Path | None) -> _Call:
+    params: dict = {"url": url}
+    if output_path is not None:
+        params["output_path"] = str(output_path)
+
+    def read(result: dict | None) -> Added:
+        if not result:
+            raise UnexpectedReply("Unknown error")
+        if "download_id" not in result:
+            raise ServiceRefused.from_error(result.get("error", {}))
+        return Added(result["download_id"], url, output_path)
+
+    return _Call(ADD_DOWNLOAD, params, read)
+
+
+def _records(method: str, params: dict, failure: str) -> _Call:
+    def read(result: dict | None) -> list[DownloadInfo]:
+        if not result or "downloads" not in result:
+            raise UnexpectedReply(failure)
+        return [DownloadInfo.from_dict(item) for item in result["downloads"]]
+
+    return _Call(method, params, read)
+
+
+def _list() -> _Call:
+    return _records(LIST_DOWNLOADS, {}, "Failed to retrieve download list")
+
+
+def _history(statuses: Iterable[str]) -> _Call:
+    return _records(
+        GET_HISTORY, {"statuses": list(statuses)}, "Failed to retrieve download history"
+    )
+
+
+def _info(download_id: int) -> _Call:
+    def read(result: dict | None) -> DownloadInfo:
+        if not result or "download" not in result:
+            raise DownloadNotFound(f"Download ID {download_id} not found.")
+        return DownloadInfo.from_dict(result["download"])
+
+    return _Call(GET_DOWNLOAD, {"download_id": download_id}, read)
+
+
+def _delete(download_ids: Sequence[int]) -> _Call:
+    def read(result: dict | None) -> int:
+        return result.get("deleted", 0) if result else 0
+
+    return _Call(DELETE_HISTORY, {"download_ids": list(download_ids)}, read)
+
+
+def _change(method: str, download_id: int) -> _Call:
+    def read(result: dict | None) -> Changed:
+        _check(result)
+        return Changed(download_id, result.get("status") if result else None)
+
+    return _Call(method, {"download_id": download_id}, read)
+
+
+def _verify(download_id: int, expected_sha256: str | None) -> _Call:
+    params: dict = {"download_id": download_id}
+    if expected_sha256:
+        params["expected_sha256"] = expected_sha256
+
+    def read(result: dict | None) -> Verification:
+        _check(result)
+        return Verification.from_reply(download_id, result)
+
+    return _Call(VERIFY_DOWNLOAD, params, read)
+
+
+def _bulk(method: str) -> _Call:
+    def read(result: dict | None) -> BulkResult:
+        _check(result)
+        return BulkResult.from_reply(result)
+
+    return _Call(method, {}, read)
+
+
+def _health() -> _Call:
+    def read(result: dict | None) -> Health:
+        if not result:
+            raise UnexpectedReply("The service sent no health")
+        return Health.from_dict(result)
+
+    return _Call(HEALTH, {}, read)
+
+
 class ServiceAPI:
     """The service's requests, each with typed parameters and result.
 
     :param send: How a request reaches the service (:data:`Send`). None sends
-        each on a connection of its own (:func:`send_ipc_request`); the app
-        passes its subscribed connection's :meth:`EventStream.send`.
+        each on a connection of its own (:func:`send_ipc_request`), as the CLI
+        does.
     """
 
     def __init__(self, send: Send | None = None) -> None:
@@ -485,11 +618,8 @@ class ServiceAPI:
             raise RequestFailed(error)
         return result
 
-    @staticmethod
-    def _check(result: dict | None) -> None:
-        """:raises ServiceRefused: when the reply holds the service's error."""
-        if result and result.get("error"):
-            raise ServiceRefused.from_error(result["error"])
+    def _call(self, call: _Call) -> Any:
+        return call.read(self._request(call.method, call.params))
 
     # -- downloads --------------------------------------------------------
     def add(self, url: str, output_path: Path | None = None) -> Added:
@@ -502,15 +632,7 @@ class ServiceAPI:
         :raises UnexpectedReply: when the reply was empty.
         :raises ServiceRefused: when the service did not add it.
         """
-        params: dict = {"url": url}
-        if output_path is not None:
-            params["output_path"] = str(output_path)
-        result = self._request(ADD_DOWNLOAD, params)
-        if not result:
-            raise UnexpectedReply("Unknown error")
-        if "download_id" not in result:
-            raise ServiceRefused.from_error(result.get("error", {}))
-        return Added(result["download_id"], url, output_path)
+        return self._call(_add(url, output_path))
 
     def list_downloads(self) -> list[DownloadInfo]:
         """Every download's record.
@@ -518,10 +640,7 @@ class ServiceAPI:
         :raises RequestFailed: when no reply came.
         :raises UnexpectedReply: when the reply held no list.
         """
-        result = self._request(LIST_DOWNLOADS, {})
-        if not result or "downloads" not in result:
-            raise UnexpectedReply("Failed to retrieve download list")
-        return [DownloadInfo.from_dict(item) for item in result["downloads"]]
+        return self._call(_list())
 
     def history(self, statuses: Iterable[str]) -> list[DownloadInfo]:
         """The records of downloads in one of ``statuses``.
@@ -529,10 +648,7 @@ class ServiceAPI:
         :raises RequestFailed: when no reply came.
         :raises UnexpectedReply: when the reply held no list.
         """
-        result = self._request(GET_HISTORY, {"statuses": list(statuses)})
-        if not result or "downloads" not in result:
-            raise UnexpectedReply("Failed to retrieve download history")
-        return [DownloadInfo.from_dict(item) for item in result["downloads"]]
+        return self._call(_history(statuses))
 
     def info(self, download_id: int) -> DownloadInfo:
         """One download's record.
@@ -540,10 +656,7 @@ class ServiceAPI:
         :raises RequestFailed: when no reply came.
         :raises DownloadNotFound: when the reply held no record.
         """
-        result = self._request(GET_DOWNLOAD, {"download_id": download_id})
-        if not result or "download" not in result:
-            raise DownloadNotFound(f"Download ID {download_id} not found.")
-        return DownloadInfo.from_dict(result["download"])
+        return self._call(_info(download_id))
 
     def flushable(self, delete_all: bool = False) -> list[DownloadInfo]:
         """The records a flush deletes: every one with ``delete_all``, else
@@ -560,8 +673,7 @@ class ServiceAPI:
 
         :raises RequestFailed: when no reply came.
         """
-        result = self._request(DELETE_HISTORY, {"download_ids": list(download_ids)})
-        return result.get("deleted", 0) if result else 0
+        return self._call(_delete(download_ids))
 
     # -- one download's state ---------------------------------------------
     def pause(self, download_id: int) -> Changed:
@@ -570,25 +682,20 @@ class ServiceAPI:
         :raises RequestFailed: when no reply came.
         :raises ServiceRefused: when the service refused.
         """
-        return self._change(PAUSE_DOWNLOAD, download_id)
+        return self._call(_change(PAUSE_DOWNLOAD, download_id))
 
     def resume(self, download_id: int) -> Changed:
         """Resume a paused download (see :meth:`pause` for the errors)."""
-        return self._change(RESUME_DOWNLOAD, download_id)
+        return self._call(_change(RESUME_DOWNLOAD, download_id))
 
     def cancel(self, download_id: int) -> Changed:
         """Cancel a download (see :meth:`pause` for the errors)."""
-        return self._change(CANCEL_DOWNLOAD, download_id)
+        return self._call(_change(CANCEL_DOWNLOAD, download_id))
 
     def retry(self, download_id: int) -> Changed:
         """Retry a failed or cancelled download (see :meth:`pause` for the
         errors; a destination file in the way is code 409)."""
-        return self._change(RETRY_DOWNLOAD, download_id)
-
-    def _change(self, method: str, download_id: int) -> Changed:
-        result = self._request(method, {"download_id": download_id})
-        self._check(result)
-        return Changed(download_id, result.get("status") if result else None)
+        return self._call(_change(RETRY_DOWNLOAD, download_id))
 
     def verify(
         self, download_id: int, expected_sha256: str | None = None
@@ -599,34 +706,24 @@ class ServiceAPI:
         :raises ServiceRefused: when the service refused (404: no such
             download; 409: a destination file in the way).
         """
-        params: dict = {"download_id": download_id}
-        if expected_sha256:
-            params["expected_sha256"] = expected_sha256
-        result = self._request(VERIFY_DOWNLOAD, params)
-        self._check(result)
-        return Verification.from_reply(download_id, result)
+        return self._call(_verify(download_id, expected_sha256))
 
     # -- every eligible download (--all) ----------------------------------
     def pause_all(self) -> BulkResult:
         """Pause every active download (see :meth:`pause` for the errors)."""
-        return self._bulk(BULK_PAUSE_DOWNLOADS)
+        return self._call(_bulk(BULK_PAUSE_DOWNLOADS))
 
     def resume_all(self) -> BulkResult:
         """Resume every eligible paused download."""
-        return self._bulk(BULK_RESUME_DOWNLOADS)
+        return self._call(_bulk(BULK_RESUME_DOWNLOADS))
 
     def retry_all(self) -> BulkResult:
         """Retry every failed or cancelled download."""
-        return self._bulk(BULK_RETRY_DOWNLOADS)
+        return self._call(_bulk(BULK_RETRY_DOWNLOADS))
 
     def verify_all(self) -> BulkResult:
         """Verify every download whose file exists."""
-        return self._bulk(BULK_VERIFY_DOWNLOADS)
-
-    def _bulk(self, method: str) -> BulkResult:
-        result = self._request(method, {})
-        self._check(result)
-        return BulkResult.from_reply(result)
+        return self._call(_bulk(BULK_VERIFY_DOWNLOADS))
 
     # -- the service ------------------------------------------------------
     def health(self) -> Health:
@@ -635,10 +732,110 @@ class ServiceAPI:
         :raises RequestFailed: when no reply came.
         :raises UnexpectedReply: when the reply was empty.
         """
-        result = self._request(HEALTH, {})
-        if not result:
-            raise UnexpectedReply("The service sent no health")
-        return Health.from_dict(result)
+        return self._call(_health())
+
+
+class AsyncServiceAPI:
+    """The service's requests on an asyncio loop: :class:`ServiceAPI`'s, each
+    a coroutine with the same parameters, result and errors.
+
+    :param send: How a request reaches the service (:data:`AsyncSend`). None
+        sends each on a connection of its own (:func:`send_ipc_request_async`);
+        the app passes its subscribed connection's
+        :meth:`AsyncEventStream.send`.
+    """
+
+    def __init__(self, send: AsyncSend | None = None) -> None:
+        self._send = send
+
+    async def _request(self, method: str, params: dict) -> dict | None:
+        """Send a request and return its result.
+
+        :raises RequestFailed: when no reply came.
+        """
+        send = self._send if self._send is not None else send_ipc_request_async
+        ok, result, error = await send(method, params)
+        if not ok:
+            raise RequestFailed(error)
+        return result
+
+    async def _call(self, call: _Call) -> Any:
+        return call.read(await self._request(call.method, call.params))
+
+    # -- downloads --------------------------------------------------------
+    async def add(self, url: str, output_path: Path | None = None) -> Added:
+        """As :meth:`ServiceAPI.add`."""
+        return await self._call(_add(url, output_path))
+
+    async def list_downloads(self) -> list[DownloadInfo]:
+        """As :meth:`ServiceAPI.list_downloads`."""
+        return await self._call(_list())
+
+    async def history(self, statuses: Iterable[str]) -> list[DownloadInfo]:
+        """As :meth:`ServiceAPI.history`."""
+        return await self._call(_history(statuses))
+
+    async def info(self, download_id: int) -> DownloadInfo:
+        """As :meth:`ServiceAPI.info`."""
+        return await self._call(_info(download_id))
+
+    async def flushable(self, delete_all: bool = False) -> list[DownloadInfo]:
+        """As :meth:`ServiceAPI.flushable`."""
+        try:
+            if delete_all:
+                return await self.list_downloads()
+            return await self.history(FLUSHABLE_STATUSES)
+        except ServiceError:
+            return []
+
+    async def delete(self, download_ids: Sequence[int]) -> int:
+        """As :meth:`ServiceAPI.delete`."""
+        return await self._call(_delete(download_ids))
+
+    # -- one download's state ---------------------------------------------
+    async def pause(self, download_id: int) -> Changed:
+        """As :meth:`ServiceAPI.pause`."""
+        return await self._call(_change(PAUSE_DOWNLOAD, download_id))
+
+    async def resume(self, download_id: int) -> Changed:
+        """As :meth:`ServiceAPI.resume`."""
+        return await self._call(_change(RESUME_DOWNLOAD, download_id))
+
+    async def cancel(self, download_id: int) -> Changed:
+        """As :meth:`ServiceAPI.cancel`."""
+        return await self._call(_change(CANCEL_DOWNLOAD, download_id))
+
+    async def retry(self, download_id: int) -> Changed:
+        """As :meth:`ServiceAPI.retry`."""
+        return await self._call(_change(RETRY_DOWNLOAD, download_id))
+
+    async def verify(
+        self, download_id: int, expected_sha256: str | None = None
+    ) -> Verification:
+        """As :meth:`ServiceAPI.verify`."""
+        return await self._call(_verify(download_id, expected_sha256))
+
+    # -- every eligible download (--all) ----------------------------------
+    async def pause_all(self) -> BulkResult:
+        """As :meth:`ServiceAPI.pause_all`."""
+        return await self._call(_bulk(BULK_PAUSE_DOWNLOADS))
+
+    async def resume_all(self) -> BulkResult:
+        """As :meth:`ServiceAPI.resume_all`."""
+        return await self._call(_bulk(BULK_RESUME_DOWNLOADS))
+
+    async def retry_all(self) -> BulkResult:
+        """As :meth:`ServiceAPI.retry_all`."""
+        return await self._call(_bulk(BULK_RETRY_DOWNLOADS))
+
+    async def verify_all(self) -> BulkResult:
+        """As :meth:`ServiceAPI.verify_all`."""
+        return await self._call(_bulk(BULK_VERIFY_DOWNLOADS))
+
+    # -- the service ------------------------------------------------------
+    async def health(self) -> Health:
+        """As :meth:`ServiceAPI.health`."""
+        return await self._call(_health())
 
 
 # -- the event stream -----------------------------------------------------
@@ -728,10 +925,96 @@ class EventStream:
         return True, result, None
 
 
+class AsyncEventStream:
+    """A connection subscribed to the service's event stream, on an asyncio loop.
+
+    The async form of :class:`EventStream`: the same snapshot, then each
+    change, in order (:meth:`read_event`), and requests on the same connection
+    (:meth:`send`, a transport for :class:`AsyncServiceAPI`). It starts no
+    thread: a reader task on the loop reads the socket.
+
+    :param client: The connection: an
+        :class:`~forgedl.service.async_client.AsyncIPCClient` (:meth:`at`
+        makes one), or a stand-in with its methods.
+    """
+
+    def __init__(self, client) -> None:
+        self._client = client
+
+    @classmethod
+    def at(cls, socket_path: Path) -> AsyncEventStream:
+        """A stream on the service's socket at ``socket_path``, not yet connected."""
+        return cls(AsyncIPCClient(socket_path))
+
+    @classmethod
+    async def open(
+        cls,
+        socket_path: Path,
+        *,
+        connect_timeout: float = 5.0,
+        timeout: float = DEFAULT_TIMEOUT,
+    ) -> AsyncEventStream:
+        """Connect to the service at ``socket_path`` and subscribe.
+
+        :raises ServiceNotRunning: when nothing listens there.
+        :raises RequestFailed: when the service did not subscribe it.
+        """
+        stream = cls.at(socket_path)
+        if not await stream.connect(timeout=connect_timeout):
+            raise ServiceNotRunning(NOT_RUNNING)
+        try:
+            await stream.subscribe(timeout=timeout)
+        except ServiceError:
+            await stream.disconnect()
+            raise
+        return stream
+
+    async def connect(self, timeout: float = 5.0) -> bool:
+        """Connect; False when nothing listens on the socket."""
+        return await self._client.connect(timeout=timeout)
+
+    async def subscribe(self, timeout: float = DEFAULT_TIMEOUT) -> None:
+        """Subscribe, or ask for a fresh snapshot when subscribed.
+
+        :raises RequestFailed: when the service did not subscribe it.
+        """
+        error = await self._client.subscribe(timeout=timeout)
+        if error is not None:
+            raise RequestFailed(error)
+
+    async def read_event(self, timeout: float | None = None) -> dict | None:
+        """The next event.
+
+        Waits up to ``timeout`` seconds (None: until one comes). Returns None
+        when none came in time, and once the connection has gone and each
+        event it brought has been read.
+        """
+        return await self._client.read_event(timeout=timeout)
+
+    def is_connected(self) -> bool:
+        """Whether the connection is up."""
+        return self._client.is_connected()
+
+    async def disconnect(self) -> None:
+        """Close the connection. Safe to call twice."""
+        await self._client.disconnect()
+
+    async def send(self, method: str, params: dict) -> Reply:
+        """Send one request on this connection (an :data:`AsyncSend`)."""
+        if not self._client.is_connected():
+            return False, None, NOT_CONNECTED
+        result, error = await self._client.send_request(method, params)
+        if error is not None:
+            return False, None, error
+        return True, result, None
+
+
 __all__ = [
     "FLUSHABLE_STATUSES",
     "NOT_RUNNING",
     "Added",
+    "AsyncEventStream",
+    "AsyncServiceAPI",
     "BulkItem",
     "BulkResult",
     "BulkSummary",
@@ -757,6 +1040,7 @@ __all__ = [
     "get_lifecycle",
     "is_running",
     "send_ipc_request",
+    "send_ipc_request_async",
     "service_status",
     "start_service",
     "stop_service",

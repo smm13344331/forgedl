@@ -177,6 +177,36 @@
   `tests/test_config.py` (the setting) and `tests/test_event_stream.py` (the
   update's shape, its fold, and the app redrawing on updates only)
 
+### ✅ COMPLETED - The App's Service I/O on One asyncio Loop (#7)
+- The interactive app ran prompt_toolkit's loop, plus a producer thread that read
+  the service, a pool of four threads for its commands and the IPC client's reader
+  thread. Enter waited on the command's result on the loop's own thread, so a slow
+  request froze typing and redrawing until it answered. The app now runs its
+  service I/O as tasks on prompt_toolkit's loop and starts no thread beside it
+- The client API has an async form: `AsyncServiceAPI` (each request of
+  `ServiceAPI` as a coroutine, with the same parameters, result and errors) and
+  `AsyncEventStream`, over `forgedl.service.async_client.AsyncIPCClient`, which
+  reads and writes the socket with asyncio streams. Each request is defined once
+  and sent by both forms
+- `ServiceProducer`'s thread and its thread pool (`run_on_pool`) are gone: its
+  stream task reads the events and changes the app's state, on the loop only;
+  each command that needs the service is a task of its own, and its answer shows
+  in the output area when it comes. A command that waits holds up neither input,
+  nor redraw, nor another command
+- On exit, also while reconnecting or while a command waits, every task is
+  cancelled and awaited and the connection closed
+- The CLI keeps the synchronous client and `ServiceAPI`; its behaviour and
+  output are unchanged
+- Tests: `tests/test_async_client.py` (the async client and stream on a stand-in
+  service on the test's loop), `tests/test_app_loop.py` (the whole app on its loop
+  with a slow, a hung and a vanished stand-in service: input, redraw and another
+  command while a request waits; exit while reconnecting and with commands
+  waiting leaves no task and no thread; no thread in the app's or the async
+  client's code), `tests/test_api.py` (each request asked and answered alike by
+  both forms), `tests/test_event_stream.py` (the producer on the loop, the state
+  changed only there) and a PTY test that the running app's process has one
+  thread
+
 ### ⚠️ PENDING - Verification
 - Chunk verification methods implemented
 - State transition infrastructure available

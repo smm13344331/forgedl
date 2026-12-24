@@ -363,19 +363,26 @@ connection that subscribes, the service's event stream.
   full an event is dropped but its number is used, and the client sees the gap.
   Subscribing again on the same connection empties the queue and sends a fresh
   snapshot first.
-- **`client.py`** - `IPCClient`, the one client of the IPC socket. One reader
-  thread reads every frame: a reply goes to the request with its `id`, an event to
-  a queue (`read_event`). Requests may come from several threads; when the service
-  closes the connection, waiting requests fail at once. Its users:
-  - the client API's `EventStream` (9.3), the connection of the interactive app
-    (`interactive/producer.py`) and of `download --watch`
+- **`client.py`** - `IPCClient`, the synchronous client of the IPC socket, the
+  CLI's. One reader thread reads every frame: a reply goes to the request with its
+  `id`, an event to a queue (`read_event`). Requests may come from several threads;
+  when the service closes the connection, waiting requests fail at once. Its users:
+  - the client API's `EventStream` (9.3), the connection of `download --watch`
     (`cli.WatchProgressHandler`);
   - `ServiceLifecycle.send_ipc_request` and `send_shutdown`, which the client
     API's requests from the CLI go through.
 
-  `client.py` is also the one place a client opens a Unix socket
+  `client.py` is also the one place a synchronous client opens a Unix socket
   (`open_unix_socket`, and `socket_accepts` for the lifecycle's is-it-running
   check).
+- **`async_client.py`** - `AsyncIPCClient`, the same client on an asyncio loop:
+  the same frames, requests, replies and events, read and written with asyncio
+  streams (`asyncio.open_unix_connection`). Each connection has one reader task: a
+  reply resolves the future of the request with its `id`, an event goes to the
+  connection's queue. When the service closes the connection, waiting requests
+  fail at once, and `read_event` returns the events that came before, then None.
+  It starts no thread and runs nothing in an executor. Its user is the client
+  API's `AsyncEventStream` (9.3), the interactive app's connection.
 - **`telemetry.py`** - `TelemetryCollector`, the live numbers of the running
   downloads from the progress callbacks. It feeds the stream: the service builds
   its `progress` updates from it and lays it over the database's records in a
@@ -400,16 +407,34 @@ connection that subscribes, the service's event stream.
     first does, its updates carry the numbers of its database record.
 
 The interactive app (`src/forgedl/interactive/`) is what `forgedl` opens with no
-arguments; the Textual `tui/` package of 9.1 was retired before it. Its
-`ServiceProducer` holds one subscription: it publishes each change to the app's
-state, asks for a fresh snapshot after a gap, and when the service goes it
-shows the app disconnected and reconnects with a backoff that doubles from
-0.25 s up to 5 s, rebuilding the list from the new snapshot. The app redraws
-when its state is published, so on each event (up to 10 progress updates a
-second per running download); it has no timer of its own, and nothing is
-redrawn while nothing changes. It keeps the chunks each update carries but does
-not draw them yet. `download --watch` (`cli.WatchProgressHandler`) reads the
-same stream.
+arguments; the Textual `tui/` package of 9.1 was retired before it. It runs on
+one asyncio loop, prompt_toolkit's, and starts no thread beside it:
+
+- `ServiceProducer` (`interactive/producer.py`) owns the app's service I/O, as
+  tasks on that loop, through the client API's async form (9.3). Its stream task
+  holds one subscription: it publishes each change to the app's state, asks for
+  a fresh snapshot after a gap, and when the service goes it shows the app
+  disconnected and reconnects with a backoff that doubles from 0.25 s up to 5 s,
+  rebuilding the list from the new snapshot.
+- Each command that needs the service (`interactive/app.py`, `CommandExecutor`)
+  is a task of its own (`ServiceProducer.spawn`), sent on the subscribed
+  connection. Enter returns at once and the answer shows in the output area
+  when it comes, so a slow or hung request blocks neither typing nor redrawing,
+  and commands run side by side. `help`, `clear` and `exit` need no service and
+  answer at once.
+- The app's state (`AppState`) is changed only on the loop, by the stream task;
+  its publish and subscribe drive the redraw.
+- The service is started, when it is not running, before the loop starts
+  (starting it waits for its socket). Then the producer connects (waiting up to
+  2 s for the snapshot) and the prompt_toolkit app runs. On exit, also while it
+  reconnects or a command waits, every task of the producer is cancelled and
+  awaited and the connection closed, so no task is left pending.
+
+The app redraws when its state is published, so on each event (up to 10
+progress updates a second per running download); it has no timer of its own,
+and nothing is redrawn while nothing changes. It keeps the chunks each update
+carries but does not draw them yet. `download --watch` (`cli.WatchProgressHandler`)
+reads the same stream with the synchronous client.
 
 ## 9.3 The client API (`src/forgedl/api.py`)
 
@@ -419,11 +444,18 @@ It imports no Rich, Typer or prompt_toolkit; what to print is the front end's.
 - **`ServiceAPI`** - every request, with typed parameters and a typed result:
   `add`, `list_downloads`, `info`, `pause`, `resume`, `cancel`, `retry`, `verify`,
   their `--all` forms (`pause_all`, `resume_all`, `retry_all`, `verify_all`),
-  `flushable` and `delete` (flush), and `health`. It sends through a transport:
-  the CLI's sends each request on a connection of its own (`send_ipc_request`);
-  the app's sends on its subscribed connection (`EventStream.send`).
-- **`EventStream`** - a connection subscribed to the event stream (9.2): the
-  app's producer and `download --watch` read it, and subscribe again after a gap.
+  `flushable` and `delete` (flush), and `health`. It sends through a transport;
+  the CLI's sends each request on a connection of its own (`send_ipc_request`).
+- **`EventStream`** - a connection subscribed to the event stream (9.2):
+  `download --watch` reads it, and subscribes again after a gap.
+- **The async forms** - `AsyncServiceAPI` has each request of `ServiceAPI` as a
+  coroutine, with the same parameters, result and errors, and `AsyncEventStream`
+  is `EventStream` on an asyncio loop (`service/async_client.py`). The interactive
+  app uses them on prompt_toolkit's loop: its producer reads the stream and its
+  commands send on the subscribed connection (`AsyncEventStream.send`). Each
+  request is defined once (its method, parameters and how its result is read)
+  and sent by both forms, so the CLI's synchronous path and the app's async one
+  ask the same and read the answer alike.
 - **The service** - `ensure_service` (the app, and `download`), `start_service`,
   `stop_service`, `is_running` and `service_status` (the `service` commands).
 - **Errors** - an operation that does not succeed raises a `ServiceError`, whose

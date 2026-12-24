@@ -8,8 +8,8 @@ event stream alike:
     N bytes   payload: one JSON object, UTF-8
 
 This module is the one place that encodes and reads that frame. The IPC server
-and client (``ipc.py``, ``client.py``) and the event stream (``stream.py``)
-all use it.
+and clients (``ipc.py``, ``client.py``, ``async_client.py``) and the event
+stream (``stream.py``) all use it.
 
 Reading from a blocking socket waits with ``poll`` rather than the socket's own
 timeout, so a thread that reads never changes the timeout another thread's

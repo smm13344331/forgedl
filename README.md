@@ -36,7 +36,9 @@ Running `forgedl` without arguments launches an interactive CLI dashboard that:
   of every download when it connects, then each change as it happens (a
   running download's progress up to 10 times a second, see
   `progress_interval_ms` below), redrawing only when something changed
-- Allows download management through typed commands
+- Allows download management through typed commands; each command's answer shows
+  when it comes, and typing and the display go on while a command waits for the
+  service
 - Shows download status, progress, and speed
 - Shows when the service is gone (`DISCONNECTED`), reconnects by itself when it
   is back, and rebuilds the list from the service's new snapshot
@@ -153,8 +155,10 @@ Forge-DL uses a client-server architecture:
 1. **CLI Dashboard** - The interactive terminal interface (`src/forgedl/interactive/`)
 2. **Background Service** - Manages downloads independently
 3. **IPC** - Unix domain socket communication between client and service; the
-   dashboard and the CLI commands share one client API (`forgedl.api`) over one
-   IPC client (`forgedl.service.client`)
+   dashboard and the CLI commands share one client API (`forgedl.api`): the CLI
+   commands use its synchronous form (`forgedl.service.client`), and the dashboard
+   its asyncio form (`forgedl.service.async_client`), which runs the dashboard's
+   service I/O on the dashboard's own loop
 4. **Database** - SQLite persistence for download state
 5. **Download Engine** - Handles actual HTTP downloads with chunked parallelism
 

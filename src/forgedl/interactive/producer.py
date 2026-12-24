@@ -1,17 +1,21 @@
-"""Background producer: the service's event stream -> immutable :class:`AppState`.
+"""The app's service I/O: the service's event stream -> immutable :class:`AppState`.
 
-This module runs a **single producer thread** that owns all network I/O to the
-background service. It keeps the render and command loops completely free of
-blocking socket operations.
+The producer owns every exchange between the interactive app and the
+background service, and runs it as asyncio tasks on prompt_toolkit's loop:
+one task reads the stream, and each command the user sends is a task of its
+own (:meth:`ServiceProducer.spawn`). It starts no thread and runs nothing in an
+executor, so the app's state changes only on the loop, and a slow or hung
+request waits in its own task while input and redraw go on.
 
-It reaches the service only through the client API (:mod:`forgedl.api`).
+It reaches the service only through the client API's async form
+(:class:`forgedl.api.AsyncEventStream`, :class:`forgedl.api.AsyncServiceAPI`).
 Responsibilities:
 
-- Ensure the background service is running (:func:`forgedl.api.ensure_service`).
+- Ensure the background service is running (:func:`forgedl.api.ensure_service`),
+  before the loop starts.
 - Connect and subscribe to the service's event stream
-  (:class:`forgedl.api.EventStream`, :mod:`forgedl.service.events`): a
-  snapshot of every download with its chunks, then one typed event per
-  change, each with a sequence number.
+  (:mod:`forgedl.service.events`): a snapshot of every download with its
+  chunks, then one typed event per change, each with a sequence number.
 - Fold each event into the downloads (:class:`StreamState`) and publish an
   immutable :class:`AppSnapshot` to the shared :class:`AppState`.
 - When a sequence number is skipped (an event was lost), ask the service for a
@@ -19,22 +23,22 @@ Responsibilities:
 - When the service goes (it died or restarts), show the app disconnected and
   reconnect with a capped backoff; the new subscription's snapshot rebuilds
   the list.
+- On exit (:meth:`ServiceProducer.stop`), cancel and await every task it
+  started, also while it waits to reconnect, and close the connection.
 
-The loop never blocks input or rendering: it reads events with a bounded
-timeout and yields between them.
-
-The command interface must never touch the socket directly; it hands parsed
-commands to the injected ``CommandExecutor``, which sends them through the
-client API on the producer's connection (:attr:`ServiceProducer.api`).
+The command interface never touches the socket; the app's command executor
+sends each command through :attr:`ServiceProducer.api`, on the producer's
+connection, in a task the producer owns.
 """
 
 from __future__ import annotations
 
-import concurrent.futures
-import threading
+import asyncio
 import time
+from collections.abc import Coroutine
+from typing import Any
 
-from ..api import EventStream, ServiceAPI, ServiceError, ensure_service
+from ..api import AsyncEventStream, AsyncServiceAPI, ServiceError, ensure_service
 from ..service.events import EventDecoder, Outcome, StreamState
 from ..service.lifecycle import ServiceLifecycle
 from .app_state import AppSnapshotBuilder, AppState
@@ -44,8 +48,6 @@ from .app_state import AppSnapshotBuilder, AppState
 RECONNECT_FIRST = 0.25
 RECONNECT_CAP = 5.0
 
-# How long one read of the event queue waits, so the loop sees a stop soon.
-_READ_TIMEOUT = 0.25
 # How long the first connect waits for the snapshot before the app starts.
 _SNAPSHOT_WAIT = 2.0
 _SUBSCRIBE_TIMEOUT = 5.0
@@ -60,13 +62,13 @@ def next_backoff(delay: float, cap: float = RECONNECT_CAP) -> float:
 
 
 class ServiceProducer:
-    """Owns all service I/O and publishes immutable snapshots.
+    """Owns the app's service I/O, as tasks on its loop, and publishes snapshots.
 
     :param app_state: The shared, immutable snapshot bus.
     :param lifecycle: Service lifecycle manager (socket paths, start/stop).
-    :param ipc_client: The connection: an :class:`~forgedl.api.EventStream`,
-        or the :class:`~forgedl.service.client.IPCClient` (or a stand-in) one
-        is made around.
+    :param ipc_client: The connection: an :class:`~forgedl.api.AsyncEventStream`,
+        or the :class:`~forgedl.service.async_client.AsyncIPCClient` (or a
+        stand-in) one is made around.
     :param decoder: Decodes the stream (skips and logs what it cannot read).
     :param reconnect_first: The first wait after the connection goes.
     :param reconnect_cap: The longest wait between reconnect attempts.
@@ -84,41 +86,41 @@ class ServiceProducer:
     ) -> None:
         self._state = app_state
         self._lifecycle = lifecycle
-        if not isinstance(ipc_client, EventStream):
-            ipc_client = EventStream(ipc_client)
+        if not isinstance(ipc_client, AsyncEventStream):
+            ipc_client = AsyncEventStream(ipc_client)
         self._ipc = ipc_client
         # The commands' requests, sent on the subscribed connection.
-        self.api = ServiceAPI(send=self._ipc.send)
+        self.api = AsyncServiceAPI(send=self._ipc.send)
         self._stream = StreamState(decoder)
-        self._thread: threading.Thread | None = None
-        self._stop = threading.Event()
+        self._reader: asyncio.Task | None = None  # reads the stream
+        self._tasks: set[asyncio.Task] = set()  # the commands' tasks
         self._reconnect_first = reconnect_first
         self._reconnect_cap = reconnect_cap
         self._delay = reconnect_first
         self._next_attempt = 0.0
         self._subscribed = False
-        # Shared worker pool for command round-trips. The command executor
-        # runs every command here (off the ptk event-loop thread), so a slow
-        # request can never block typing or stop the render loop.
-        self._pool: concurrent.futures.ThreadPoolExecutor | None = None
 
     # -- lifecycle -------------------------------------------------------
     def ensure_service(self) -> bool:
-        """Ensure the background service is running."""
+        """Ensure the background service is running.
+
+        It blocks while the service starts, so the app calls it before its
+        loop runs.
+        """
         try:
             ensure_service(self._lifecycle)
         except ServiceError:
             return False
         return True
 
-    def connect(self) -> bool:
+    async def connect(self) -> bool:
         """Connect, subscribe and apply the first snapshot.
 
         Waits up to two seconds for the snapshot. When the service cannot be
-        reached, the app shows it disconnected and the producer loop keeps
+        reached, the app shows it disconnected and the stream task keeps
         trying (:meth:`start`).
         """
-        if not self._open():
+        if not await self._open():
             self._lost(NOT_CONNECTED)
             return False
         deadline = time.monotonic() + _SNAPSHOT_WAIT
@@ -126,53 +128,57 @@ class ServiceProducer:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            message = self._ipc.read_event(timeout=remaining)
+            message = await self._ipc.read_event(timeout=remaining)
             if message is None:
                 break
-            self._handle(message)
+            await self._handle(message)
         return True
 
     def start(self) -> None:
-        """Start the producer loop and command pool in daemon threads."""
-        if self._thread and self._thread.is_alive():
+        """Start the stream task on the running loop."""
+        if self._reader is not None and not self._reader.done():
             return
-        self._stop.clear()
-        self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
-        self._thread = threading.Thread(
-            target=self._loop, name="forgedl-producer", daemon=True
+        self._reader = asyncio.get_running_loop().create_task(
+            self._run(), name="forgedl-stream"
         )
-        self._thread.start()
 
-    def run_on_pool(self, fn, *args, **kwargs):
-        """Submit ``fn`` to the shared command pool, returning a Future.
+    def spawn(self, coro: Coroutine[Any, Any, Any]) -> asyncio.Task:
+        """Run ``coro`` (a command) as a task on the running loop.
 
-        The executor's command methods (``execute``) run here, off the ptk
-        event-loop thread. The Future is never cancelled; it completes on its
-        own so callers can block on its result.
+        The producer keeps the task until it ends, and :meth:`stop` cancels it
+        if it has not.
         """
-        return self._pool.submit(fn, *args, **kwargs)
+        task = asyncio.get_running_loop().create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
 
-    def stop(self) -> None:
-        """Stop the producer loop and disconnect."""
-        self._stop.set()
-        if self._thread:
-            self._thread.join(timeout=3.0)
-        try:
-            self._ipc.disconnect()
-        except Exception:
-            pass
+    def pending_tasks(self) -> list[asyncio.Task]:
+        """The producer's tasks that have not ended: the stream's and the
+        commands'."""
+        tasks = [*self._tasks, self._reader]
+        return [task for task in tasks if task is not None and not task.done()]
+
+    async def stop(self) -> None:
+        """Cancel and await every task the producer started, then disconnect."""
+        tasks = self.pending_tasks()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._reader = None
+        self._tasks.clear()
+        await self._ipc.disconnect()
 
     # -- connection ------------------------------------------------------
-    def _open(self) -> bool:
+    async def _open(self) -> bool:
         """Connect the client and subscribe; the snapshot follows."""
+        self._stream.reset()
         try:
-            self._ipc.clear_events()  # what a connection that went left behind
-            self._stream.reset()
-            if not self._ipc.connect():
+            if not await self._ipc.connect():
                 return False
-            self._ipc.subscribe(timeout=_SUBSCRIBE_TIMEOUT)
+            await self._ipc.subscribe(timeout=_SUBSCRIBE_TIMEOUT)
         except Exception:
-            self._ipc.disconnect()
+            await self._ipc.disconnect()
             return False
         self._subscribed = True
         self._delay = self._reconnect_first
@@ -185,52 +191,45 @@ class ServiceProducer:
         self._next_attempt = time.monotonic() + self._delay
         self._state.set_connection(service_connected=False, last_error=reason)
 
-    def _reconnect(self) -> None:
+    async def _reconnect(self) -> None:
         """Try once to reconnect; after a failure, wait longer (up to the cap)."""
-        if self._open():
+        if await self._open():
             return
         self._delay = next_backoff(self._delay, self._reconnect_cap)
         self._next_attempt = time.monotonic() + self._delay
 
-    # -- producer loop ---------------------------------------------------
-    def _loop(self) -> None:
-        while not self._stop.is_set():
+    # -- the stream task -------------------------------------------------
+    async def _run(self) -> None:
+        while True:
             if not self._subscribed:
-                wait = self._next_attempt - time.monotonic()
-                if wait > 0:
-                    self._stop.wait(timeout=min(wait, _READ_TIMEOUT))
-                else:
-                    self._reconnect()
+                await asyncio.sleep(max(0.0, self._next_attempt - time.monotonic()))
+                await self._reconnect()
                 continue
-
-            try:
-                message = self._ipc.read_event(timeout=_READ_TIMEOUT)
-            except Exception:
-                message = None
-            if message is not None:
-                self._handle(message)
-            elif not self._ipc.is_connected():
-                # Every event the connection delivered has been applied.
+            message = await self._ipc.read_event()
+            if message is None:
+                # The connection went, and every event it brought is applied.
                 self._lost(CONNECTION_LOST)
+                continue
+            await self._handle(message)
 
-    def _handle(self, message: dict) -> None:
+    async def _handle(self, message: dict) -> None:
         """Apply one stream message; ask for a snapshot after a gap."""
         outcome = self._stream.receive(message)
         if outcome is Outcome.APPLIED:
             self._publish()
         elif outcome is Outcome.GAP:
-            self._request_snapshot()
+            await self._request_snapshot()
 
-    def _request_snapshot(self) -> None:
+    async def _request_snapshot(self) -> None:
         """Subscribe again: the service answers with a fresh snapshot.
 
         Until it arrives no event is applied. When the request fails, the
         connection is dropped and the reconnect brings a snapshot instead.
         """
         try:
-            self._ipc.subscribe(timeout=_SUBSCRIBE_TIMEOUT)
+            await self._ipc.subscribe(timeout=_SUBSCRIBE_TIMEOUT)
         except Exception:
-            self._ipc.disconnect()
+            await self._ipc.disconnect()
 
     def _publish(self) -> None:
         self._state.publish(
