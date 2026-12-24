@@ -88,5 +88,8 @@ is made.
   Chrome-family browser installed as a snap, such as Ubuntu's Chromium, which reads
   no manifest outside its snap and cannot start the helper: it says so instead, and
   README names the snap and Flatpak limit (#61).
+- The test that progress reaches the client within 250 ms judges the 95th percentile
+  of the changes it measures, with a ceiling of 1 s for the slowest, so one slow
+  sample on a busy shared CI runner no longer fails it (#52).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD
