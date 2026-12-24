@@ -619,7 +619,10 @@ def download(
     if not lifecycle.is_service_running():
         started, error = lifecycle.start_detached_service()
         if not started:
-            console.print(f"[red]Error:[/] Could not start background service: {error}")
+            console.print(
+                "[red]Error:[/] Could not start background service: "
+                f"{markup.escape(str(error))}"
+            )
             raise typer.Exit(code=1)
         time.sleep(0.5)  # Give service time to start
 

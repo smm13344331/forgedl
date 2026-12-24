@@ -66,6 +66,20 @@
 - Tests: a local fake server that gzips unless asked for identity, and one that
   gzips even when asked (as a proxy may), in `tests/test_downloader.py`
 
+### ✅ COMPLETED - Long Runtime Paths and Service Start Errors
+- When a socket path in the runtime folder would pass the Unix limit (108 bytes on
+  Linux), the service and every client use the same short path in a private 0700
+  folder, `/tmp/forgedl-<uid>`; if none can be used, the start fails naming the path
+  and the limit
+- A service whose start fails stops its background task and exits with code 1
+  (it used to spin and never exit), and `forgedl service start` prints the service's
+  own error from its log instead of only "failed to start within timeout"
+- Tests stop every service they start, also when the start fails, and the run fails if
+  one outlives it (`tests/conftest.py`); the socket tests no longer need a short
+  `--basetemp`, so CI runs in the runner's own temporary folder
+- Tests: `tests/test_socket_path.py` (a 150-character runtime folder starts and a
+  client connects; a start failure's cause reaches the CLI)
+
 ### ⚠️ PENDING - Verification
 - Chunk verification methods implemented
 - State transition infrastructure available
