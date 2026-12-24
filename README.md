@@ -186,6 +186,19 @@ ruff check .
 The rules ruff checks (`E4`, `E7`, `E9`, `F`, `I`, `UP`, `B`) are set in
 `[tool.ruff.lint]` of `pyproject.toml`; the whole tree passes them.
 
+### Continuous integration
+
+GitHub Actions runs `.github/workflows/ci.yml` on every pull request and every push to
+`main`, on Ubuntu with Python 3.10 (the oldest Python ForgeDL supports) and the newest
+stable Python. Each run:
+
+1. installs the project and its dev tools from `uv.lock` (`uv sync --locked --extra dev`);
+2. runs `ruff check .`;
+3. runs the test suite, the pseudo-terminal tests in `tests/test_interactive_pty.py`
+   included, with `pytest --ignore=tests/test_dashboard.py --basetemp=/tmp/fdl`. The
+   legacy dashboard's tests are left out because they do not pass yet, and the short
+   temporary folder keeps the service tests' socket paths under the length limit.
+
 ## Documentation
 
 For detailed command documentation, see [COMMANDS.md](COMMANDS.md).
