@@ -81,8 +81,26 @@ class Chunk:
 
 2. **Fallback to GET** if HEAD fails or returns 405
 
+### Content Encoding
+Every request of a download sends `Accept-Encoding: identity`: the HEAD size
+request and its GET fallback, the 1-byte range probe, every chunk and the
+one-stream GET. A server that compresses its answers (raw.githubusercontent.com
+gzips unless asked for identity) would otherwise report the compressed size and
+a weak ETag, and serve byte ranges of the compressed stream instead of the file.
+
+- The one-stream GET takes its expected size, ETag and Last-Modified only from
+  an identity answer. A compressed answer (a server or proxy that compresses
+  anyway) leaves the size unknown and keeps no validator, so an interrupted
+  stream starts over rather than resuming.
+- A weak ETag (`W/...`) is never sent in `If-Range`, since it never matches
+  there; Last-Modified stands in when known, else no `If-Range` is sent.
+
 ### Range Support
-- If `Accept-Ranges: bytes` in response → range requests supported
+- The 1-byte probe (`Range: bytes=0-0`) decides between chunks and one stream
+- When its answer cannot be used for chunks (a 200 to the range request, a
+  `Content-Encoding` other than identity, a body of the wrong length) → the
+  file downloads in one stream from the start; it fails only if that fails
+- A malformed 206 otherwise (missing or wrong `Content-Range`) → protocol error
 - If response is 416 → invalid range
 - If server ignores Range header → sequential fallback
 

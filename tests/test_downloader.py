@@ -1,13 +1,19 @@
 """Tests for Forge-DL HTTP downloader."""
 
 import asyncio
+import gzip
+import hashlib
 from pathlib import Path
 
 import pytest
 from aiohttp import web
 
 from forgedl.database import DownloadDatabase
-from forgedl.downloader import DownloadError, DownloadManager
+from forgedl.downloader import (
+    DownloadError,
+    DownloadManager,
+    if_range_validator,
+)
 from forgedl.models import (
     Chunk,
     ChunkStatus,
@@ -1117,10 +1123,10 @@ async def test_reject_malformed_206_probe_response(
 
 
 @pytest.mark.asyncio
-async def test_reject_incorrect_probe_body_length(
+async def test_probe_with_wrong_content_length_means_one_stream(
     tmp_path: Path,
 ) -> None:
-    """Reject a probe response whose body is larger than one byte."""
+    """A probe answer announcing more than one byte cannot be used for chunks."""
 
     manager = DownloadManager()
     config = DownloadConfig()
@@ -1137,20 +1143,13 @@ async def test_reject_incorrect_probe_body_length(
 
     session = FakeSession(response)
 
-    with pytest.raises(DownloadError) as exc_info:
-        await manager._detect_range_support(
-            session,
-            "http://example.com/file",
-        )
-
-    error_message = str(exc_info.value).lower()
-
-    assert (
-        "body" in error_message
-        or "length" in error_message
+    result = await manager._detect_range_support(
+        session,
+        "http://example.com/file",
     )
 
-    assert not exc_info.value.retryable
+    assert result is False
+    assert response.content.bytes_read == 0
 
 
 @pytest.mark.asyncio
@@ -1173,13 +1172,13 @@ async def test_confirm_probe_body_consumption_is_bounded(
 
     session = FakeSession(response)
 
-    with pytest.raises(DownloadError) as exc_info:
-        await manager._detect_range_support(
-            session,
-            "http://example.com/file",
-        )
+    # A body of the wrong length means one stream, not a failure.
+    result = await manager._detect_range_support(
+        session,
+        "http://example.com/file",
+    )
 
-    assert "body" in str(exc_info.value).lower()
+    assert result is False
 
     assert response.content.read_sizes == [2]
     assert response.content.bytes_read == 2
@@ -5001,3 +5000,446 @@ async def test_successful_assembly_removes_temp_storage(
             database.close()
     finally:
         await runner.cleanup()
+
+
+# ---------------------------------------------------------------------------
+# Servers that compress their answers
+# ---------------------------------------------------------------------------
+
+COMPRESSIBLE_PAYLOAD = b"".join(
+    f"ForgeDL compressed-answer test line {index:04d}\n".encode()
+    for index in range(200)
+)
+
+STRONG_ETAG = '"file-etag"'
+WEAK_ETAG = 'W/"file-etag"'
+LAST_MODIFIED = "Wed, 23 Dec 2026 10:00:00 GMT"
+
+RecordedRequests = list[tuple[str, dict[str, str]]]
+
+
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def identity_asked(requests: RecordedRequests) -> bool:
+    """Return whether every recorded request asked for identity."""
+
+    return all(
+        headers.get("Accept-Encoding") == "identity"
+        for _method, headers in requests
+    )
+
+
+def get_ranges(requests: RecordedRequests) -> list[str | None]:
+    """Return the Range header of every recorded GET, in order."""
+
+    return [
+        headers.get("Range")
+        for method, headers in requests
+        if method == "GET"
+    ]
+
+
+def chunked_config() -> DownloadConfig:
+    """A config that splits COMPRESSIBLE_PAYLOAD into several chunks."""
+
+    return DownloadConfig(
+        chunk_size=2048,
+        min_chunk_size=1024,
+        max_concurrent_chunks_per_file=2,
+        max_http_requests=4,
+        retry_attempts=0,
+    )
+
+
+@pytest.fixture
+def chunk_home(tmp_path: Path, monkeypatch) -> Path:
+    """Keep chunk temp files, kept under the home folder, inside tmp_path."""
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    return home
+
+
+@pytest.fixture
+async def compressing_server():
+    """Start local servers that gzip their answers like raw.githubusercontent.com.
+
+    Asked with gzip allowed, a server gzips the file and serves the compressed
+    stream: its size, byte ranges of it and a weak ETag. Asked for identity, it
+    serves the file: its size, byte ranges of it and a strong ETag. Options:
+
+    - ``always_gzip``: gzip every answer even when identity was asked for, as a
+      proxy may;
+    - ``ignore_range``: answer a range request with the whole file (200);
+    - ``wrong_length_probe``: answer the one-byte probe with two bytes;
+    - ``head_allowed``: answer HEAD (else 405, so the size comes from a GET);
+    - ``weak_identity_etag``: give the identity answers a weak ETag too.
+
+    An If-Range matches only the strong ETag or the Last-Modified date: a weak
+    ETag never matches, so a range request carrying one gets the whole file.
+    """
+
+    runners: list[web.AppRunner] = []
+
+    async def start(
+        *,
+        always_gzip: bool = False,
+        ignore_range: bool = False,
+        wrong_length_probe: bool = False,
+        head_allowed: bool = True,
+        weak_identity_etag: bool = False,
+    ) -> tuple[str, RecordedRequests]:
+        requests: RecordedRequests = []
+        compressed = gzip.compress(COMPRESSIBLE_PAYLOAD, mtime=0)
+
+        def representation(
+            request: web.Request,
+        ) -> tuple[bytes, dict[str, str]]:
+            accept = request.headers.get("Accept-Encoding", "").lower()
+
+            if always_gzip or "gzip" in accept:
+                return compressed, {
+                    "Content-Encoding": "gzip",
+                    "ETag": WEAK_ETAG,
+                    "Last-Modified": LAST_MODIFIED,
+                }
+
+            return COMPRESSIBLE_PAYLOAD, {
+                "ETag": WEAK_ETAG if weak_identity_etag else STRONG_ETAG,
+                "Last-Modified": LAST_MODIFIED,
+            }
+
+        def if_range_matches(
+            request: web.Request,
+            headers: dict[str, str],
+        ) -> bool:
+            if_range = request.headers.get("If-Range")
+
+            if if_range is None:
+                return True
+
+            if if_range.startswith("W/"):
+                return False
+
+            return if_range in (headers["ETag"], headers["Last-Modified"])
+
+        async def handle(request: web.Request) -> web.Response:
+            requests.append((request.method, dict(request.headers)))
+            body, headers = representation(request)
+
+            if request.method == "HEAD":
+                if not head_allowed:
+                    return web.Response(status=405)
+
+                return web.Response(
+                    headers={**headers, "Content-Length": str(len(body))},
+                )
+
+            range_header = request.headers.get("Range")
+
+            if (
+                range_header is None
+                or ignore_range
+                or not if_range_matches(request, headers)
+            ):
+                return web.Response(body=body, headers=headers)
+
+            start_text, end_text = (
+                range_header.removeprefix("bytes=").split("-")
+            )
+            first = int(start_text)
+            last = min(
+                int(end_text) if end_text else len(body) - 1,
+                len(body) - 1,
+            )
+            part = body[first:last + 1]
+
+            if wrong_length_probe and (first, last) == (0, 0):
+                part = body[:2]
+
+            return web.Response(
+                status=206,
+                body=part,
+                headers={
+                    **headers,
+                    "Content-Range": f"bytes {first}-{last}/{len(body)}",
+                },
+            )
+
+        app = web.Application()
+        app.router.add_route("*", "/file", handle)
+
+        runner = web.AppRunner(app)
+        await runner.setup()
+        runners.append(runner)
+
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+
+        port = site._server.sockets[0].getsockname()[1]
+        return f"http://127.0.0.1:{port}/file", requests
+
+    try:
+        yield start
+    finally:
+        for runner in runners:
+            await runner.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"ignore_range": True},
+        {"wrong_length_probe": True},
+    ],
+    ids=["identity-ranges", "200-to-range", "wrong-length-probe"],
+)
+async def test_download_from_server_that_compresses_unless_asked_for_identity(
+    compressing_server,
+    chunk_home: Path,
+    tmp_path: Path,
+    options: dict[str, bool],
+) -> None:
+    """The file arrives whole from a server that gzips unless asked not to."""
+
+    url, requests = await compressing_server(**options)
+    output_path = tmp_path / "README.md"
+    download = make_download(url, output_path)
+
+    await DownloadManager().download_parallel(download, chunked_config())
+
+    assert download.status == DownloadStatus.COMPLETED, download.error
+    assert sha256(output_path.read_bytes()) == sha256(COMPRESSIBLE_PAYLOAD)
+    assert download.total_bytes == len(COMPRESSIBLE_PAYLOAD)
+    assert download.etag == STRONG_ETAG
+    assert identity_asked(requests)
+
+    ranges = get_ranges(requests)
+
+    if options:
+        # The probe's answer cannot be used for chunks: one stream.
+        assert ranges == ["bytes=0-0", None]
+    else:
+        # Asked for identity, the server's ranges are the file's: chunks.
+        assert [method for method, _ in requests].count("HEAD") == 1
+        assert ranges[0] == "bytes=0-0"
+        assert len(ranges) - 1 == len(download.chunks) > 1
+        assert None not in ranges
+
+
+@pytest.mark.asyncio
+async def test_download_falls_back_to_one_stream_when_probe_is_compressed_anyway(
+    compressing_server,
+    chunk_home: Path,
+    tmp_path: Path,
+) -> None:
+    """A server gzipping even when asked for identity gets one stream."""
+
+    url, requests = await compressing_server(always_gzip=True)
+    output_path = tmp_path / "README.md"
+    download = make_download(url, output_path)
+
+    await DownloadManager().download_parallel(download, chunked_config())
+
+    assert download.status == DownloadStatus.COMPLETED, download.error
+    assert sha256(output_path.read_bytes()) == sha256(COMPRESSIBLE_PAYLOAD)
+    assert get_ranges(requests) == ["bytes=0-0", None]
+    assert identity_asked(requests)
+
+    # The compressed Content-Length is never taken as the file's size, and
+    # the compressed stream's validators are not kept to resume against.
+    assert download.total_bytes is None
+    assert download.downloaded_bytes == len(COMPRESSIBLE_PAYLOAD)
+    assert download.etag is None
+    assert download.last_modified is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "always_gzip",
+    [False, True],
+    ids=["identity", "gzip-anyway"],
+)
+async def test_one_stream_download_asks_for_identity(
+    compressing_server,
+    tmp_path: Path,
+    always_gzip: bool,
+) -> None:
+    """The one-stream GET asks for identity and sizes only identity answers."""
+
+    url, requests = await compressing_server(always_gzip=always_gzip)
+    output_path = tmp_path / "README.md"
+    download = make_download(url, output_path)
+
+    await DownloadManager().download(
+        download,
+        DownloadConfig(retry_attempts=0),
+    )
+
+    assert download.status == DownloadStatus.COMPLETED, download.error
+    assert sha256(output_path.read_bytes()) == sha256(COMPRESSIBLE_PAYLOAD)
+    assert [method for method, _ in requests] == ["GET"]
+    assert get_ranges(requests) == [None]
+    assert identity_asked(requests)
+
+    if always_gzip:
+        assert download.total_bytes is None
+        assert download.etag is None
+    else:
+        assert download.total_bytes == len(COMPRESSIBLE_PAYLOAD)
+        assert download.etag == STRONG_ETAG
+
+
+@pytest.mark.asyncio
+async def test_metadata_get_fallback_asks_for_identity(
+    compressing_server,
+    chunk_home: Path,
+    tmp_path: Path,
+) -> None:
+    """With HEAD refused, the one-byte GET for the size asks for identity."""
+
+    url, requests = await compressing_server(head_allowed=False)
+    output_path = tmp_path / "README.md"
+    download = make_download(url, output_path)
+
+    await DownloadManager().download_parallel(download, chunked_config())
+
+    assert download.status == DownloadStatus.COMPLETED, download.error
+    assert sha256(output_path.read_bytes()) == sha256(COMPRESSIBLE_PAYLOAD)
+    assert [method for method, _ in requests].count("HEAD") == 1
+    # The probe, then the size from a one-byte GET after the HEAD's 405.
+    assert get_ranges(requests)[:2] == ["bytes=0-0", "bytes=0-0"]
+    assert download.total_bytes == len(COMPRESSIBLE_PAYLOAD)
+    assert identity_asked(requests)
+
+
+@pytest.mark.asyncio
+async def test_weak_etag_is_never_sent_in_if_range_for_chunks(
+    compressing_server,
+    chunk_home: Path,
+    tmp_path: Path,
+) -> None:
+    """Chunks of a file with a weak ETag carry Last-Modified in If-Range."""
+
+    url, requests = await compressing_server(weak_identity_etag=True)
+    output_path = tmp_path / "README.md"
+    download = make_download(url, output_path)
+
+    await DownloadManager().download_parallel(download, chunked_config())
+
+    # A weak ETag in If-Range would get the whole file for every chunk.
+    assert download.status == DownloadStatus.COMPLETED, download.error
+    assert sha256(output_path.read_bytes()) == sha256(COMPRESSIBLE_PAYLOAD)
+    assert download.etag == WEAK_ETAG
+
+    chunk_requests = [
+        headers
+        for method, headers in requests
+        if method == "GET" and headers.get("Range") != "bytes=0-0"
+    ]
+
+    assert len(chunk_requests) > 1
+    assert all(
+        headers.get("If-Range") == LAST_MODIFIED
+        for headers in chunk_requests
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("last_modified", "expected_if_range"),
+    [(LAST_MODIFIED, LAST_MODIFIED), (None, None)],
+    ids=["with-last-modified", "without-last-modified"],
+)
+async def test_weak_etag_is_never_sent_in_if_range_on_resume(
+    compressing_server,
+    tmp_path: Path,
+    last_modified: str | None,
+    expected_if_range: str | None,
+) -> None:
+    """Resuming a file with a weak ETag never sends it in If-Range."""
+
+    url, requests = await compressing_server(weak_identity_etag=True)
+    output_path = tmp_path / "README.md"
+    output_path.write_bytes(COMPRESSIBLE_PAYLOAD[:100])
+
+    download = make_download(url, output_path)
+    download.etag = WEAK_ETAG
+    download.last_modified = last_modified
+
+    await DownloadManager().download(
+        download,
+        DownloadConfig(retry_attempts=0),
+    )
+
+    assert download.status == DownloadStatus.COMPLETED, download.error
+    assert sha256(output_path.read_bytes()) == sha256(COMPRESSIBLE_PAYLOAD)
+    assert len(requests) == 1
+
+    headers = requests[0][1]
+
+    assert headers["Range"] == "bytes=100-"
+    assert headers.get("If-Range") == expected_if_range
+    assert headers["Accept-Encoding"] == "identity"
+
+
+@pytest.mark.parametrize(
+    ("etag", "last_modified", "expected"),
+    [
+        (STRONG_ETAG, LAST_MODIFIED, STRONG_ETAG),
+        (WEAK_ETAG, LAST_MODIFIED, LAST_MODIFIED),
+        (WEAK_ETAG, None, None),
+        (None, LAST_MODIFIED, LAST_MODIFIED),
+        (None, None, None),
+    ],
+)
+def test_if_range_validator_never_gives_a_weak_etag(
+    etag: str | None,
+    last_modified: str | None,
+    expected: str | None,
+) -> None:
+    assert if_range_validator(etag, last_modified) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("encoding", "expected"),
+    [("gzip", False), ("br", False), ("identity", True)],
+)
+async def test_probe_asks_for_identity_and_rejects_a_compressed_answer(
+    encoding: str,
+    expected: bool,
+) -> None:
+    """A compressed 206 probe means one stream; it is never read."""
+
+    manager = DownloadManager()
+    manager._ensure_http_semaphore(DownloadConfig().max_http_requests)
+
+    response = FakeResponse(
+        status=206,
+        headers={
+            "Content-Range": "bytes 0-0/1926",
+            "Content-Length": "1",
+            "Content-Encoding": encoding,
+        },
+        body=b"\x1f",
+    )
+
+    session = FakeSession(response)
+
+    result = await manager._detect_range_support(
+        session,
+        "http://example.com/file",
+    )
+
+    assert result is expected
+    assert session.request_headers["Range"] == "bytes=0-0"
+    assert session.request_headers["Accept-Encoding"] == "identity"
+
+    if not expected:
+        assert response.content.bytes_read == 0
