@@ -1,0 +1,12 @@
+chunk_size = 8388608
+min_file_size = 2097152
+min_chunk_size = 524288
+max_concurrent_files = 6
+max_concurrent_chunks_per_file = 3
+max_http_requests = 12
+timeout = 45.5
+retry_attempts = 7
+retry_backoff_base = 2.5
+retry_backoff_max = 90.0
+max_redirects = 9
+bandwidth_limit = 2097152

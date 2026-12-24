@@ -1,9 +1,51 @@
 """Tests for Forge-DL configuration management."""
 
+import shutil
+from dataclasses import fields
 from pathlib import Path
+
+import pytest
 
 from forgedl.config import ConfigManager
 from forgedl.models import DownloadConfig
+
+FIXTURES = Path(__file__).parent / "fixtures"
+
+# Config files the toml package (0.10.2) wrote through save_config before
+# ForgeDL moved to tomllib and tomli-w, with the values each was written from.
+# toml left a None out, so the unlimited one has no bandwidth_limit key.
+OLD_TOML_CONFIGS = {
+    "config_toml_0_10_2.toml": DownloadConfig(
+        chunk_size=8 * 1024 * 1024,
+        min_file_size=2 * 1024 * 1024,
+        min_chunk_size=512 * 1024,
+        max_concurrent_files=6,
+        max_concurrent_chunks_per_file=3,
+        max_http_requests=12,
+        timeout=45.5,
+        retry_attempts=7,
+        retry_backoff_base=2.5,
+        retry_backoff_max=90.0,
+        max_redirects=9,
+        bandwidth_limit=2 * 1024 * 1024,
+    ),
+    "config_toml_0_10_2_unlimited.toml": DownloadConfig(
+        chunk_size=2 * 1024 * 1024,
+        max_concurrent_files=2,
+        timeout=15.0,
+        retry_attempts=1,
+        bandwidth_limit=None,
+    ),
+}
+
+
+def assert_same_config(loaded: DownloadConfig, expected: DownloadConfig) -> None:
+    """Assert equal values of the same types (an int stays an int, a float a float)."""
+    assert loaded == expected
+    for item in fields(DownloadConfig):
+        assert type(getattr(loaded, item.name)) is type(
+            getattr(expected, item.name)
+        ), item.name
 
 
 def test_config_path_uses_xdg_config_home(tmp_path: Path, monkeypatch) -> None:
@@ -184,3 +226,63 @@ def test_config_with_all_defaults(tmp_path: Path, monkeypatch) -> None:
     loaded = manager.load_config()
 
     assert loaded == DownloadConfig()
+
+
+def test_non_utf8_config_returns_defaults(tmp_path: Path, monkeypatch) -> None:
+    """A config file that is not UTF-8 (TOML's encoding) gives the defaults."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+
+    manager = ConfigManager()
+    manager.config_dir.mkdir(parents=True)
+    manager.config_file.write_bytes(b"timeout = 10.0\n# \xff\xfe\n")
+
+    assert manager.load_config() == DownloadConfig()
+
+
+@pytest.mark.parametrize("name", sorted(OLD_TOML_CONFIGS))
+def test_config_written_by_old_toml_package_loads(
+    name: str, tmp_path: Path, monkeypatch
+) -> None:
+    """A config.toml the old toml package wrote loads to the values it held."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    expected = OLD_TOML_CONFIGS[name]
+
+    manager = ConfigManager()
+    manager.config_dir.mkdir(parents=True)
+    shutil.copyfile(FIXTURES / name, manager.config_file)
+
+    assert_same_config(manager.load_config(), expected)
+
+    # Writing it back with tomli-w and reading it again keeps every value.
+    manager.save_config(manager.load_config())
+    assert_same_config(manager.load_config(), expected)
+
+
+@pytest.mark.parametrize("bandwidth_limit", [None, 3 * 1024 * 1024])
+def test_save_then_load_round_trip(
+    bandwidth_limit: int | None, tmp_path: Path, monkeypatch
+) -> None:
+    """Every field survives a write then a read; no limit leaves the key out."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+
+    manager = ConfigManager()
+    original = DownloadConfig(
+        chunk_size=16 * 1024 * 1024,
+        min_file_size=4 * 1024 * 1024,
+        min_chunk_size=2 * 1024 * 1024,
+        max_concurrent_files=5,
+        max_concurrent_chunks_per_file=6,
+        max_http_requests=20,
+        timeout=12.25,
+        retry_attempts=4,
+        retry_backoff_base=3.0,
+        retry_backoff_max=45.5,
+        max_redirects=0,
+        bandwidth_limit=bandwidth_limit,
+    )
+
+    manager.save_config(original)
+
+    assert_same_config(manager.load_config(), original)
+    written = manager.get_config_path().read_text(encoding="utf-8")
+    assert ("bandwidth_limit" in written) is (bandwidth_limit is not None)
