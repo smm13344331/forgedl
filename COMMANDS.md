@@ -4,6 +4,17 @@
 command, it runs that command. Every command that talks to the background service
 uses the service's one IPC client (`forgedl.service.client`).
 
+### `forgedl --version`
+
+Print the installed version and exit, without running a command or looking for the
+service. The version is read from the installed package, and its one source is
+`pyproject.toml` (see RELEASING.md).
+
+```
+$ forgedl --version
+forgedl 0.1.0
+```
+
 ## Download Commands
 
 ### `forgedl download <URL>`
@@ -202,7 +213,8 @@ service back with a debug log.
 
 ### `forgedl service status`
 
-Show the current service status.
+Show the current service status. Its `CLI version` line is the installed version,
+as `forgedl --version` prints it.
 
 ## Bulk Operations Summary
 

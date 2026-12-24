@@ -70,6 +70,30 @@ logger = logging.getLogger(__name__)
 client = api.ServiceAPI()
 
 
+def _print_version(value: bool) -> None:
+    """Print forgedl's version and exit (``forgedl --version``).
+
+    The version is the installed package's (:func:`forgedl.api.client_version`),
+    whose one source is ``pyproject.toml``.
+    """
+    if value:
+        typer.echo(f"forgedl {api.client_version()}")
+        raise typer.Exit()
+
+
+@app.callback()
+def _forgedl(
+    version: bool = typer.Option(
+        False,
+        "--version",
+        callback=_print_version,
+        is_eager=True,
+        help="Print forgedl's version and exit.",
+    ),
+) -> None:
+    """A simple and reliable command-line download manager."""
+
+
 def _fail(exc: api.ServiceError) -> NoReturn:
     """Print an operation's error and exit with code 1."""
     console.print(f"[red]Error:[/] {markup.escape(str(exc))}")

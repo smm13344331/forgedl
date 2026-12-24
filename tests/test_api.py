@@ -12,6 +12,7 @@ import inspect
 import subprocess
 import sys
 import textwrap
+from importlib import metadata
 from pathlib import Path
 
 import pytest
@@ -21,6 +22,11 @@ from forgedl.interactive.app import CommandExecutor
 from forgedl.interactive.app_state import AppState
 from forgedl.interactive.command_interface import ParsedCommand
 from forgedl.interactive.producer import ServiceProducer
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    import tomli as tomllib
 
 # A meta path finder that refuses the named top-level packages, so an import
 # of one of them fails at once.
@@ -369,6 +375,40 @@ class TestTheService:
         assert silent.health is None
         assert silent.error == "no answer for HEALTH"
         assert silent.socket_exists is False
+
+
+PROJECT = Path(__file__).resolve().parent.parent
+
+
+def _pyproject_version() -> str:
+    with open(PROJECT / "pyproject.toml", "rb") as file:
+        return tomllib.load(file)["project"]["version"]
+
+
+class TestOneVersion:
+    """#18: the version is written only in pyproject.toml; the code reads it
+    from the installed package's metadata."""
+
+    def test_client_version_is_the_one_in_pyproject(self) -> None:
+        assert api.client_version() == _pyproject_version()
+
+    def test_status_reports_it(self) -> None:
+        status = api.service_status(FakeLifecycle(running=False))
+        assert status.client_version == _pyproject_version()
+
+    def test_unknown_when_the_package_is_not_installed(self, monkeypatch) -> None:
+        def not_installed(name: str) -> str:
+            raise metadata.PackageNotFoundError(name)
+
+        monkeypatch.setattr(metadata, "version", not_installed)
+        assert api.client_version() == "unknown"
+
+    def test_no_source_file_writes_the_version(self) -> None:
+        version = _pyproject_version()
+        for path in sorted((PROJECT / "src" / "forgedl").rglob("*.py")):
+            text = path.read_text(encoding="utf-8")
+            assert "__version__" not in text, path
+            assert f'"{version}"' not in text and f"'{version}'" not in text, path
 
 
 class ScriptedClient:

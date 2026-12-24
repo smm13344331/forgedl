@@ -26,6 +26,8 @@ python -m pip install -e .
 To run the tests with [uv](https://docs.astral.sh/uv/), use `uv run --extra dev pytest`. It installs the project and
 its dev tools from `uv.lock` and runs the tests.
 
+`forgedl --version` prints the installed version (see [Versions and releases](#versions-and-releases)).
+
 ## Usage
 
 ### CLI Dashboard (Default)
@@ -259,6 +261,42 @@ stable Python. Each run:
 3. runs the whole test suite, the pseudo-terminal tests in
    `tests/test_interactive_pty.py` included, with `pytest`, in the runner's own
    temporary folder.
+
+A second job, `lowest`, runs the whole test suite on Python 3.10 with every
+dependency at the oldest version `pyproject.toml` allows (see
+[Dependencies](#dependencies)).
+
+### Dependencies
+
+The dependencies in `pyproject.toml`, the dev extra's included, are ranges: a lower
+bound and no upper cap. `uv.lock` pins the versions that run: development and the
+CI job above install from it, and it stays committed.
+
+The lower bounds are tested: CI's `lowest` job installs each dependency at the
+oldest version its range allows (uv's `lowest-direct` resolution, beside `uv.lock`,
+which it neither reads nor changes) and runs the whole suite. A change that needs a
+newer version of a dependency raises its lower bound in the same pull request. To
+run the same check locally:
+
+```bash
+uv venv /path/to/lowest --python 3.10
+uv pip install --python /path/to/lowest --resolution lowest-direct --editable ".[dev]"
+/path/to/lowest/bin/python -m pytest
+```
+
+Dependencies are updated on purpose. Dependabot (`.github/dependabot.yml`) proposes
+once a week one pull request that updates `uv.lock` and one that updates the GitHub
+Actions; each is merged when its CI is green. A single dependency is updated with
+`uv lock --upgrade-package NAME`, in a pull request of its own.
+
+### Versions and releases
+
+ForgeDL follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The
+version is written only in `pyproject.toml`; `forgedl --version` and
+`forgedl service status` read it from the installed package. Every change is
+listed in [CHANGELOG.md](CHANGELOG.md): each pull request adds its line under
+Unreleased. While the version is 0.x, a minor release may break things.
+[RELEASING.md](RELEASING.md) says how a release is made.
 
 ## Documentation
 
