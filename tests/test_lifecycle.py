@@ -38,6 +38,7 @@ class TestAutomaticServiceStartup:
 
         # Clean up
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(5.0)
         try:
             sock.connect(str(lifecycle.get_socket_path()))
         except Exception:
@@ -116,6 +117,7 @@ class TestAutomaticServiceStartup:
 
         # Connect directly and send a sync request to verify IPC works
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(5.0)
         try:
             sock.connect(str(socket_path))
 
@@ -178,6 +180,7 @@ class TestDashboardExitDoesNotStopService:
 
         # Connect via socket
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(5.0)
         try:
             sock.connect(str(socket_path))
 
@@ -224,6 +227,7 @@ class TestExplicitStopService:
 
         # Connect and send stop service request
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(5.0)
         try:
             sock.connect(str(socket_path))
 
@@ -278,6 +282,7 @@ class TestExplicitStopService:
         # The actual pause logic would be tested in integration tests
         # Here we just verify the endpoint exists and responds
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(5.0)
         try:
             sock.connect(str(lifecycle.get_socket_path()))
 
@@ -319,6 +324,7 @@ class TestServiceShutdown:
         socket_path = lifecycle.get_socket_path()
 
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(5.0)
         try:
             sock.connect(str(socket_path))
 
@@ -500,6 +506,8 @@ class TestConcurrentAccess:
         # Create multiple clients and connect
         sock1 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock1.settimeout(5.0)
+        sock2.settimeout(5.0)
 
         try:
             sock1.connect(str(socket_path))

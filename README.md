@@ -170,6 +170,13 @@ Run tests:
 pytest
 ```
 
+A test that runs longer than 60 seconds fails instead of stalling the run (pytest-timeout;
+`timeout` in `[tool.pytest.ini_options]` of `pyproject.toml`).
+
+The service tests bind Unix sockets under pytest's temporary folder, and a socket path is
+limited to about 108 bytes. When the temporary folder's path is long, give pytest a short
+one, for example `pytest --basetemp=/tmp/fdl`.
+
 Check code quality:
 
 ```bash
