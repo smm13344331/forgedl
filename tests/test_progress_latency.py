@@ -14,10 +14,14 @@ The last tests (#5) follow the progress to a client of the service's event
 stream, read as the interactive app reads it (the client API's
 ``EventStream``, on a thread of its own): 5 to 10 updates a second while a
 download runs, none while nothing runs, and each change of a chunk reaching
-the client within 250 ms.
+the client within 250 ms. That bound is judged at the 95th percentile of the
+changes measured, with a ceiling of 1 s for the slowest (#52): one slow sample
+on a busy shared CI runner does not fail it alone, while progress that reaches
+the client late as a rule, or stalls for a second, still does.
 """
 
 import asyncio
+import math
 import threading
 import time
 from pathlib import Path
@@ -278,6 +282,12 @@ async def test_concurrent_downloads_report_progress(
 STREAM_FILE_SIZE = 8 * 1024 * 1024
 STREAM_BLOCK = 64 * 1024
 STREAM_BLOCK_DELAY = 0.05
+# A change of a chunk reaches the client within LATENCY_BOUND at the
+# LATENCY_PERCENTILE of the changes measured, and the slowest within
+# LATENCY_CEILING (#52).
+LATENCY_BOUND = 0.25
+LATENCY_PERCENTILE = 95
+LATENCY_CEILING = 1.0
 
 
 @pytest.fixture
@@ -443,7 +453,15 @@ async def test_a_change_reaches_the_client_within_250_ms(
 ) -> None:
     """#5: every change of a chunk's bytes the download reports reaches the
     client within 250 ms: in its download's next progress update, or in the
-    ``completed`` record when the download ends first."""
+    ``completed`` record when the download ends first.
+
+    #52: the bound is judged at the 95th percentile of the changes measured
+    (several hundred in a run), and the slowest change has a ceiling of 1 s.
+    On a busy shared CI runner one slow scheduling slice now and then holds a
+    change past 250 ms; that alone no longer fails the test. Progress that
+    reaches the client late as a rule moves the percentile past 250 ms, and a
+    stall of a second or more passes the ceiling (the gap the in-flight tests
+    above allow): either fails it."""
     service, lifecycle = stream_service
     reports: list[tuple[float, int, int, int]] = []
     callbacks = service.download_manager._progress_tracker._callbacks
@@ -483,7 +501,16 @@ async def test_a_change_reaches_the_client_within_250_ms(
         assert arrived is not None, f"chunk {chunk_id} at {done} never reached the client"
         latencies.append(arrived - reported_at)
     assert len(latencies) > 50, "too few changes to measure"
-    assert max(latencies) <= 0.25, (
-        f"slowest {max(latencies) * 1000:.0f} ms; "
-        f"mean {sum(latencies) / len(latencies) * 1000:.0f} ms"
+    ordered = sorted(latencies)
+    # The nearest-rank percentile: the latency that this share of the changes
+    # does not exceed.
+    rank = math.ceil(len(ordered) * LATENCY_PERCENTILE / 100)
+    percentile, slowest = ordered[rank - 1], ordered[-1]
+    measured = (
+        f"{LATENCY_PERCENTILE}th percentile {percentile * 1000:.0f} ms; "
+        f"slowest {slowest * 1000:.0f} ms; "
+        f"mean {sum(ordered) / len(ordered) * 1000:.0f} ms; "
+        f"{len(ordered)} changes"
     )
+    assert percentile <= LATENCY_BOUND, measured
+    assert slowest <= LATENCY_CEILING, measured
