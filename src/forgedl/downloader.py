@@ -18,6 +18,34 @@ from .models import (
 )
 from .progress import ProgressCallbacks, ProgressTracker
 
+# Every request of a download asks for the file's own bytes. A server that
+# compresses its answers otherwise reports the compressed size and a weak ETag,
+# and serves byte ranges of the compressed stream instead of the file.
+IDENTITY_ENCODING = {"Accept-Encoding": "identity"}
+
+
+def is_identity_response(response) -> bool:
+    """Return whether a response's body is the file itself, not an encoding."""
+
+    encoding = response.headers.get("Content-Encoding", "")
+    return encoding.strip().lower() in ("", "identity")
+
+
+def if_range_validator(
+    etag: str | None,
+    last_modified: str | None,
+) -> str | None:
+    """Return the validator to send in If-Range, or None for no If-Range.
+
+    A weak ETag (``W/...``) never matches in If-Range, so the server would
+    answer every range with the whole file; Last-Modified stands in for it.
+    """
+
+    if etag and not etag.startswith("W/"):
+        return etag
+
+    return last_modified or None
+
 
 class DownloadError(Exception):
     """Raised when a download cannot be completed safely."""
@@ -256,7 +284,7 @@ class DownloadManager:
 
         output_path = download.output_path
         resume_from = 0
-        headers: dict[str, str] = {}
+        headers: dict[str, str] = dict(IDENTITY_ENCODING)
 
         if output_path.exists():
             existing_size = output_path.stat().st_size
@@ -270,10 +298,13 @@ class DownloadManager:
                     resume_from = existing_size
                     headers["Range"] = f"bytes={resume_from}-"
 
-                    if download.etag:
-                        headers["If-Range"] = download.etag
-                    elif download.last_modified:
-                        headers["If-Range"] = download.last_modified
+                    validator = if_range_validator(
+                        download.etag,
+                        download.last_modified,
+                    )
+
+                    if validator:
+                        headers["If-Range"] = validator
 
                 elif not owns_partial_file:
                     raise FileExistsError(
@@ -393,20 +424,30 @@ class DownloadManager:
             else:
                 # HTTP 200: new download or server ignored Range.
                 resume_from = 0
-                download.total_bytes = response.content_length
                 file_mode = "wb"
 
                 download.etag = None
                 download.last_modified = None
 
-            etag = response.headers.get("ETag")
-            last_modified = response.headers.get("Last-Modified")
+                # A compressed answer's Content-Length is the size of the
+                # compressed stream, not of the file it decompresses to, so
+                # the size stays unknown.
+                if is_identity_response(response):
+                    download.total_bytes = response.content_length
+                else:
+                    download.total_bytes = None
 
-            if etag:
-                download.etag = etag
+            # A compressed answer's validators describe the compressed stream:
+            # an interrupted stream then starts over instead of resuming.
+            if is_identity_response(response):
+                etag = response.headers.get("ETag")
+                last_modified = response.headers.get("Last-Modified")
 
-            if last_modified:
-                download.last_modified = last_modified
+                if etag:
+                    download.etag = etag
+
+                if last_modified:
+                    download.last_modified = last_modified
 
             download.downloaded_bytes = resume_from
 
@@ -829,9 +870,14 @@ class DownloadManager:
         session: aiohttp.ClientSession,
         url: str,
     ) -> bool:
-        """Detect byte-range support using a bounded one-byte probe."""
+        """Detect byte-range support using a bounded one-byte probe.
 
-        headers = {"Range": "bytes=0-0"}
+        Return False when the answer cannot be used for chunks (a 200 to the
+        range request, a compressed answer, a body of the wrong length): the
+        file then downloads in one stream from the start.
+        """
+
+        headers = {"Range": "bytes=0-0", **IDENTITY_ENCODING}
 
         async with self._http_semaphore, session.get(
             url,
@@ -853,6 +899,11 @@ class DownloadManager:
                     f"Unexpected HTTP response: {response.status}",
                     retryable=retryable,
                 )
+
+            # A compressed 206 covers bytes of the compressed stream, not of
+            # the file, even though identity was asked for (as a proxy may).
+            if not is_identity_response(response):
+                return False
 
             # From this point onward, the server claims to support
             # Range. Malformed 206 responses are protocol errors.
@@ -913,10 +964,9 @@ class DownloadManager:
                         "invalid Content-Length"
                     ) from exc
 
+                # A body of the wrong length cannot be trusted for chunks.
                 if content_length != 1:
-                    raise malformed(
-                        "incorrect Content-Length; expected 1 byte"
-                    )
+                    return False
 
             # Read at most TWO bytes.
             #
@@ -933,9 +983,7 @@ class DownloadManager:
                 body = exc.partial
 
             if len(body) != 1:
-                raise malformed(
-                    "probe body length must be exactly one byte"
-                )
+                return False
 
             return True
 
@@ -948,6 +996,7 @@ class DownloadManager:
 
         async with self._http_semaphore, session.head(
             url,
+            headers=IDENTITY_ENCODING,
             allow_redirects=True,
         ) as response:
             if response.status == 200 and response.content_length is not None:
@@ -968,7 +1017,7 @@ class DownloadManager:
 
         # HEAD is unsupported or lacks Content-Length.
         # Request only the first byte to discover the complete size.
-        headers = {"Range": "bytes=0-0"}
+        headers = {"Range": "bytes=0-0", **IDENTITY_ENCODING}
 
         async with self._http_semaphore, session.get(
             url,
@@ -1397,12 +1446,15 @@ class DownloadManager:
             f"bytes={chunk.start_byte}-{chunk.end_byte - 1}"
         )
 
-        headers = {"Range": range_header}
+        headers = {"Range": range_header, **IDENTITY_ENCODING}
 
-        if download.etag:
-            headers["If-Range"] = download.etag
-        elif download.last_modified:
-            headers["If-Range"] = download.last_modified
+        validator = if_range_validator(
+            download.etag,
+            download.last_modified,
+        )
+
+        if validator:
+            headers["If-Range"] = validator
 
         async with self._http_semaphore, session.get(
             download.url,
