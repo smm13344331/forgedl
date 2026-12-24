@@ -1,95 +1,123 @@
-# Forge-DL CLI Commands
+# ForgeDL commands
 
-`forgedl` with no arguments opens the interactive dashboard (see README.md); with a
-command, it runs that command. Every command that talks to the background service
-uses the service's one IPC client (`forgedl.service.client`).
+`forgedl` with no arguments opens the interactive app (see
+[README.md](README.md#the-interactive-app)). With a command, it runs that command and
+exits. This page lists every command and option that `forgedl --help` and
+`forgedl COMMAND --help` show, and nothing more.
 
-### `forgedl --version`
+## The options of `forgedl`
 
-Print the installed version and exit, without running a command or looking for the
-service. The version is read from the installed package, and its one source is
-`pyproject.toml` (see RELEASING.md).
+| Option | What it does |
+|--------|--------------|
+| `--version` | Print the installed version, as `forgedl 0.1.0`, and exit. It runs no command and does not look for the service. The version's one source is `pyproject.toml` (see [RELEASING.md](RELEASING.md)). |
+| `--install-completion` | Install tab completion of `forgedl`'s commands and options for the current shell. |
+| `--show-completion` | Print that completion script, to copy it or change how it is installed. |
+| `--help` | Print the commands and exit. Every command takes `--help` as well. |
+
+## The commands
+
+| Command | What it does |
+|---------|--------------|
+| [`download`](#forgedl-download) | Add one download, or one per line of a URL file, to the service |
+| [`list`](#forgedl-list) | Show every download record |
+| [`info`](#forgedl-info) | Show one download in detail |
+| [`flush`](#forgedl-flush) | Delete download records (not the files) |
+| [`pause`](#forgedl-pause) | Pause a pending or downloading download, or every downloading one |
+| [`resume`](#forgedl-resume) | Resume a paused download, or every paused one |
+| [`cancel`](#forgedl-cancel) | Cancel a pending, downloading or paused download |
+| [`retry`](#forgedl-retry) | Start a failed or cancelled download again, or every one |
+| [`verify`](#forgedl-verify) | Check a download's file and record its SHA-256, or every one's |
+| [`service start`](#forgedl-service-start) | Start the background service |
+| [`service stop`](#forgedl-service-stop) | Stop the background service |
+| [`service restart`](#forgedl-service-restart) | Stop the service and start it again |
+| [`service status`](#forgedl-service-status) | Say whether the service runs, and how it is |
+
+Every command but `service` works through the background service. `download` starts
+the service when it is not running. The others need it running; without it they print
+`Error: Service is not running. Start the background service first.` and exit 1.
+
+### Exit codes
+
+| Code | When |
+|------|------|
+| 0 | The command did what it was asked. A verification that fails also exits 0 (#36). |
+| 1 | An error: the service is not running or refused the command, a download could not be added, a URL file is wrong, the service could not start or stop. |
+| 2 | The command line is wrong: an unknown option, a missing argument, a value of the wrong type, a `--log-level` it does not know. |
+
+## Downloads
+
+### `forgedl download`
 
 ```
-$ forgedl --version
-forgedl 0.1.0
+forgedl download [OPTIONS] [URL]
 ```
 
-## Download Commands
+Add downloads to the background service, which runs them. The command starts the
+service when it is not running, and returns once the service has taken the downloads.
 
-### `forgedl download <URL>`
-
-Download a file from a URL.
+| Argument or option | What it does |
+|--------------------|--------------|
+| `URL` | The HTTP or HTTPS URL to download. |
+| `-o`, `--output PATH` | The file to save it to. Only with a single URL. |
+| `-i`, `--input-file PATH` | A text file of URLs, one per line. Empty lines and lines starting with `#` are skipped. |
+| `-w`, `--watch` | Show each download's progress until every one has finished. |
 
 ```bash
 forgedl download https://example.com/file.zip
-
-# Show live progress until the downloads finish
+forgedl download https://example.com/file.zip -o ~/Downloads/file.zip
+forgedl download -i urls.txt
 forgedl download https://example.com/file.zip --watch
 ```
 
+- Give a URL or `--input-file`, not both and not neither; `--output` with
+  `--input-file` is refused. Each of these prints an error and exits 1.
+- A URL that is not HTTP or HTTPS is refused. In a URL file, one such line refuses the
+  whole file before anything is added: `Error: Invalid URL on line(s): 3`.
+- Without `--output`, the file is named after the URL's last path segment
+  (`file.zip`), or `download.bin` when the URL has none. The path goes to the service
+  as written, and the service resolves a relative path against its own working
+  folder, the folder it was started from, not the one the command runs in (#37). An
+  absolute `--output` path avoids that.
+- The command prints one line per URL: `Submitted ID 3: URL → PATH`, or `Failed` with
+  the reason. If any URL failed, it exits 1, and `--watch` does not start.
+- A destination that already holds a non-empty file is not overwritten: unless the
+  download can resume that file (it has the server's ETag or Last-Modified), it fails
+  with `File already exists and cannot be safely resumed: PATH`, which `info` shows.
+
 With `--watch` (`-w`), Ctrl+C stops watching and the downloads go on in the
-background. If the service closes the connection, the watch stops and says so.
-The watch reads the service's event stream, the same one the dashboard reads: a
+background. If the service closes the connection, the watch stops and says so. The
+watch reads the service's event stream, the same one the interactive app reads: a
 download's bar follows its progress, sent up to 10 times a second (the
-`progress_interval_ms` setting, 100 to 200 ms, in `config.toml`), and it ends
-when the download completes, fails, is cancelled or is removed.
+`progress_interval_ms` setting, 100 to 200 ms, in `config.toml`), and it ends when the
+download completes, fails, is cancelled or is removed.
 
-### `forgedl retry <ID> [--all]`
+## Queries
 
-Retry a failed or cancelled download.
+### `forgedl list`
 
-- `--all, -a`: Retry all eligible failed/cancelled downloads
-- `--yes, -y`: Skip confirmation prompt (for bulk operations)
-
-```bash
-# Retry a specific download
-forgedl retry 123
-
-# Retry all failed/cancelled downloads
-forgedl retry --all
-forgedl retry --all --yes
+```
+forgedl list
 ```
 
-### `forgedl pause <ID> [--all]`
+Show every download record as a table: its ID, its status, its integrity (`✓`
+verified, `?` completed but not verified, `-` otherwise), the bytes downloaded, the
+total, and the destination. With no records it prints `No downloads found.`
 
-Pause a download that is pending or downloading.
+### `forgedl info`
 
-- `--all, -a`: Pause all actively downloading downloads
-- `--yes, -y`: Skip confirmation prompt (for bulk operations)
-
-```bash
-# Pause a specific download
-forgedl pause 123
-
-# Pause all active downloads
-forgedl pause --all
-forgedl pause --all --yes
+```
+forgedl info DOWNLOAD_ID
 ```
 
-### `forgedl resume <ID> [--all]`
+Show one download: its ID, URL, destination, status, bytes downloaded, total
+(`Unknown` when the server did not say), its error (`None` when it has none), and when
+it was created and last updated (in Unix seconds). A verified download also shows when
+it was verified, its SHA-256 and size, and whether it matched an expected checksum;
+another shows `Verification: Not performed`.
 
-Resume a paused download.
+An ID with no download prints `Download ID 7 not found.` and exits 1.
 
-- `--all, -a`: Resume all eligible paused downloads
-- `--yes, -y`: Skip confirmation prompt (for bulk operations)
-
-```bash
-# Resume a specific download
-forgedl resume 123
-
-# Resume all paused downloads
-forgedl resume --all
-forgedl resume --all --yes
-```
-
-### `forgedl cancel <ID>`
-
-Cancel a download that is pending, downloading or paused.
-
-```bash
-forgedl cancel 123
-```
+## Changing a download
 
 ### Which state each command accepts
 
@@ -100,8 +128,8 @@ forgedl cancel 123
 | `cancel` | pending, downloading, paused | cancelled |
 | `retry` | failed, cancelled | pending |
 
-A command given a download in another state is refused and changes nothing:
-the command prints the service's error, naming the state, and exits 1.
+A command given a download in another state is refused and changes nothing: the
+command prints the service's error, naming the state, and exits 1.
 
 ```
 $ forgedl pause 2
@@ -111,129 +139,20 @@ Error: Cannot pause download 2 in completed state
 An ID with no download is refused the same way (`Download 2 not found`). The
 interactive app shows the same error.
 
-## Verification Commands
+### The `--all` forms
 
-### `forgedl verify <ID> [--all]`
+`pause`, `resume`, `retry` and `verify` take `--all` (`-a`) in place of an ID, and act
+on every download that fits. Without an ID or `--all` they print
+`Error: Either provide a download ID or use --all` and exit 1.
 
-Verify a completed download's integrity.
+`--yes` (`-y`) only leaves out a notice: without it, the command prints what it is
+about to do and `Use --yes to skip confirmation.`, then does it all the same. It does
+not ask or wait for an answer (#50).
 
-- `--all, -a`: Verify all eligible downloads with existing destination files
-- `--expected-sha256, -e`: Expected SHA-256 checksum for comparison
-- `--yes, -y`: Skip confirmation prompt (for bulk operations)
-
-```bash
-# Verify a specific download
-forgedl verify 123
-
-# Verify with expected checksum
-forgedl verify 123 --expected-sha256 abc123...
-
-# Verify all downloads with existing files
-forgedl verify --all
-forgedl verify --all --yes
-```
-
-## Query Commands
-
-### `forgedl list`
-
-List all downloads.
-
-```bash
-forgedl list
-```
-
-### `forgedl info <ID>`
-
-Show detailed information about a download.
-
-```bash
-forgedl info 123
-```
-
-## Cleanup Commands
-
-### `forgedl flush [--all] [--completed]`
-
-Delete download records from the database.
-
-- `--all, -a`: Delete ALL download records regardless of status
-- `--completed, -c`: Only delete completed, verified, cancelled, and failed downloads
-- `--yes, -y`: Skip confirmation prompt
-
-```bash
-# Delete completed/failed/cancelled downloads
-forgedl flush
-
-# Delete all downloads (including pending/downlo
-ding)
-forgedl flush --all
-
-# Delete specific completed downloads
-forgedl flush --completed
-```
-
-## Service Commands
-
-### `forgedl service start`
-
-Start the background download service.
-
-Options:
-- `--timeout`, `-t`: Seconds to wait for the service to start (default 10)
-- `--log-level LEVEL`: What the service's log keeps: `debug`, `info` (the default),
-  `warning` or `error`. The log is `service.log` in the state folder
-  (`$XDG_STATE_HOME/forgedl`, by default `~/.local/state/forgedl`), rotated at 1 MiB
-  with five old files kept. Another level is refused with exit code 2.
-
-```bash
-forgedl service start --log-level debug
-```
-
-If the service cannot start, the command prints the service's own error (also in
-`service.log` in the runtime folder, the service's standard error) and exits with
-code 1, for example:
+Each `--all` command prints one line per download it looked at, then a summary:
 
 ```
-Error: Service exited with code 1: [Errno 20] Not a directory: '/home/user/data/forgedl' (log: /run/user/1000/service.log)
-```
-
-When the runtime folder's path is too long for the service's socket and no short
-fallback folder can be used, the error names the socket path and the limit.
-
-### `forgedl service stop`
-
-Stop the background download service gracefully.
-
-### `forgedl service restart`
-
-Restart the background download service. It takes `--timeout` and `--log-level`, as
-`service start` does: `forgedl service restart --log-level debug` brings a running
-service back with a debug log.
-
-### `forgedl service status`
-
-Show the current service status. Its `CLI version` line is the installed version,
-as `forgedl --version` prints it.
-
-## Bulk Operations Summary
-
-| Command | Flag | Operations |
-|---------|------|------------|
-| `retry --all` | `-a` | Retry all FAILED/CANCELLED downloads with valid URLs |
-| `resume --all` | `-a` | Resume all PAUSED downloads |
-| `verify --all` | `-a` | Verify all downloads with existing files |
-| `pause --all` | `-a` | Pause all actively DOWNLOADING downloads |
-
-## Output Format
-
-Bulk operations display:
-1. Per-download results with status (submitted/resumed/verified/paused/skipped/failed)
-2. Summary with counts for each result type
-
-Example output for `forgedl retry --all --yes`:
-
-```
+$ forgedl retry --all --yes
 Retrying eligible downloads...
 
 ID 1: Submitted
@@ -246,3 +165,200 @@ Summary:
   Skipped: 1
   Failed: 1
 ```
+
+### `forgedl pause`
+
+```
+forgedl pause [OPTIONS] [DOWNLOAD_ID]
+```
+
+Pause a download that is pending or downloading. Its chunk files are kept, and
+`resume` goes on from them.
+
+- `-a`, `--all`: pause every download that is downloading. It leaves a pending one to
+  start. Today it skips every running download and pauses none (#45).
+- `-y`, `--yes`: leave out the notice of `--all`.
+
+### `forgedl resume`
+
+```
+forgedl resume [OPTIONS] [DOWNLOAD_ID]
+```
+
+Resume a paused download. The chunks it finished are kept, and an unfinished chunk
+goes on after the bytes it kept, when the server's file has not changed (see
+[ARCHITECTURE.md](ARCHITECTURE.md#55-resuming-a-download)).
+
+- `-a`, `--all`: resume every paused download. One already running is skipped
+  (`already active`).
+- `-y`, `--yes`: leave out the notice of `--all`.
+
+### `forgedl cancel`
+
+```
+forgedl cancel DOWNLOAD_ID
+```
+
+Cancel a download that is pending, downloading or paused. Its record stays, as
+cancelled, with the error `Cancelled by user`, and `retry` can start it again.
+Cancelling a running download leaves it paused today, and `retry` then refuses it
+(#38).
+
+### `forgedl retry`
+
+```
+forgedl retry [OPTIONS] [DOWNLOAD_ID]
+```
+
+Start a failed or cancelled download again. It goes back to pending and is started at
+once.
+
+A destination that holds a non-empty file the download cannot resume (it has no ETag
+or Last-Modified from the server) is not overwritten: the retry is refused with
+`Cannot retry: destination file 'NAME' exists and cannot be safely resumed. Delete or
+rename the file to retry.`, and exits 1.
+
+- `-a`, `--all`: retry every failed or cancelled download. One with no URL fails, and
+  one already running or whose destination cannot be resumed is skipped.
+- `-y`, `--yes`: leave out the notice of `--all`.
+
+### `forgedl verify`
+
+```
+forgedl verify [OPTIONS] [DOWNLOAD_ID]
+```
+
+Check a download's file and record the result. The download must not be pending,
+downloading or verifying. The check:
+
+1. the file exists, can be read and is not empty;
+2. its SHA-256 is computed;
+3. with `--expected-sha256`, the SHA-256 must be that one.
+
+A file that passes makes the download verified, with its SHA-256, its size and the
+time; `info` and `list` show them. One that fails makes the download failed, with the
+reason in its verification error. Without `--expected-sha256` the file's size is not
+compared with the download's, so a truncated or changed file passes, and a failed
+verification exits 0 (#36).
+
+- `-e`, `--expected-sha256 TEXT`: the SHA-256 the file must have, 64 hexadecimal
+  characters. Another value is refused.
+- `-a`, `--all`: verify every download that is completed, verified, failed or
+  cancelled. Its summary counts the verified, the checksum mismatches, the missing
+  files, the files that cannot be read, the ineligible downloads and the errors.
+- `-y`, `--yes`: leave out the notice of `--all`.
+
+```bash
+forgedl verify 3
+forgedl verify 3 --expected-sha256 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+forgedl verify --all --yes
+```
+
+## Records
+
+### `forgedl flush`
+
+```
+forgedl flush [OPTIONS]
+```
+
+Delete download records from the database. The downloaded files stay on disk.
+
+- With no option, or `-c` (`--completed`): delete the records that are completed,
+  verified, cancelled or failed.
+- `-a`, `--all`: delete every record, those of pending, downloading and paused
+  downloads too; it prints a warning first. A running download goes on running
+  without its record (#50).
+- `-y`, `--yes`: leave out the notice.
+
+`--all` with `--completed` is refused, and exits 1. Without `--yes` the command lists
+up to five of the records it is about to delete and says
+`Use --yes to skip confirmation.`, then deletes them all the same: it does not ask or
+wait for an answer (#50). With nothing to delete it prints `No downloads to delete.`
+
+## The service
+
+The background service runs the downloads. It is one process per user, and goes on
+after the command or the app that started it has ended. See
+[README.md](README.md#the-background-service) for where its files are.
+
+### `forgedl service start`
+
+```
+forgedl service start [OPTIONS]
+```
+
+Start the background service. If it is already running, the command says so and
+starts no other.
+
+- `-t`, `--timeout FLOAT`: how many seconds to wait for the service to start (default
+  10).
+- `--log-level LEVEL`: what the service's log keeps: `debug`, `info` (the default),
+  `warning` or `error`. The log is `service.log` in the state folder
+  (`$XDG_STATE_HOME/forgedl`, by default `~/.local/state/forgedl`), rotated at 1 MiB
+  with five old files kept. Another level is refused with exit code 2.
+
+```bash
+forgedl service start --log-level debug
+```
+
+If the service cannot start, the command prints the service's own error (also in
+`service.log` in the runtime folder, the service's standard error) and exits 1, for
+example:
+
+```
+Error: Service exited with code 1: [Errno 20] Not a directory: '/home/user/data/forgedl' (log: /run/user/1000/service.log)
+```
+
+When the runtime folder's path is too long for the service's socket and no short
+fallback folder can be used, the error names the socket path and the limit.
+
+### `forgedl service stop`
+
+```
+forgedl service stop [OPTIONS]
+```
+
+Ask the service to stop, and wait for it to go.
+
+- `-t`, `--timeout FLOAT`: how many seconds to wait for the service to accept the
+  request (default 5). Once it has, the command waits that long and 2 seconds more
+  for the service to go.
+
+The service waits up to 30 seconds for its running downloads to finish, then pauses
+the rest and exits. While a download runs, the command gives up first: it prints
+`Error: Service did not stop within timeout.` and exits 1 (#39). When the service is
+not running, it says so and exits 0.
+
+### `forgedl service restart`
+
+```
+forgedl service restart [OPTIONS]
+```
+
+Stop the service if it runs, then start a new one. It never starts a second service
+while the first is still running.
+
+- `-t`, `--timeout FLOAT`: how many seconds to wait for each step (default 10).
+- `--log-level LEVEL`: as for `service start`: `forgedl service restart --log-level
+  debug` brings a running service back with a debug log.
+
+Like `service stop`, it fails while a download runs (#39). A restart is how a change
+to `config.toml` takes effect.
+
+### `forgedl service status`
+
+```
+forgedl service status
+```
+
+Say whether the service runs:
+
+- `RUNNING`, with its process ID, whether it holds its lock, how many downloads it is
+  running, and that it answered;
+- `STOPPED`, when nothing listens on its socket;
+- `UNRESPONSIVE`, when its socket accepts a connection but the service does not
+  answer that it runs, with the error and whether the socket file exists.
+
+Each ends with the `CLI version` line, the installed version, as `forgedl --version`
+prints it.
