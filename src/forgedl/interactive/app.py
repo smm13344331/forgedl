@@ -261,7 +261,8 @@ class CommandExecutor(CommandExecutorProtocol):
             status = escape(str(dl.status))
             filename = escape(str(Path(dl.output_path).name))
             downloaded = dl.downloaded_bytes
-            total = dl.total_bytes
+            # A download that failed before its size came has no total.
+            total = "Unknown" if dl.total_bytes is None else dl.total_bytes
             lines.append(f"  #{dl_id}: {filename:<30} [{status:<12}] {downloaded}/{total} bytes")
         return _text_rich("\n".join(lines))
 

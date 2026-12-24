@@ -112,3 +112,23 @@ class TestABackslashAtTheEnd:
         assert dashboard._feedback[-1].plain == "Skipped back\\"
         drawn = dashboard._render(dashboard.state.snapshot).plain
         assert drawn.splitlines()[-1] == "Skipped back\\"
+
+
+class TestTheTotalInList:
+    """``list`` gives a total the service does not know as Unknown, as the
+    CLI's ``info`` does, never as None."""
+
+    async def test_an_unknown_total(self, run) -> None:
+        shown = await run("list")
+
+        row = next(line for line in shown if line.startswith("  #1:"))
+        assert row.endswith(" 0/Unknown bytes")
+        assert "None" not in row
+
+    async def test_a_known_total(self, run) -> None:
+        record = {**RECORD, "downloaded_bytes": 5, "total_bytes": 10}
+
+        shown = await run("list", record=record)
+
+        row = next(line for line in shown if line.startswith("  #1:"))
+        assert row.endswith(" 5/10 bytes")
