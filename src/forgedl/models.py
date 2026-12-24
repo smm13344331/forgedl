@@ -4,6 +4,7 @@ import time
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
+from typing import NamedTuple
 
 
 class DownloadStatus(str, Enum):
@@ -17,6 +18,18 @@ class DownloadStatus(str, Enum):
     PAUSED = "paused"
     CANCELLED = "cancelled"
     FAILED = "failed"
+
+
+class DownloadCommand(str, Enum):
+    """A command a user gives one download, as ``forgedl pause 2``.
+
+    Which states each accepts is :data:`DOWNLOAD_COMMANDS`.
+    """
+
+    PAUSE = "pause"
+    RESUME = "resume"
+    CANCEL = "cancel"
+    RETRY = "retry"
 
 
 class ChunkStatus(str, Enum):
@@ -372,6 +385,61 @@ class Download:
 
         self.status = new_status
         self.updated_at = int(time.time())
+
+    def allows(self, command: DownloadCommand) -> bool:
+        """Whether ``command`` may act on this download in its state
+        (:data:`DOWNLOAD_COMMANDS`)."""
+
+        return self.status in DOWNLOAD_COMMANDS[DownloadCommand(command)].sources
+
+    def refusal(self, command: DownloadCommand) -> str | None:
+        """The message refusing ``command`` in this download's state, naming
+        the state; None when :data:`DOWNLOAD_COMMANDS` allows it."""
+
+        if self.allows(command):
+            return None
+        return (
+            f"Cannot {DownloadCommand(command).value} download {self.id} "
+            f"in {self.status.value} state"
+        )
+
+
+class CommandRule(NamedTuple):
+    """The states a command accepts a download in, and the state it puts the
+    download in."""
+
+    sources: frozenset[DownloadStatus]
+    target: DownloadStatus
+
+
+# The state changes each command allows (#15). The service refuses a command
+# given a download in any other state with an error naming that state, and
+# leaves the download as it was: its state, its error and any running task.
+# Download.can_transition_to, above, is the changes the downloader may make;
+# this table is apart from it, since retry takes a failed or cancelled download
+# back to pending, a change that one does not list.
+DOWNLOAD_COMMANDS: dict[DownloadCommand, CommandRule] = {
+    DownloadCommand.PAUSE: CommandRule(
+        frozenset({DownloadStatus.PENDING, DownloadStatus.DOWNLOADING}),
+        DownloadStatus.PAUSED,
+    ),
+    DownloadCommand.RESUME: CommandRule(
+        frozenset({DownloadStatus.PAUSED}),
+        DownloadStatus.DOWNLOADING,
+    ),
+    DownloadCommand.CANCEL: CommandRule(
+        frozenset({
+            DownloadStatus.PENDING,
+            DownloadStatus.DOWNLOADING,
+            DownloadStatus.PAUSED,
+        }),
+        DownloadStatus.CANCELLED,
+    ),
+    DownloadCommand.RETRY: CommandRule(
+        frozenset({DownloadStatus.FAILED, DownloadStatus.CANCELLED}),
+        DownloadStatus.PENDING,
+    ),
+}
 
 
 # The time between two progress updates of a download on the service's event
