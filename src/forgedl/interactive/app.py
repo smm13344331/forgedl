@@ -46,7 +46,6 @@ from prompt_toolkit.layout.containers import (
 from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
 from prompt_toolkit.layout.layout import Layout
 from rich.console import Console
-from rich.markup import escape
 from rich.text import Text
 
 from ..api import (
@@ -57,6 +56,7 @@ from ..api import (
     UnexpectedReply,
     get_lifecycle,
 )
+from ..markup import escape
 from ..models import DownloadStatus
 from ..utils import read_url_file
 from .app_state import AppSnapshot, AppState, DownloadView
@@ -416,7 +416,7 @@ class InteractiveDashboard:
             runner.on_feedback = self._emit_feedback
         self._ipc_client = ipc_client
         self._should_exit = False
-        self._feedback: list[str] = []
+        self._feedback: list[Text] = []
 
         # The single Application instance.
         self.app: Application | None = None
@@ -505,6 +505,8 @@ class InteractiveDashboard:
         The output is built as Rich *markup* text and parsed with
         :meth:`Text.from_markup`, so ``[green]...[/]`` markup is interpreted
         correctly (the previous string-append path stored literal brackets).
+        The command feedback below it was parsed when it came
+        (:meth:`_emit_feedback`) and is appended as it is.
         """
         parts: list[str] = ["[bold cyan]Forge-DL - CLI Dashboard[/]"]
 
@@ -531,9 +533,11 @@ class InteractiveDashboard:
         if self._feedback:
             parts.append("")
             parts.append("[bold]Output:[/]")
-            for line in self._feedback[-10:]:
-                parts.append(line)
-        return Text.from_markup("\n".join(parts))
+        content = Text.from_markup("\n".join(parts))
+        for line in self._feedback[-10:]:
+            content.append("\n")
+            content.append(line)
+        return content
 
     def _render_download_row(self, dl: DownloadView) -> str:
         # The bar is drawn from the percentage as shown, so "100.0%" is a
@@ -583,15 +587,17 @@ class InteractiveDashboard:
 
         Stores the feedback text and triggers a screen refresh so it appears
         in the dashboard output area.
+
+        The feedback's text is markup, parsed here on its own, with its style
+        as the base style of the whole text. A tag closing that style after
+        the text would follow its last value, and turn a backslash at that
+        value's end into the tag's escape (#58).
         """
         if feedback is None:
             return
         text = getattr(feedback, "plain", getattr(feedback, "text", str(feedback)))
-        style = getattr(feedback, "style", None)
-        if style:
-            self._feedback.append(f"[{style}]{text}[/]")
-        else:
-            self._feedback.append(str(text))
+        style = getattr(feedback, "style", None) or ""
+        self._feedback.append(Text.from_markup(str(text), style=style))
         # Keep the feedback list bounded.
         if len(self._feedback) > 60:
             self._feedback = self._feedback[-60:]

@@ -47,6 +47,7 @@ src/forgedl/
 ├── __main__.py         The entry point (section 2)
 ├── cli.py              The commands: parse the arguments, call the client API, print (Typer, Rich)
 ├── api.py              The client API: the front ends' one way to the service (section 8)
+├── markup.py           escape: the front ends' outside text as Rich markup that prints as written
 ├── interactive/        The interactive app (section 9)
 │   ├── app.py              InteractiveDashboard (the terminal's one owner), CommandExecutor, run_interactive
 │   ├── app_state.py        AppState: the downloads as the app shows them, with publish and subscribe
@@ -523,7 +524,9 @@ imports no Rich, Typer or prompt_toolkit; what to print is the front end's.
 `cli.py` parses arguments, calls the API and prints. The helpers the CLI, the app and
 the service share (`get_database_path`, `get_next_download_id`, `filename_from_url`,
 `read_url_file`) are in `utils.py`, so the service imports nothing from `cli.py` and
-loads no Typer.
+loads no Typer. The CLI and the app put a file name, a URL or an error text into Rich
+markup through `markup.escape`, so a `[hd]` in it is kept and a backslash at its end
+prints once (#17, #44, #58).
 
 `download` without `--output` sends the URL's file name (`default_output_path`), a
 relative path; the service resolves it against its own working folder (section 6.3).
@@ -563,7 +566,8 @@ loop, prompt_toolkit's, and starts no thread beside it:
   renderer. Each row is a download's id, file name, status, a 20-cell bar, its
   percentage and, while it is downloading, its speed; below the rows, the last 10
   answers of the commands. The `forgedl` logger's warnings show there too while the
-  app runs.
+  app runs. Each answer's markup is parsed when it comes, with its style as the base
+  of its text, so no closing tag follows its last value (#58).
 - The service is started, when it is not running, before the loop starts (starting it
   waits for its socket). Then the producer connects (waiting up to 2 s for the
   snapshot) and the prompt_toolkit app runs. On exit, also while it reconnects or a
