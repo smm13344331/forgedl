@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import os
 import re
 import shutil
 import time
@@ -73,6 +74,28 @@ EXPECTED_FAILURES = (
     OSError,
     ValueError,
 )
+
+
+def describe_failure(exc: BaseException) -> str:
+    """A failure's text for a person.
+
+    aiohttp's text for a connection that cannot be made names its TLS setting
+    (``Cannot connect to host 127.0.0.1:1 ssl:default [Connect call failed
+    ('127.0.0.1', 1)]``), even for a plain http URL. Its host, port and cause
+    are kept and the TLS setting left out; a TLS failure keeps aiohttp's text.
+    """
+
+    if isinstance(exc, aiohttp.ClientConnectorError) and not isinstance(
+        exc, aiohttp.ClientSSLError
+    ):
+        errno = exc.os_error.errno
+        if isinstance(errno, int) and errno > 0:
+            cause = os.strerror(errno)
+        else:
+            cause = exc.os_error.strerror or str(exc.os_error)
+        return f"Cannot connect to host {exc.host}:{exc.port}: {cause}"
+
+    return str(exc)
 
 
 def unexpected_failure(exc: BaseException) -> bool:
@@ -255,7 +278,7 @@ class DownloadManager:
                         if retry_count >= config.retry_attempts:
                             raise DownloadError(
                                 f"Download failed after "
-                                f"{retry_count + 1} attempts: {exc}"
+                                f"{retry_count + 1} attempts: {describe_failure(exc)}"
                             ) from exc
 
                         retry_count += 1
@@ -599,7 +622,7 @@ class DownloadManager:
                         if retry_count >= config.retry_attempts:
                             raise DownloadError(
                                 f"Download failed after "
-                                f"{retry_count + 1} attempts: {exc}"
+                                f"{retry_count + 1} attempts: {describe_failure(exc)}"
                             ) from exc
 
                         retry_count += 1
@@ -1385,7 +1408,7 @@ class DownloadManager:
                 asyncio.TimeoutError,
                 DownloadError,
             ) as exc:
-                chunk.error = str(exc)
+                chunk.error = describe_failure(exc)
                 chunk.status = ChunkStatus.FAILED
 
                 # Persist chunk failure
@@ -1421,7 +1444,7 @@ class DownloadManager:
 
                     raise DownloadError(
                         "Chunk download failed after "
-                        f"{retries + 1} attempts: {exc}",
+                        f"{retries + 1} attempts: {describe_failure(exc)}",
                         retryable=True,
                     ) from exc
 

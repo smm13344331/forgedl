@@ -3,6 +3,7 @@
 import asyncio
 import gzip
 import hashlib
+import socket
 from pathlib import Path
 
 import pytest
@@ -1196,6 +1197,56 @@ async def test_unfinished_chunks_are_kept_under_xdg_data_home(
         "chunk_50000_100000.tmp",
     ]
     assert not (tmp_path / "home").exists()
+
+
+def _closed_port() -> int:
+    """A local port nothing listens on."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chunks", [1, 4])
+async def test_a_refused_connection_names_no_tls_setting(
+    tmp_path: Path,
+    chunks: int,
+) -> None:
+    """A plain http URL whose host refuses the connection says so, without
+    aiohttp's 'ssl:default', in one stream and in chunks alike."""
+
+    port = _closed_port()
+    manager = DownloadManager()
+    manager.set_max_concurrent_chunks(chunks)
+    download = make_download(
+        f"http://127.0.0.1:{port}/x.bin", tmp_path / "x.bin"
+    )
+
+    await manager.download(download, DownloadConfig(retry_attempts=0))
+
+    assert download.status == DownloadStatus.FAILED
+    assert download.error == (
+        "Download failed after 1 attempts: "
+        f"Cannot connect to host 127.0.0.1:{port}: Connection refused"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_host_that_does_not_resolve_names_no_tls_setting(
+    tmp_path: Path,
+) -> None:
+    download = make_download(
+        "http://no-such-host.invalid/x.bin", tmp_path / "x.bin"
+    )
+
+    await DownloadManager().download(download, DownloadConfig(retry_attempts=0))
+
+    assert download.status == DownloadStatus.FAILED
+    assert download.error.startswith(
+        "Download failed after 1 attempts: "
+        "Cannot connect to host no-such-host.invalid:80: "
+    )
+    assert "ssl" not in download.error
 
 
 # ---------------------------------------------------------------------------

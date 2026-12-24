@@ -110,6 +110,12 @@ a weak ETag, and serve byte ranges of the compressed stream instead of the file.
 - 416: Invalid range
 - 3xx: Follow redirects (with limit)
 - 4xx/5xx: Classify as retryable or fatal
+- A connection that cannot be made: its text (a download's `error`, shown by
+  `forgedl info`) names the host, the port and the cause, as
+  `Cannot connect to host 127.0.0.1:1: Connection refused`
+  (`downloader.describe_failure`). aiohttp's own text names its TLS setting
+  (`ssl:default`) even for a plain http URL, so it is not passed through; a TLS
+  failure keeps it.
 
 ## 5. Chunk Planning and Scheduling
 

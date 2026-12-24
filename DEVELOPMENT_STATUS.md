@@ -254,6 +254,12 @@
   chunk folders other tests left in the home folder, passes and is no longer
   expected to fail). Tests: `tests/test_utils.py` (the folder with and without `XDG_DATA_HOME`) and
   `tests/test_downloader.py` (a download's chunks under `XDG_DATA_HOME`)
+- A connection error on a plain http URL named ssl: aiohttp's text, `Cannot
+  connect to host 127.0.0.1:1 ssl:default [Connect call failed ...]`, was passed
+  through. It now reads `Cannot connect to host 127.0.0.1:1: Connection refused`
+  (ARCHITECTURE.md 4, "Error Handling"). Tests: `tests/test_downloader.py` (a
+  refused connection in one stream and in chunks, a host that does not resolve)
+  and `tests/test_telemetry_e2e.py` (the error the service keeps for `info`)
 
 ### ⚠️ PENDING - Verification
 - Chunk verification methods implemented
