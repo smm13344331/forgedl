@@ -23,6 +23,7 @@ from __future__ import annotations
 import dataclasses
 import os
 import pty
+import re
 import select
 import subprocess
 import sys
@@ -174,6 +175,25 @@ class PTYSession:
             f"Output so far:\n{accumulated}"
         )
 
+    def wait_for_drawn(self, needle: str, timeout: float = 5.0) -> str:
+        """Block until ``needle`` is drawn on the screen, then return output.
+
+        prompt_toolkit redraws only the cells that change: a cell that already
+        holds the same character is skipped with a cursor move, so a word on a
+        changed line can arrive with holes ("DISCO" + skip + "NECTED" over
+        "RUNNING"). A skipped cell counts as a match here, up to three.
+        """
+        deadline = time.monotonic() + timeout
+        accumulated = ""
+        while time.monotonic() < deadline:
+            accumulated += self._read(timeout=0.1)
+            if _drawn_contains(accumulated, needle):
+                return accumulated
+        raise AssertionError(
+            f"Timed out waiting for {needle!r} to be drawn.\n"
+            f"Output so far:\n{accumulated}"
+        )
+
     def wait_for_not(self, needle: str, timeout: float = 5.0) -> str:
         """Block until ``needle`` disappears from PTY output."""
         deadline = time.monotonic() + timeout
@@ -185,6 +205,23 @@ class PTYSession:
         raise AssertionError(
             f"Timed out waiting for {needle!r} to disappear.\nOutput: {accumulated}"
         )
+
+
+_CURSOR_FORWARD = re.compile(r"\x1b\[(\d*)C")
+_OTHER_ESCAPES = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][A-Za-z0-9]|\x1b[=>]")
+_SKIPPED = "\0"
+
+
+def _drawn_contains(output: str, needle: str, holes: int = 3) -> bool:
+    """Whether ``needle`` was drawn in ``output``, a cell skipped by the
+    renderer (a cursor move forward) matching any character."""
+    text = _CURSOR_FORWARD.sub(lambda m: _SKIPPED * int(m.group(1) or 1), output)
+    text = _OTHER_ESCAPES.sub("", text)
+    pattern = "".join(f"(?:{re.escape(c)}|{_SKIPPED})" for c in needle)
+    return any(
+        match.group(0).count(_SKIPPED) <= holes
+        for match in re.finditer(pattern, text)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -539,6 +576,53 @@ class TestInteractivePTY:
             session.send_line("config")
             output = session.wait_for("Unknown command", timeout=5.0)
             assert "Unknown command" in output
+        finally:
+            session.send_ctrl_c()
+            session.close()
+
+    def test_dashboard_follows_the_stream_across_a_service_restart(
+        self, started_service, runtime_env
+    ):
+        """The dashboard reads the service's event stream: a download added
+        shows as a row; when the service stops the dashboard shows it is
+        disconnected; when it starts again the dashboard reconnects and
+        rebuilds the list from the new snapshot, with a record written while
+        the service was down."""
+        from forgedl.cli import get_database_path
+        from forgedl.database import DownloadDatabase
+        from forgedl.models import Download, DownloadStatus
+
+        session = self._start_session(runtime_env)
+        try:
+            session.wait_for("RUNNING", timeout=8.0)
+            # Nothing listens on port 9 here: the download fails at once,
+            # and no request leaves the machine.
+            session.send_line(
+                f"download http://127.0.0.1:9/first-row.bin -o {runtime_env / 'first-row.bin'}"
+            )
+            session.wait_for_drawn("first-row.bin", timeout=10.0)
+
+            assert started_service.send_shutdown(timeout=5.0)
+            session.wait_for_drawn("DISCONNECTED", timeout=10.0)
+
+            database = DownloadDatabase(get_database_path())
+            database.connect()
+            try:
+                database.add_download(
+                    Download(
+                        id=99,
+                        url="http://127.0.0.1:9/while-down.bin",
+                        output_path=runtime_env / "while-down.bin",
+                        status=DownloadStatus.FAILED,
+                    )
+                )
+            finally:
+                database.close()
+
+            ok, error = started_service.start_detached_service()
+            assert ok, error
+            output = session.wait_for_drawn("while-down.bin", timeout=15.0)
+            assert _drawn_contains(output, "RUNNING")
         finally:
             session.send_ctrl_c()
             session.close()

@@ -32,9 +32,12 @@ its dev tools from `uv.lock` and runs the tests.
 
 Running `forgedl` without arguments launches an interactive CLI dashboard that:
 - Starts the background download service if it is not running, and connects to it
-- Displays downloads in real-time
+- Displays downloads in real-time, from the service's event stream: a snapshot
+  of every download when it connects, then each change as it happens
 - Allows download management through typed commands
 - Shows download status, progress, and speed
+- Shows when the service is gone (`DISCONNECTED`), reconnects by itself when it
+  is back, and rebuilds the list from the service's new snapshot
 
 ```bash
 # Launch the CLI dashboard

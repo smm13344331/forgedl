@@ -34,7 +34,6 @@ class ServiceLifecycle:
 
     SERVICE_LOCK_NAME = "forgedl-service.lock"
     SOCKET_NAME = "forgedl.sock"
-    TELEMETRY_SOCKET_NAME = "forgedl-telemetry.sock"
     PID_FILE_NAME = "forgedl.pid"
 
     # Database lock file name (shared for CLI reads, exclusive for flush/recovery)
@@ -67,10 +66,6 @@ class ServiceLifecycle:
     def get_socket_path(self) -> Path:
         """Return the socket path."""
         return self.socket_path
-
-    def get_telemetry_socket_path(self) -> Path:
-        """Return the telemetry socket path."""
-        return self.runtime_dir / self.TELEMETRY_SOCKET_NAME
 
     def get_pid_path(self) -> Path:
         """Return the PID file path."""
@@ -537,9 +532,8 @@ class ServiceLifecycle:
             return False, None, "Service not running"
 
         # One connection per request. The client's reader thread routes the
-        # reply by its id; the INITIAL_SYNC the service pushes on connect, and
-        # any event that arrives meanwhile, go to its event queue and are
-        # dropped when the client disconnects.
+        # reply by its id. The connection does not subscribe, so the service
+        # sends it no events.
         with IPCClient(self.socket_path) as client:
             if not client.connect(timeout=timeout):
                 return False, None, "Connection failed"

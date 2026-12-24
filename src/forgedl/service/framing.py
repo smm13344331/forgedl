@@ -1,15 +1,15 @@
-"""Length-prefixed frames on the service's Unix sockets.
+"""Length-prefixed frames on the service's Unix socket.
 
-Both of the service's sockets, the IPC socket and the telemetry socket, carry
-the same frame:
+The service's IPC socket carries one frame, for requests, replies and the
+event stream alike:
 
     4 bytes   payload length, unsigned, big-endian
     4 bytes   message type, unsigned, little-endian
     N bytes   payload: one JSON object, UTF-8
 
 This module is the one place that encodes and reads that frame. The IPC server
-and client (``ipc.py``, ``client.py``) and the telemetry server and client
-(``telemetry.py``) all use it.
+and client (``ipc.py``, ``client.py``) and the event stream (``stream.py``)
+all use it.
 
 Reading from a blocking socket waits with ``poll`` rather than the socket's own
 timeout, so a thread that reads never changes the timeout another thread's

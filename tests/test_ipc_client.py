@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 from forgedl.service.client import IPCClient, socket_accepts
+from forgedl.service.events import STREAM_VERSION, SUBSCRIBE
 from forgedl.service.framing import (
     FRAME_HEADER_SIZE,
     ConnectionClosed,
@@ -29,7 +30,6 @@ from forgedl.service.framing import (
 )
 from forgedl.service.ipc import IPC_TYPE_EVENT, IPC_TYPE_REQUEST, IPC_TYPE_RESPONSE
 from forgedl.service.lifecycle import ServiceLifecycle
-from forgedl.service.telemetry import TELEMETRY_TYPE_SNAPSHOT, TelemetryClient
 
 
 @pytest.fixture
@@ -64,9 +64,11 @@ class FakeService:
         reply = {"id": request["id"], "result": result, "error": None}
         self.conn.sendall(encode_frame(IPC_TYPE_RESPONSE, reply))
 
-    def push(self, event: str, data: dict) -> None:
-        message = {"event": event, "data": data}
+    def push(self, event_type: str, data: dict, seq: int = 1) -> dict:
+        """Send one event of the stream; return the message sent."""
+        message = {"v": STREAM_VERSION, "seq": seq, "type": event_type, "data": data}
         self.conn.sendall(encode_frame(IPC_TYPE_EVENT, message))
+        return message
 
     def close(self) -> None:
         if self.conn is not None:
@@ -122,8 +124,8 @@ class TestConnect:
 class TestRequestAndReply:
     def test_request_gets_its_reply(self, client, service) -> None:
         _connected(client, service)
-        # The service pushes a snapshot on connect, before any reply.
-        service.push("INITIAL_SYNC", {"downloads": []})
+        # An event of the stream arrives before the reply.
+        service.push("snapshot", {"downloads": []})
 
         with ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(client.send_request, "HEALTH", {"verbose": True})
@@ -134,7 +136,7 @@ class TestRequestAndReply:
             assert future.result(timeout=5) == ({"running": True}, None)
 
         # The snapshot went to the event queue, not to the request.
-        assert client.read_event(timeout=1.0)["event"] == "INITIAL_SYNC"
+        assert client.read_event(timeout=1.0)["type"] == "snapshot"
 
     def test_request_returns_the_whole_reply(self, client, service) -> None:
         _connected(client, service)
@@ -155,7 +157,7 @@ class TestRequestAndReply:
             assert request_a["id"] != request_b["id"]
             # Answer in the other order, with an event between the replies.
             service.reply(request_b, {"download": {"id": request_b["params"]["download_id"]}})
-            service.push("DOWNLOAD_PROGRESS", {"download_id": 1})
+            service.push("progress", {"download_id": 1})
             service.reply(request_a, {"download": {"id": request_a["params"]["download_id"]}})
             assert first.result(timeout=5) == ({"download": {"id": 1}}, None)
             assert second.result(timeout=5) == ({"download": {"id": 2}}, None)
@@ -177,16 +179,34 @@ class TestRequestAndReply:
 class TestPushedEvents:
     def test_pushed_event_is_read(self, client, service) -> None:
         _connected(client, service)
-        service.push("DOWNLOAD_COMPLETE", {"download_id": 7})
-        event = client.read_event(timeout=2.0)
-        assert event == {"event": "DOWNLOAD_COMPLETE", "data": {"download_id": 7}}
+        sent = service.push("removed", {"download_ids": [7]})
+        assert client.read_event(timeout=2.0) == sent
 
     def test_events_keep_their_order(self, client, service) -> None:
         _connected(client, service)
         for n in range(5):
-            service.push("DOWNLOAD_PROGRESS", {"download_id": 1, "downloaded_bytes": n})
-        got = [client.read_event(timeout=2.0)["data"]["downloaded_bytes"] for _ in range(5)]
+            service.push("progress", {"download_id": 1, "downloaded_bytes": n}, seq=n)
+        got = [client.read_event(timeout=2.0)["seq"] for _ in range(5)]
         assert got == [0, 1, 2, 3, 4]
+
+    def test_subscribe_sends_the_request(self, client, service) -> None:
+        _connected(client, service)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(client.subscribe, 5.0)
+            request = service.read_request()
+            assert request["method"] == SUBSCRIBE
+            assert request["params"] == {"version": STREAM_VERSION}
+            service.reply(request, {"version": STREAM_VERSION, "seq": 1})
+            assert future.result(timeout=5) is None
+
+    def test_clear_events_drops_what_waits(self, client, service) -> None:
+        _connected(client, service)
+        service.push("removed", {"download_ids": [1]})
+        deadline = time.monotonic() + 2.0
+        while client._event_queue.empty() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        client.clear_events()
+        assert client.read_event(timeout=0.0) is None
 
     def test_no_event_gives_none(self, client, service) -> None:
         _connected(client, service)
@@ -357,9 +377,9 @@ class TestFraming:
 
 
 class TestUsers:
-    """The client's users: the lifecycle's requests, the CLI's watch, telemetry."""
+    """The client's users: the lifecycle's requests and the CLI's watch."""
 
-    def test_lifecycle_request_skips_the_initial_sync(self, sock_dir) -> None:
+    def test_lifecycle_request_skips_an_event(self, sock_dir) -> None:
         lifecycle = ServiceLifecycle(str(sock_dir))
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         listener.bind(str(lifecycle.get_socket_path()))
@@ -376,7 +396,12 @@ class TestUsers:
                         conn.sendall(
                             encode_frame(
                                 IPC_TYPE_EVENT,
-                                {"event": "INITIAL_SYNC", "data": {"downloads": []}},
+                                {
+                                    "v": STREAM_VERSION,
+                                    "seq": 1,
+                                    "type": "snapshot",
+                                    "data": {"downloads": []},
+                                },
                             )
                         )
                         msg_type, payload = read_frame(conn, 2.0)
@@ -412,21 +437,58 @@ class TestUsers:
 
         handler = WatchProgressHandler(Console(quiet=True), service.path)
         handler.EVENT_WAIT = 0.2
+
+        def answer_subscribe() -> None:
+            service.accept()
+            request = service.read_request()
+            assert request["method"] == SUBSCRIBE
+            service.reply(request, {"version": STREAM_VERSION, "seq": 1})
+
+        server = threading.Thread(target=answer_subscribe, daemon=True)
+        server.start()
         assert handler.connect()
-        service.accept()
+        server.join(timeout=5.0)
         handler.start()
+
+        def record(download_id: int, status: str, done: int = 0, error=None) -> dict:
+            return {
+                "id": download_id,
+                "url": f"http://127.0.0.1:9/{download_id}.bin",
+                "output_path": f"/downloads/{download_id}.bin",
+                "status": status,
+                "downloaded_bytes": done,
+                "total_bytes": 20,
+                "error": error,
+                "chunks": [],
+            }
+
         try:
-            service.push("INITIAL_SYNC", {"downloads": []})
             service.push(
-                "DOWNLOAD_PROGRESS",
-                {"download_id": 5, "filename": "a.bin", "downloaded_bytes": 10, "total_bytes": 20},
+                "snapshot",
+                {"downloads": [record(5, "downloading"), record(6, "downloading")]},
+                seq=1,
             )
-            service.push("DOWNLOAD_COMPLETE", {"download_id": 5})
-            service.push("DOWNLOAD_ERROR", {"download_id": 6, "error": "boom"})
+            service.push(
+                "progress",
+                {
+                    "download_id": 5,
+                    "downloaded_bytes": 10,
+                    "total_bytes": 20,
+                    "progress": 50.0,
+                    "speed_bytes_per_sec": 1.0,
+                    "status": "downloading",
+                },
+                seq=2,
+            )
+            service.push("completed", {"download": record(5, "completed", 20)}, seq=3)
+            service.push(
+                "error", {"download": record(6, "failed", error="boom")}, seq=4
+            )
             asyncio.run(handler.read_events({5, 6}))
             assert handler.completed_downloads == {5}
             assert handler.error_downloads == {6}
             assert 5 in handler.download_tasks
+            assert handler.download_info[5]["downloaded_bytes"] == 20
             assert handler.is_connected()
 
             service.conn.close()
@@ -436,31 +498,3 @@ class TestUsers:
             assert not handler.is_connected()
         finally:
             handler.stop()
-
-    def test_telemetry_client_reads_snapshots_through_the_shared_frames(
-        self, sock_dir
-    ) -> None:
-        path = sock_dir / "t.sock"
-        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        listener.bind(str(path))
-        listener.listen(1)
-        telemetry = TelemetryClient(path)
-        try:
-            assert telemetry.connect(timeout=2.0)
-            listener.settimeout(5.0)
-            conn, _ = listener.accept()
-            with conn:
-                assert telemetry.read_snapshot(timeout=0.05) is None  # nothing yet
-                # A frame of another type is read whole and skipped, so the
-                # snapshot after it is still read in step.
-                conn.sendall(encode_frame(2, {"update": True}))
-                conn.sendall(encode_frame(TELEMETRY_TYPE_SNAPSHOT, {"downloads": [1]}))
-                assert telemetry.read_snapshot(timeout=2.0) is None
-                assert telemetry.read_snapshot(timeout=2.0) == {"downloads": [1]}
-                assert telemetry.is_connected()
-            # The server went: the client says so.
-            assert telemetry.read_snapshot(timeout=1.0) is None
-            assert not telemetry.is_connected()
-        finally:
-            telemetry.disconnect()
-            listener.close()

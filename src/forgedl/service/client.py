@@ -9,8 +9,9 @@ A client owns its socket and one reader thread. The reader reads every frame
 the service sends and hands it on:
 
 - a reply (``IPC_TYPE_RESPONSE``) goes to the request with the same ``id``;
-- a pushed event (``IPC_TYPE_EVENT``: ``INITIAL_SYNC``, ``DOWNLOAD_PROGRESS``
-  and the like) goes to a queue that :meth:`IPCClient.read_event` drains.
+- an event of the service's event stream (``IPC_TYPE_EVENT``, sent once the
+  connection subscribes; :mod:`forgedl.service.events`) goes to a queue that
+  :meth:`IPCClient.read_event` drains.
 
 Requests may be sent from several threads at once. When the service closes
 the connection, the reader marks the client disconnected and every waiting
@@ -25,6 +26,7 @@ import socket
 import threading
 from pathlib import Path
 
+from .events import STREAM_VERSION, SUBSCRIBE
 from .framing import (
     ConnectionClosed,
     FrameError,
@@ -66,8 +68,7 @@ class IPCConnectionLost(IPCError):
 def open_unix_socket(socket_path: Path, timeout: float) -> socket.socket:
     """Connect a stream socket to ``socket_path``.
 
-    The one place a client of the service opens a Unix socket; the IPC
-    client and the telemetry client both use it.
+    The one place a client of the service opens a Unix socket.
 
     :raises OSError: when nothing listens there (or the path is missing).
     """
@@ -226,6 +227,30 @@ class IPCClient:
         return reply, None
 
     # -- events ----------------------------------------------------------
+    def subscribe(self, timeout: float = DEFAULT_TIMEOUT) -> str | None:
+        """Subscribe to the service's event stream, or ask for a fresh snapshot.
+
+        The service then sends a ``snapshot`` of every download, and after it
+        every change (:mod:`forgedl.service.events`); :meth:`read_event`
+        returns them. Returns ``None`` when subscribed, else the error.
+        """
+        result, error = self.send_request(
+            SUBSCRIBE, {"version": STREAM_VERSION}, timeout=timeout
+        )
+        if error is not None:
+            return error
+        if not isinstance(result, dict):
+            return "The service did not subscribe this connection"
+        return None
+
+    def clear_events(self) -> None:
+        """Drop every event waiting in the queue (a connection that went)."""
+        while True:
+            try:
+                self._event_queue.get_nowait()
+            except queue.Empty:
+                return
+
     def read_event(self, timeout: float = 1.0) -> dict | None:
         """Return the next pushed event, waiting up to ``timeout`` seconds.
 

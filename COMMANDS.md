@@ -19,6 +19,9 @@ forgedl download https://example.com/file.zip --watch
 
 With `--watch` (`-w`), Ctrl+C stops watching and the downloads go on in the
 background. If the service closes the connection, the watch stops and says so.
+The watch reads the service's event stream, the same one the dashboard reads: a
+download's bar follows its progress, and it ends when the download completes,
+fails, is cancelled or is removed.
 
 ### `forgedl retry <ID> [--all]`
 
