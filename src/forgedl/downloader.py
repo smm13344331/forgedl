@@ -743,7 +743,15 @@ class DownloadManager:
                         if is_valid:
                             valid_chunks.append(chunk)
                         else:
-                            # Reset missing, corrupt, incomplete, FAILED, or PAUSED chunks to PENDING
+                            # A completed chunk whose file is wrong starts
+                            # over; an unfinished one (FAILED, PAUSED) keeps
+                            # its bytes and resumes after them.
+                            if (
+                                chunk.status
+                                in (ChunkStatus.COMPLETED, ChunkStatus.VERIFIED)
+                                and chunk.temp_path is not None
+                            ):
+                                Path(chunk.temp_path).unlink(missing_ok=True)
                             chunk.status = ChunkStatus.PENDING
                             chunk.downloaded_bytes = 0
                             chunk.retries = 0
@@ -848,6 +856,9 @@ class DownloadManager:
                 config.min_chunk_size,
             )
 
+            # A new plan owns no bytes yet: files left from an earlier
+            # download with the same id and path must not be resumed.
+            self._cleanup_temp_dir(self._get_chunk_temp_dir(download))
             temp_dir = self._get_chunk_temp_dir(download)
 
             for chunk in chunks:
@@ -897,7 +908,7 @@ class DownloadManager:
             raise
         except Exception:
             # Preserve chunk files on failure - do not clean up
-            # Incomplete chunks will be restarted from byte zero on retry
+            # Incomplete chunks resume after their kept bytes on retry
             raise
 
     async def _detect_range_support(
@@ -1284,13 +1295,23 @@ class DownloadManager:
         config: DownloadConfig,
         temp_dir: str,
     ) -> None:
-        """Download a single chunk with retries."""
+        """Download a single chunk with retries.
+
+        Each attempt resumes after the bytes the chunk keeps on disk. An
+        attempt that kept new bytes does not count against
+        ``config.retry_attempts``: a link that drops every few hundred
+        kilobytes still finishes, while one that makes no progress gives up.
+        """
 
         chunk.status = ChunkStatus.DOWNLOADING
         chunk.error = None
 
-        retry_count = 0
-        backoff = min(1.0, config.retry_backoff_max)
+        retries = 0  # every retry of this chunk, for its telemetry
+        stalled = 0  # retries since the chunk last kept new bytes
+        initial_backoff = min(1.0, config.retry_backoff_max)
+        backoff = initial_backoff
+        kept = self._chunk_resume_offset(download, chunk, temp_dir)
+        chunk.downloaded_bytes = kept
 
         # Report chunk start
         if self._progress_tracker:
@@ -1299,7 +1320,7 @@ class DownloadManager:
                 chunk.id,
                 chunk.start_byte,
                 chunk.end_byte,
-                0,
+                chunk.downloaded_bytes,
                 chunk.status.value,
                 chunk.retries,
                 chunk.error,
@@ -1361,6 +1382,7 @@ class DownloadManager:
             except (
                 aiohttp.ClientError,
                 asyncio.TimeoutError,
+                DownloadError,
             ) as exc:
                 chunk.error = str(exc)
                 chunk.status = ChunkStatus.FAILED
@@ -1382,14 +1404,28 @@ class DownloadManager:
                         chunk.error,
                     )
 
-                if retry_count >= config.retry_attempts:
+                if isinstance(exc, DownloadError) and not exc.retryable:
+                    raise
+
+                # The attempt kept new bytes: the link works, it only drops.
+                now_kept = self._chunk_resume_offset(download, chunk, temp_dir)
+                if now_kept > kept:
+                    stalled = 0
+                    backoff = initial_backoff
+                kept = now_kept
+
+                if stalled >= config.retry_attempts:
+                    if isinstance(exc, DownloadError):
+                        raise
+
                     raise DownloadError(
                         "Chunk download failed after "
-                        f"{retry_count + 1} attempts: {exc}",
+                        f"{retries + 1} attempts: {exc}",
                         retryable=True,
                     ) from exc
 
-                retry_count += 1
+                stalled += 1
+                retries += 1
 
                 await asyncio.sleep(backoff)
 
@@ -1398,62 +1434,52 @@ class DownloadManager:
                     config.retry_backoff_max,
                 )
 
-                chunk.retries = retry_count
+                chunk.retries = retries
                 chunk.status = ChunkStatus.DOWNLOADING
 
-            except DownloadError as exc:
-                chunk.error = str(exc)
-                chunk.status = ChunkStatus.FAILED
+    @staticmethod
+    def _chunk_resume_offset(
+        download: Download,
+        chunk: Chunk,
+        temp_dir: str,
+    ) -> int:
+        """How many bytes of the chunk's file the next attempt keeps.
 
-                # Persist chunk failure
-                if self._database:
-                    self._database.update_chunk(chunk)
+        The bytes are kept only when an If-Range validator guards the request
+        for the rest (a changed file then answers 200, never a wrong range),
+        and only when fewer than the chunk's size are on disk; otherwise the
+        chunk starts over from its first byte.
+        """
 
-                # Report chunk failure
-                if self._progress_tracker:
-                    self._progress_tracker.update_chunk(
-                        download.id,
-                        chunk.id,
-                        chunk.start_byte,
-                        chunk.end_byte,
-                        chunk.downloaded_bytes,
-                        chunk.status.value,
-                        chunk.retries,
-                        chunk.error,
-                    )
+        if if_range_validator(download.etag, download.last_modified) is None:
+            return 0
 
-                if (
-                    not exc.retryable
-                    or retry_count >= config.retry_attempts
-                ):
-                    raise
+        temp_path = (
+            Path(temp_dir) / f"chunk_{chunk.start_byte}_{chunk.end_byte}.tmp"
+        )
 
-                retry_count += 1
+        try:
+            if not temp_path.is_file():
+                return 0
+            size = temp_path.stat().st_size
+        except OSError:
+            return 0
 
-                await asyncio.sleep(backoff)
-
-                backoff = min(
-                    backoff * config.retry_backoff_base,
-                    config.retry_backoff_max,
-                )
-
-                chunk.retries = retry_count
-                chunk.status = ChunkStatus.DOWNLOADING
+        return size if size < chunk.end_byte - chunk.start_byte else 0
 
     def _aggregate_downloaded_bytes(self, download: Download) -> int:
         """Return the total file bytes produced across all current chunks.
 
         Each chunk owns a disjoint byte range ``[start_byte, end_byte)`` of the
         file, and ``chunk.downloaded_bytes`` is the number of bytes that chunk
-        has written within that range (fresh on every attempt, since each
-        attempt writes its own temp file). Because the ranges never overlap,
-        the number of file bytes produced so far is exactly the sum of the
-        per-chunk counts. This is the download-level aggregate reported to
-        ``update_download``; it equals the sum of the per-chunk contributions,
-        can never exceed ``download.total_bytes``, and is retry-safe: a chunk
-        retried after a mid-stream failure rewrites its temp file from scratch,
-        so ``chunk.downloaded_bytes`` reflects only that attempt and the sum is
-        never inflated.
+        holds within that range (the bytes it kept from earlier attempts and
+        those of the current one, all in its own temp file). Because the
+        ranges never overlap, the number of file bytes produced so far is
+        exactly the sum of the per-chunk counts. This is the download-level
+        aggregate reported to ``update_download``; it equals the sum of the
+        per-chunk contributions and can never exceed ``download.total_bytes``:
+        an attempt resumes after its chunk's kept bytes or starts the file
+        over, so no byte is counted twice.
         """
         total = 0
         for chunk in download.chunks:
@@ -1468,7 +1494,7 @@ class DownloadManager:
         config: DownloadConfig,
         temp_dir: str,
     ) -> None:
-        """Attempt to download a single chunk."""
+        """Attempt to download a single chunk, after the bytes it keeps."""
 
         temp_path = (
             Path(temp_dir)
@@ -1477,8 +1503,11 @@ class DownloadManager:
 
         chunk.temp_path = temp_path
 
+        resume_from = self._chunk_resume_offset(download, chunk, temp_dir)
+        request_start = chunk.start_byte + resume_from
+
         range_header = (
-            f"bytes={chunk.start_byte}-{chunk.end_byte - 1}"
+            f"bytes={request_start}-{chunk.end_byte - 1}"
         )
 
         headers = {"Range": range_header, **IDENTITY_ENCODING}
@@ -1528,7 +1557,7 @@ class DownloadManager:
             range_end = int(match.group(2))
             range_total = match.group(3)
 
-            if range_start != chunk.start_byte:
+            if range_start != request_start:
                 raise DownloadError(
                     "Server returned incorrect range start"
                 )
@@ -1585,7 +1614,7 @@ class DownloadManager:
 
             if (
                 response.content_length is not None
-                and response.content_length != expected_size
+                and response.content_length != expected_size - resume_from
             ):
                 raise DownloadError(
                     "Content-Length does not match requested range"
@@ -1612,9 +1641,12 @@ class DownloadManager:
                     "Last-Modified changed during download"
                 )
 
-            bytes_written = 0
+            # The chunk's file holds its first bytes_written bytes: the kept
+            # ones, then this attempt's, appended.
+            bytes_written = resume_from
+            chunk.downloaded_bytes = bytes_written
 
-            with temp_path.open("wb") as file:
+            with temp_path.open("ab" if resume_from else "wb") as file:
                 async for chunk_data in response.content.iter_chunked(
                     64 * 1024
                 ):
@@ -1639,24 +1671,21 @@ class DownloadManager:
                         )
 
             if bytes_written != expected_size:
+                # A short body is a dropped transfer: the next attempt
+                # resumes after it. A long one is the server's error.
                 raise DownloadError(
                     f"Chunk size mismatch: expected "
-                    f"{expected_size}, got {bytes_written}"
+                    f"{expected_size}, got {bytes_written}",
+                    retryable=bytes_written < expected_size,
                 )
 
             chunk.downloaded_bytes = bytes_written
 
-            # Report the running aggregate download progress. The aggregate is
-            # the sum, over every chunk that has written at least one byte so
-            # far, of (bytes written in this attempt + the chunk's start byte).
-            # Each chunk owns a distinct byte range, so this sum equals the
-            # number of file bytes produced across all concurrent chunk
-            # transfers and can never exceed ``download.total_bytes``.
-            #
-            # Re-downloading a failed chunk on a retry overwrites the temp file
-            # from scratch, so ``chunk.downloaded_bytes`` for the retried chunk
-            # reflects only that attempt's bytes -- never accumulated across
-            # attempts -- which keeps the aggregate retry-safe.
+            # Report the running aggregate download progress: the sum of the
+            # bytes every chunk holds in its own range. The ranges never
+            # overlap and a retried chunk resumes after its kept bytes (or
+            # starts its file over), so the sum counts no byte twice and can
+            # never exceed ``download.total_bytes``.
             if self._progress_tracker:
                 self._progress_tracker.update_download(
                     download.id,

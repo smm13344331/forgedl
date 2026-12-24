@@ -237,6 +237,17 @@
   that are not JSON or of an unknown type counted and logged). Tests point
   `XDG_STATE_HOME` at their own folder (`tests/conftest.py`)
 
+### ✅ COMPLETED - QA Findings on Main at 2821ce3 (#43)
+- An unfinished chunk resumed from its first byte: after a pause and on each retry
+  after a dropped connection, its bytes on disk were discarded, so a server that
+  closed every answer after 200,000 bytes made a 5 MB download fail. A chunk now
+  keeps its bytes and asks only for the rest when an `If-Range` validator guards
+  the request, and an attempt that kept new bytes does not use up the retries
+  (ARCHITECTURE.md 6, "Resuming an Unfinished Chunk"). Tests:
+  `tests/test_downloader.py` (a link that drops every 15,000 bytes, with and
+  without a validator; a file left by an earlier download is not resumed) and
+  `tests/test_persistent_resume.py` (a paused chunk's request after a resume)
+
 ### ⚠️ PENDING - Verification
 - Chunk verification methods implemented
 - State transition infrastructure available

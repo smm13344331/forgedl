@@ -181,6 +181,24 @@ For multiple simultaneous downloads:
 
 **Note**: Local SHA-256 checksum does not prove authenticity without a trusted expected checksum. Used for recovery and detecting local inconsistencies.
 
+### Resuming an Unfinished Chunk
+A chunk's temp file holds its first bytes, in order. A retry after a dropped
+connection, and a resume after a pause (its chunk `PAUSED` or `FAILED`), keep
+those bytes and ask only for the rest (`Range: bytes=<start + kept>-<end>`),
+appending to the file:
+- Only when an `If-Range` validator (a strong ETag, else Last-Modified) guards
+  the request: a changed file then answers 200 and the download fails instead
+  of mixing two versions. With no validator a chunk starts over from its first
+  byte.
+- A file that is not shorter than its chunk, a completed chunk whose file is
+  wrong, and any file left in the chunk folder when a new chunk plan is made
+  start over from the chunk's first byte.
+- An attempt that kept new bytes does not count against `retry_attempts`, so a
+  link that drops every few hundred kilobytes still finishes a 4 MiB chunk; one
+  that brings nothing new gives up after `retry_attempts` retries.
+- A short chunk body with no connection error is a dropped transfer too, and is
+  retried; a longer one than asked for is the server's error.
+
 ## 7. Persistence Layer
 
 ### Database Location

@@ -549,6 +549,71 @@ async def test_persistent_resume_missing_chunk(http_server):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "kept"),
+    [(ChunkStatus.PAUSED, 7), (ChunkStatus.COMPLETED, 0)],
+)
+async def test_persistent_resume_keeps_an_unfinished_chunks_bytes(
+    http_server,
+    status: ChunkStatus,
+    kept: int,
+):
+    """After a pause, an unfinished chunk asks only for the bytes it lacks; a
+    completed chunk whose file came up short starts over from its first byte."""
+    base_url, state = http_server
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_path = Path(tmpdir)
+        database = DownloadDatabase(tmp_path / "test.db")
+        database.connect()
+
+        payload = bytes(range(100))
+        state.payload = payload
+        state.etag = '"test-etag"'
+
+        manager = DownloadManager(database=database)
+        output_path = tmp_path / "download.bin"
+        download = seed_download(
+            manager,
+            database,
+            9,
+            f"{base_url}/file",
+            output_path,
+            payload,
+            etag=state.etag,
+        )
+
+        # The pause left 7 of this chunk's 20 bytes on disk.
+        chunk = download.chunks[2]
+        chunk.temp_path.write_bytes(
+            payload[chunk.start_byte:chunk.start_byte + 7]
+        )
+        chunk.status = status
+        chunk.downloaded_bytes = 7
+        database.update_chunk(chunk)
+
+        resume_download = Download(
+            url=f"{base_url}/file",
+            output_path=output_path,
+            id=download.id,
+            total_bytes=download.total_bytes,
+            etag=download.etag,
+            status=DownloadStatus.PAUSED,
+        )
+        await DownloadManager(database=database).download_parallel(
+            resume_download, CONFIG
+        )
+
+        assert resume_download.status == DownloadStatus.COMPLETED
+        assert output_path.read_bytes() == payload
+        assert state.range_requests == [
+            f"bytes={chunk.start_byte + kept}-{chunk.end_byte - 1}"
+        ]
+
+        database.close()
+
+
+@pytest.mark.asyncio
 async def test_persistent_resume_etag_change(http_server):
     """Test 3: Resume with changed ETag invalidates old chunks."""
     base_url, state = http_server
