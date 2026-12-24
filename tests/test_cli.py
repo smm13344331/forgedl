@@ -1,6 +1,7 @@
 """Command-level tests for Forge-DL CLI IPC usage."""
 
 import re
+from importlib import metadata
 from pathlib import Path
 
 import pytest
@@ -1270,7 +1271,9 @@ class TestPrintedAsWritten:
 
         assert "-w" in row("--watch")
         assert "<" not in row("--watch")
-        assert "<path>" in row("--output")
+        # Typer 0.29 writes the type '<path>'; the oldest Typer ForgeDL allows
+        # (pyproject.toml, tested on CI, #18) writes it 'PATH'.
+        assert re.search(r"<path>|\bPATH\b", row("--output"))
 
     def test_the_download_hint_prints_as_written(self, wide, service) -> None:
         result = CliRunner().invoke(cli.app, ["download", "https://example.com/a.bin"])
@@ -1334,3 +1337,49 @@ class TestPrintedAsWritten:
         assert result.exit_code == 1, result.output
         assert isinstance(result.exception, SystemExit), result.exception
         assert result.output.strip() == printed
+
+
+class TestVersion:
+    """#18: ``forgedl --version`` and ``service status`` print the installed
+    package's version, whose one source is pyproject.toml."""
+
+    def test_version_prints_the_installed_version(self) -> None:
+        result = CliRunner().invoke(cli.app, ["--version"])
+
+        assert result.exit_code == 0, result.output
+        assert result.output == f"forgedl {metadata.version('forgedl')}\n"
+
+    def test_version_runs_no_command_and_asks_no_service(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def no_service():
+            raise AssertionError("--version looked for the service")
+
+        monkeypatch.setattr(api, "client_version", lambda: "9.8.7")
+        monkeypatch.setattr(api, "get_lifecycle", no_service)
+        result = CliRunner().invoke(cli.app, ["--version", "list"])
+
+        assert result.exit_code == 0, result.output
+        assert result.output == "forgedl 9.8.7\n"
+
+    def test_help_lists_version_as_a_flag(self) -> None:
+        text = _help([])
+        row = next(line for line in text.splitlines() if "--version" in line)
+
+        assert "Print forgedl's version and exit." in row
+        assert "<" not in row
+
+    def test_service_status_prints_the_installed_version(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class Stopped:
+            socket_path = Path("/nonexistent/forgedl.sock")
+
+            def is_service_running(self) -> bool:
+                return False
+
+        monkeypatch.setattr(api, "get_lifecycle", lambda: Stopped())
+        result = CliRunner().invoke(cli.app, ["service", "status"])
+
+        assert result.exit_code == 0, result.output
+        assert f"CLI version: {metadata.version('forgedl')}" in result.output

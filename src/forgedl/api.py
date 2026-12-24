@@ -421,7 +421,11 @@ def stop_service(
 
 
 def client_version() -> str:
-    """This forgedl's version, or ``unknown``."""
+    """This forgedl's version, or ``unknown`` when it is not installed.
+
+    It is read from the installed package's metadata, so ``pyproject.toml`` is
+    its one source (``forgedl --version``, ``service status``).
+    """
     from importlib.metadata import PackageNotFoundError, version
 
     try:

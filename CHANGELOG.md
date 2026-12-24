@@ -1,0 +1,63 @@
+# Changelog
+
+The upstream history up to 93e4ca3 (version 0.1.0, never released or tagged) has no
+entry here: the entries start with this fork's first change (#1).
+
+Every notable change to ForgeDL is written here. The format is based on
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and ForgeDL follows
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html). Every pull request adds
+its line under Unreleased; [RELEASING.md](RELEASING.md) says how, and how a release
+is made.
+
+## [Unreleased]
+
+### Added
+
+- GitHub Actions runs ruff and the test suite on Python 3.10 and the newest stable
+  Python for every pull request and every push to `main` (#9).
+- The service writes a rotated log, `service.log` in `$XDG_STATE_HOME/forgedl`, and
+  `service start` and `service restart` take `--log-level`; an error or a dropped
+  event is logged instead of swallowed (#8).
+- `forgedl --version` prints the installed version, written only in `pyproject.toml`;
+  this changelog and `RELEASING.md`; dependencies as ranges whose lower bounds a CI
+  job tests; weekly Dependabot updates of `uv.lock` and the GitHub Actions (#18).
+
+### Changed
+
+- `uv.lock` is committed, and the tests run with `uv run --extra dev pytest` (#1).
+- ruff's rules are pinned in `pyproject.toml`, and the code passes them (#12).
+- The service sends the dashboard one typed, versioned event stream (#4).
+- The configuration is read with `tomllib` (`tomli` before Python 3.11) and written
+  with `tomli-w`, in place of the unmaintained `toml` package (#10).
+- The CLI and the dashboard share one client API, `forgedl.api`, and the service no
+  longer imports `cli.py` (#6).
+- The service sends a download's progress as it happens, up to 10 times a second
+  (`progress_interval_ms`), with the chunks that changed (#5).
+- The dashboard runs its service I/O on asyncio instead of threads (#7).
+
+### Removed
+
+- The legacy dashboard; one IPC client is left, in `forgedl.service` (#3).
+
+### Fixed
+
+- The test suite finishes: socket timeouts, a 60-second limit for each test and
+  fixed tests (#19).
+- A download from a server that compresses its answers no longer fails at the range
+  probe (#13).
+- The service starts when its runtime path is too long for a Unix socket,
+  `service start` prints why a start failed, and the tests stop every service they
+  start (#14).
+- `pause`, `resume`, `cancel` and `retry` refuse a download in a state that does not
+  allow them and change nothing; `pause` turned a completed download to paused (#15).
+- An unfinished chunk resumes after the bytes it kept, and a retry that kept new
+  bytes does not use up the retries (#43).
+- Chunk files follow `XDG_DATA_HOME`, in the database's data folder (#43).
+- A connection error names the host, the port and the cause, not aiohttp's
+  `ssl:default` (#43).
+- The dashboard's bar is 20 cells and full at 100%, and only a downloading download
+  shows a speed (#16).
+- The CLI prints its help and hints as written: no `[]`, no `<bool>`, and a `[hd]`
+  in a URL or a file name is kept (#17).
+
+[Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

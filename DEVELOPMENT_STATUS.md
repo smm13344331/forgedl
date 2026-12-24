@@ -315,6 +315,35 @@
   Submitted line and in list's Destination column, an error holding `[hd]`, and
   `service stop`'s errors)
 
+### ✅ COMPLETED - Versions, a Changelog and Tested Dependency Ranges (#18)
+- The version is written only in `pyproject.toml`. `forgedl --version` prints it,
+  and `service status` its `CLI version`, both from the installed package
+  (`importlib.metadata`, `api.client_version`); no source file writes it
+- `CHANGELOG.md` (Keep a Changelog) lists every change merged on the fork from #1 on
+  under Unreleased; the upstream history up to 93e4ca3 (0.1.0, never released or
+  tagged) has no entry. `RELEASING.md` says how a release is made (the version
+  raised, Unreleased moved under it with the date, an annotated tag `vX.Y.Z` on
+  `main`), that every pull request adds its changelog line, and that a 0.x minor
+  release may break things
+- The dependencies are ranges with no upper cap, and their lower bounds are tested:
+  CI's `lowest` job installs each at the oldest version its range allows (uv's
+  `lowest-direct` resolution, on Python 3.10) and runs the whole suite. The bounds
+  were raised to the oldest versions that pass: Typer 0.15.4 (older ones fail the
+  CLI tests, 0.12 on its `str | None` options), prompt_toolkit 3.0.29 (the tests'
+  `create_pipe_input` as a context manager), pytest-asyncio 0.24
+  (`asyncio_default_fixture_loop_scope`) and the pytest 8.2 it needs, and
+  setuptools 77 for the build (the SPDX `license` string). `uv.lock` stays committed and is what development and
+  the other CI job install
+- `.github/dependabot.yml`: once a week, one grouped pull request that updates
+  `uv.lock` (lock only: the lower bounds stay the tested ones) and one for the
+  GitHub Actions. GitHub runs them once Dependabot version updates is turned on in
+  the repository's settings
+- Tests: `tests/test_cli.py` (`--version` prints the installed version and runs no
+  command, `--help` lists it as a flag, `service status` prints the installed
+  version; the `--output` type in either Typer's form) and `tests/test_api.py`
+  (`client_version` is `pyproject.toml`'s version, `unknown` when not installed,
+  and no source file writes it)
+
 ### ⚠️ PENDING - Verification
 - Chunk verification methods implemented
 - State transition infrastructure available

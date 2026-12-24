@@ -42,3 +42,32 @@ jobs:
       # pseudo-terminals (pty.openpty), so the runner needs no terminal of its own.
       - name: pytest
         run: uv run --no-sync pytest -ra
+
+  # The lower bounds in pyproject.toml are tested here (#18): every dependency
+  # pyproject.toml names, dev tools included, at the oldest version its range
+  # allows, and what they need at the newest version that fits. A change that
+  # needs a newer version fails here until its lower bound is raised.
+  lowest:
+    name: pytest on the lowest versions allowed (Python 3.10)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The oldest versions go with the oldest Python ForgeDL supports; some of
+      # them have no build for the newest one.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.10"
+
+      # uv pip resolves afresh into .venv, so uv.lock is neither read nor changed.
+      - name: Install the lowest versions with the dev extra
+        run: |
+          uv venv
+          uv pip install --resolution lowest-direct --editable ".[dev]"
+
+      - name: Show the versions installed
+        run: uv pip list
+
+      - name: pytest
+        run: uv run --no-sync pytest -ra

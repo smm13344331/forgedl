@@ -1,0 +1,27 @@
+# Dependabot's version updates (#18): once a week, one pull request with every
+# update of the Python dependencies and one with every update of the GitHub
+# Actions. GitHub runs them only while Dependabot version updates is turned on in
+# the repository's settings.
+version: 2
+updates:
+  # uv.lock only: the ranges in pyproject.toml have no upper cap, so every new
+  # version is already allowed, and their lower bounds stay the ones CI tests
+  # (the lowest job in .github/workflows/ci.yml). The lock's update runs the
+  # whole suite on the pull request.
+  - package-ecosystem: "uv"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    versioning-strategy: "lockfile-only"
+    groups:
+      python:
+        patterns: ["*"]
+
+  # The actions pinned by commit in .github/workflows.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      github-actions:
+        patterns: ["*"]
