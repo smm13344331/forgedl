@@ -1,11 +1,17 @@
 """Configuration management for Forge-DL."""
 
 import os
+import sys
 from pathlib import Path
 
-import toml
+import tomli_w
 
 from .models import DownloadConfig
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    import tomli as tomllib
 
 
 class ConfigManager:
@@ -53,7 +59,9 @@ class ConfigManager:
             return DownloadConfig()
 
         try:
-            config_data = toml.load(self.config_file)
+            # tomllib reads bytes: TOML files are UTF-8 by definition.
+            with self.config_file.open("rb") as file:
+                config_data = tomllib.load(file)
 
             # Migrate the legacy setting.
             if (
@@ -77,7 +85,7 @@ class ConfigManager:
             return DownloadConfig(**filtered_config)
 
         except (
-            toml.TomlDecodeError,
+            tomllib.TOMLDecodeError,
             OSError,
             TypeError,
             ValueError,
@@ -106,9 +114,11 @@ class ConfigManager:
             "max_redirects": config.max_redirects,
         }
 
-        # Always include bandwidth_limit (even when None for clarity)
-        # Store as null or the actual value
-        config_data["bandwidth_limit"] = config.bandwidth_limit
+        # TOML has no null: no limit (None) leaves the key out, as the toml
+        # package did before, and loading then gives the default (None).
+        if config.bandwidth_limit is not None:
+            config_data["bandwidth_limit"] = config.bandwidth_limit
 
-        with self.config_file.open("w", encoding="utf-8") as file:
-            toml.dump(config_data, file)
+        # tomli_w writes bytes, UTF-8 encoded.
+        with self.config_file.open("wb") as file:
+            tomli_w.dump(config_data, file)
