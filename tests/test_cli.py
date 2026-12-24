@@ -1,5 +1,6 @@
 """Command-level tests for Forge-DL CLI IPC usage."""
 
+import re
 from pathlib import Path
 
 import pytest
@@ -1194,6 +1195,17 @@ COMMANDS = [
     ["service", "status"],
 ]
 
+# A colour or style code. Typer's help is in colour where it forces a terminal
+# (on CI, GITHUB_ACTIONS), and a code can sit inside '--help' or '<bool>'.
+STYLE_CODE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _help(args: list[str]) -> str:
+    """The help of ``forgedl ARGS --help`` as plain text."""
+    result = CliRunner().invoke(cli.app, [*args, "--help"])
+    assert result.exit_code == 0, result.output
+    return STYLE_CODE.sub("", result.output)
+
 
 class TestPrintedAsWritten:
     """#17: the help and the hints print as written. Rich read a bracketed
@@ -1203,8 +1215,10 @@ class TestPrintedAsWritten:
 
     @pytest.fixture
     def wide(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """A console wide enough that no line wraps."""
-        monkeypatch.setattr(cli, "console", Console(width=200))
+        """A plain console wide enough that no line wraps."""
+        monkeypatch.setattr(
+            cli, "console", Console(width=200, force_terminal=False, color_system=None)
+        )
 
     @pytest.fixture
     def service(self, monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, dict]]:
@@ -1239,21 +1253,19 @@ class TestPrintedAsWritten:
 
     @pytest.mark.parametrize("command", COMMANDS, ids=lambda c: " ".join(c) or "forgedl")
     def test_help_shows_no_bool_and_no_empty_tag(self, command: list[str]) -> None:
-        result = CliRunner().invoke(cli.app, [*command, "--help"])
+        text = _help(command)
 
-        assert result.exit_code == 0, result.output
-        assert "--help" in result.output
-        assert "<bool>" not in result.output
-        assert "[]" not in result.output
+        assert "--help" in text
+        assert "<bool>" not in text
+        assert "[]" not in text
 
     def test_a_flag_shows_no_type_and_an_option_keeps_its_own(self) -> None:
-        result = CliRunner().invoke(cli.app, ["download", "--help"])
+        text = _help(["download"])
 
         def row(option: str) -> str:
             # The options table's row, not the docstring's "Use --watch ...".
             return next(
-                line for line in result.output.splitlines()
-                if line.lstrip("│ ").startswith(option)
+                line for line in text.splitlines() if line.lstrip("│ ").startswith(option)
             )
 
         assert "-w" in row("--watch")
