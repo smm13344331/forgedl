@@ -58,7 +58,7 @@ class ServiceProducer:
 
     :param app_state: The shared, immutable snapshot bus.
     :param lifecycle: Service lifecycle manager (socket paths, start/stop).
-    :param ipc_client: The :class:`AsyncIPCClient` (from ``forgedl.dashboard``).
+    :param ipc_client: The :class:`~forgedl.service.client.IPCClient`.
     :param telemetry_client: The :class:`TelemetryClient` for the telemetry socket.
     """
 

@@ -313,6 +313,36 @@ The TUI package provides a terminal-based interface for monitoring and managing 
 4. Service remains authoritative; TUI is a view layer
 5. All TUI screens inherit from `textual.screen.Screen` for proper integration with `push_screen()`
 
+## 9.2 Service IPC (`src/forgedl/service/`)
+
+The background service listens on two Unix sockets in the runtime directory: the
+IPC socket (`forgedl.sock`: requests, replies and pushed events) and the telemetry
+socket (`forgedl-telemetry.sock`: live progress snapshots for the interactive app).
+
+- **`framing.py`** - the one frame format of both sockets: a 4-byte big-endian
+  payload length, a 4-byte little-endian message type, then a JSON payload. It
+  encodes frames and reads them whole (read-exact with a timeout), for the IPC
+  server and client and the telemetry server and client. A frame cut short is an
+  error that ends the connection, never a reader left out of step.
+- **`ipc.py`** - the message types (REQUEST=1, RESPONSE=2, EVENT=3), `IPCProtocol`
+  and the asyncio `IPCServer`.
+- **`client.py`** - `IPCClient`, the one client of the IPC socket. One reader
+  thread reads every frame: a reply goes to the request with its `id`, an event to
+  a queue (`read_event`). Requests may come from several threads; when the service
+  closes the connection, waiting requests fail at once. Its users:
+  - the interactive app (`interactive/app.py`, `interactive/producer.py`);
+  - `download --watch` (`cli.WatchProgressHandler`);
+  - `ServiceLifecycle.send_ipc_request` and `send_shutdown`, which every CLI
+    command that talks to the service goes through.
+
+  `client.py` is also the one place a client opens a Unix socket
+  (`open_unix_socket`, and `socket_accepts` for the lifecycle's is-it-running
+  check).
+- **`telemetry.py`** - the telemetry collector, server and `TelemetryClient`.
+
+The interactive app (`src/forgedl/interactive/`) is what `forgedl` opens with no
+arguments; the Textual `tui/` package of 9.1 was retired before it.
+
 ## 10. Testing Architecture
 
 ### Test Infrastructure

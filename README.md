@@ -10,7 +10,8 @@ A simple, reliable HTTP/HTTPS command-line download manager for Linux with a liv
 - Optional bandwidth limiting
 - SQLite download history
 - TOML configuration
-- **Live CLI Dashboard** - Real-time terminal interface with Rich
+- **Live CLI Dashboard** - An interactive terminal app (prompt_toolkit and Rich)
+  that shows downloads as they run and takes typed commands
 - Real-time progress display and download management
 
 ## Installation
@@ -30,10 +31,10 @@ its dev tools from `uv.lock` and runs the tests.
 ### CLI Dashboard (Default)
 
 Running `forgedl` without arguments launches an interactive CLI dashboard that:
-- Connects to a background download service
-- Displays active downloads in real-time
-- Allows download management through keyboard controls
-- Shows download status, progress, speed, and ETA
+- Starts the background download service if it is not running, and connects to it
+- Displays downloads in real-time
+- Allows download management through typed commands
+- Shows download status, progress, and speed
 
 ```bash
 # Launch the CLI dashboard
@@ -41,13 +42,12 @@ forgedl
 ```
 
 **Dashboard Features:**
-- View and monitor active downloads
-- See download counts (Active, Completed, Paused, Failed)
-- Add new downloads via URL input
-- Pause, resume, cancel, or retry downloads
+- View and monitor downloads, and whether the service is running
+- Add new downloads by typing `download <URL>` or pasting a bare URL
+- Add a batch of downloads from a URL file (`download -i FILE`)
+- Pause, resume, cancel, retry, or verify downloads
 - View detailed download information
-- Adjust settings without stopping downloads
-- Access help at any time
+- Access help at any time (`help`)
 
 ### CLI Commands
 
@@ -110,18 +110,26 @@ bandwidth_limit = 1048576          # 1 MiB/s limit (unset for unlimited)
 
 Database: `~/.local/share/forgedl/downloads.db`
 
-## Dashboard Keyboard Controls
+## Dashboard Commands and Keys
 
 ```
-D     - Add new download (enter URL)
-P     - Pause selected download
-R     - Resume selected download
-C     - Cancel selected download
-V     - Verify completed download
-I     - Show download information
-J/K   - Navigate downloads up/down
-Enter - Show chunk details
-Q     - Exit dashboard
+help [cmd]         Show help, or help for one command
+list               List all downloads with status
+info <ID>          Show detailed info for a download
+download <URL>     Add a new download (or paste a bare URL)
+download -i FILE   Add downloads from a .txt URL file
+pause <ID>         Pause a download
+resume <ID>        Resume a paused download
+cancel <ID>        Cancel a download
+retry <ID>         Retry a failed or cancelled download
+verify <ID>        Verify a completed download
+flush [-c|-a]      Show how many download records a flush would delete
+clear              Clear the command output
+
+Tab                Complete a command or URL
+Up/Down            Command history
+Ctrl+L             Clear the command output
+Ctrl+C / exit      Exit the dashboard (the service keeps running)
 ```
 
 ## How It Works
@@ -130,9 +138,10 @@ Q     - Exit dashboard
 
 Forge-DL uses a client-server architecture:
 
-1. **CLI Dashboard** - The interactive terminal interface
+1. **CLI Dashboard** - The interactive terminal interface (`src/forgedl/interactive/`)
 2. **Background Service** - Manages downloads independently
-3. **IPC** - Unix domain socket communication between client and service
+3. **IPC** - Unix domain socket communication between client and service; the
+   dashboard and the CLI commands share one client (`forgedl.service.client`)
 4. **Database** - SQLite persistence for download state
 5. **Download Engine** - Handles actual HTTP downloads with chunked parallelism
 
@@ -194,10 +203,9 @@ stable Python. Each run:
 
 1. installs the project and its dev tools from `uv.lock` (`uv sync --locked --extra dev`);
 2. runs `ruff check .`;
-3. runs the test suite, the pseudo-terminal tests in `tests/test_interactive_pty.py`
-   included, with `pytest --ignore=tests/test_dashboard.py --basetemp=/tmp/fdl`. The
-   legacy dashboard's tests are left out because they do not pass yet, and the short
-   temporary folder keeps the service tests' socket paths under the length limit.
+3. runs the whole test suite, the pseudo-terminal tests in
+   `tests/test_interactive_pty.py` included, with `pytest --basetemp=/tmp/fdl`. The
+   short temporary folder keeps the service tests' socket paths under the length limit.
 
 ## Documentation
 

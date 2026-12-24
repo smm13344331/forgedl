@@ -1,9 +1,6 @@
 """Command-line interface for Forge-DL."""
 
-import json
 import os
-import socket
-import struct
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -172,12 +169,13 @@ class RichProgressHandler:
 class WatchProgressHandler:
     """Handles live progress display for watched downloads.
 
-    This class connects to the service IPC and displays live progress
+    This class connects to the service IPC (through the service's one
+    :class:`~forgedl.service.client.IPCClient`) and displays live progress
     for downloads submitted through the --watch flag.
     """
 
-    IPC_TYPE_RESPONSE = 2
-    IPC_TYPE_EVENT = 3
+    # How long one read_events() call waits for the next event.
+    EVENT_WAIT = 1.0
 
     def __init__(self, console: Console, socket_path: Path):
         self.console = console
@@ -195,30 +193,30 @@ class WatchProgressHandler:
         self.download_info: dict[int, dict] = {}
         self.completed_downloads: set[int] = set()
         self.error_downloads: set[int] = set()
-        self._socket: socket.socket | None = None
+        # The connection: the service's one IPC client. (The name is from when
+        # the handler opened a socket of its own.)
+        self._socket: IPCClient | None = None
         self._running = False
 
     def connect(self) -> bool:
         """Connect to the service IPC socket."""
-        if not self.socket_path.exists():
-            return False
+        from .service.client import IPCClient
 
-        try:
-            self._socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            self._socket.settimeout(0.5)
-            self._socket.connect(str(self.socket_path))
-            return True
-        except (ConnectionRefusedError, OSError):
+        client = IPCClient(self.socket_path)
+        if not client.connect(timeout=0.5):
             return False
+        self._socket = client
+        return True
 
     def disconnect(self) -> None:
         """Disconnect from the service IPC socket."""
-        if self._socket:
-            try:
-                self._socket.close()
-            except Exception:
-                pass
+        if self._socket is not None:
+            self._socket.disconnect()
             self._socket = None
+
+    def is_connected(self) -> bool:
+        """Whether the connection to the service is still up."""
+        return self._socket is not None and self._socket.is_connected()
 
     def start(self) -> None:
         """Start the progress display."""
@@ -240,69 +238,26 @@ class WatchProgressHandler:
             pass
         self.disconnect()
 
-    def _read_frame(self, sock: socket.socket, size: int, timeout: float = 5.0) -> bytes | None:
-        """Read exactly size bytes from socket."""
-        data = b""
-        sock.settimeout(timeout)
-        while len(data) < size:
-            try:
-                chunk = sock.recv(size - len(data))
-                if not chunk:
-                    return None
-                data += chunk
-            except TimeoutError:
-                return None
-        return data
-
-    def _discard_initial_sync(self) -> None:
-        """Discard any INITIAL_SYNC event that arrives on connect."""
-        if not self._socket:
-            return
-
-        try:
-            header = self._read_frame(self._socket, 8, timeout=0.5)
-            if header:
-                length = struct.unpack(">I", header[:4])[0]
-                msg_type = struct.unpack("<I", header[4:8])[0]
-                if msg_type == self.IPC_TYPE_EVENT:
-                    # Read and discard the event payload
-                    self._read_frame(self._socket, length, timeout=0.5)
-        except Exception:
-            pass
-
     async def read_events(self, download_ids: set[int] | None = None) -> None:
         """Read and process events from the service.
+
+        Returns when no event arrives within ``EVENT_WAIT`` seconds, so the
+        caller can look at what finished; call it again to go on.
 
         Args:
             download_ids: Set of download IDs to watch. If None, watch all.
         """
-        if not self._socket:
+        if self._socket is None:
             return
 
-        # Discard any INITIAL_SYNC that arrives on connect
-        self._discard_initial_sync()
-
         while self._running:
-            try:
-                # Read frame header
-                header = self._read_frame(self._socket, 8, timeout=1.0)
-                if not header:
-                    break
-
-                length = struct.unpack(">I", header[:4])[0]
-                msg_type = struct.unpack("<I", header[4:8])[0]
-
-                if msg_type == self.IPC_TYPE_EVENT:
-                    # Read event payload
-                    payload_bytes = self._read_frame(self._socket, length, timeout=1.0)
-                    if payload_bytes:
-                        event = json.loads(payload_bytes.decode("utf-8"))
-                        await self._handle_event(event, download_ids)
-
-            except TimeoutError:
-                continue
-            except Exception:
+            event = self._socket.read_event(timeout=self.EVENT_WAIT)
+            if event is None:
                 break
+            # The snapshot the service pushes on connect is not progress.
+            if event.get("event") == "INITIAL_SYNC":
+                continue
+            await self._handle_event(event, download_ids)
 
     async def _handle_event(self, event: dict, download_ids: set[int] | None) -> None:
         """Handle an incoming event."""
@@ -720,6 +675,9 @@ def download(
                 finished_ids = set()
 
                 while finished_ids != watch_ids and watch_handler._running:
+                    # Read before the call: once the connection is gone, the
+                    # call below drains every event that arrived before it.
+                    connected = watch_handler.is_connected()
                     try:
                         await asyncio.wait_for(
                             watch_handler.read_events(watch_ids),
@@ -737,6 +695,14 @@ def download(
                     # Track error downloads
                     for dl_id in watch_handler.error_downloads:
                         finished_ids.add(dl_id)
+
+                    if not connected and finished_ids != watch_ids:
+                        # The service closed the connection: no more events.
+                        console.print(
+                            "[yellow]Lost the connection to the service. "
+                            "Downloads continue running in background.[/]"
+                        )
+                        break
 
                 # Brief pause to allow any final updates
                 await asyncio.sleep(0.1)
@@ -1488,6 +1454,7 @@ flush_downloads = flush
 
 
 if TYPE_CHECKING:
+    from .service.client import IPCClient
     from .service.lifecycle import ServiceLifecycle
 
 

@@ -7,15 +7,14 @@ This module handles:
 - Graceful shutdown
 """
 
-import json
 import os
-import socket
-import struct
 import subprocess
 import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
+
+from .client import IPCClient, socket_accepts
 
 # fcntl is Unix-specific
 try:
@@ -23,12 +22,6 @@ try:
     FLOCK_AVAILABLE = True
 except ImportError:
     FLOCK_AVAILABLE = False
-
-# IPC types
-IPC_TYPE_REQUEST = 1
-IPC_TYPE_RESPONSE = 2
-IPC_TYPE_EVENT = 3
-FRAME_HEADER_SIZE = 8  # 4 bytes length + 4 bytes type
 
 
 # Database lock types used to track which lock the object currently holds.
@@ -108,18 +101,7 @@ class ServiceLifecycle:
         Returns:
             True if socket exists and accepts connections, False otherwise.
         """
-        if not self.socket_path.exists():
-            return False
-
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(0.5)
-        try:
-            sock.connect(str(self.socket_path))
-            sock.close()
-            return True
-        except (ConnectionRefusedError, OSError, FileNotFoundError):
-            sock.close()
-            return False
+        return socket_accepts(self.socket_path, timeout=0.5)
 
     def acquire_singleton_lock(self) -> bool:
         """Try to acquire the singleton lock non-blocking.
@@ -384,14 +366,8 @@ class ServiceLifecycle:
             return False
 
         # Check if there's an active listener
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(0.5)
-        try:
-            sock.connect(str(self.socket_path))
-            sock.close()
+        if socket_accepts(self.socket_path, timeout=0.5):
             return False  # Active service, don't touch
-        except (ConnectionRefusedError, OSError, FileNotFoundError):
-            sock.close()
 
         # Socket exists but no listener - remove it
         try:
@@ -420,20 +396,6 @@ class ServiceLifecycle:
                 os.unlink(str(self.pid_path))
         except OSError:
             pass
-
-    def _read_exact(self, sock: socket.socket, size: int, timeout: float = 5.0) -> bytes | None:
-        """Read exactly 'size' bytes from socket."""
-        data = b""
-        sock.settimeout(timeout)
-        while len(data) < size:
-            try:
-                chunk = sock.recv(size - len(data))
-                if not chunk:
-                    return None
-                data += chunk
-            except TimeoutError:
-                return None
-        return data
 
     def send_shutdown(self, timeout: float = 5.0) -> bool:
         """Send shutdown request to the service.
@@ -508,17 +470,10 @@ class ServiceLifecycle:
 
         # Check for stale socket - but DO NOT remove it
         # The service will clean up any stale socket after acquiring lock
-        if self.socket_path.exists():
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            sock.settimeout(0.5)
-            try:
-                sock.connect(str(self.socket_path))
-                sock.close()
-                return True, None  # Active service exists
-            except (ConnectionRefusedError, OSError):
-                sock.close()
-                # Socket exists but no listener - stale socket
-                # Will be cleaned up by the service after it acquires lock
+        if socket_accepts(self.socket_path, timeout=0.5):
+            return True, None  # Active service exists
+        # A socket with no listener is stale: the service cleans it up after
+        # it acquires the lock
 
         # Start detached process
         log_path = self.runtime_dir / "service.log"
@@ -575,87 +530,20 @@ class ServiceLifecycle:
             timeout: Request timeout in seconds.
 
         Returns:
-            Tuple of (success, response_dict, error_message).
+            Tuple of (success, response_dict, error_message). The response is
+            the reply's ``result``, unwrapped from ``{"id", "result", "error"}``.
         """
         if not self.is_service_running():
             return False, None, "Service not running"
 
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.settimeout(timeout)
-
-        try:
-            sock.connect(str(self.socket_path))
-
-            # Read any pending INITIAL_SYNC event that arrives on connect
-            # The server sends INITIAL_SYNC immediately after a new connection
-            # This may arrive before we send our request
-            try:
-                header = self._read_exact(sock, FRAME_HEADER_SIZE, timeout=0.5)
-                if header:
-                    length = struct.unpack(">I", header[:4])[0]
-                    msg_type = struct.unpack("<I", header[4:8])[0]
-                    if msg_type == IPC_TYPE_EVENT:
-                        # Read and discard the event payload
-                        self._read_exact(sock, length, timeout=0.5)
-                        # Event received and discarded, client is ready for request
-            except Exception:
-                pass  # Ignore errors during event discard
-
-            request = {
-                "id": f"req-{int(time.time() * 1000)}",
-                "method": method,
-                "params": params
-            }
-            payload = json.dumps(request).encode("utf-8")
-
-            frame = (
-                struct.pack(">I", len(payload)) +
-                struct.pack("<I", IPC_TYPE_REQUEST) +
-                payload
-            )
-            sock.sendall(frame)
-
-            # Read response header
-            header = self._read_exact(sock, FRAME_HEADER_SIZE)
-            if not header:
-                return False, None, "Connection closed"
-
-            length = struct.unpack(">I", header[:4])[0]
-            msg_type = struct.unpack("<I", header[4:8])[0]
-
-            # Loop to discard any interleaved EVENT frames (like INITIAL_SYNC or
-            # progress events) until we get a RESPONSE.
-            # The service may push lifecycle events at any time.
-            while msg_type == IPC_TYPE_EVENT:
-                # Read and discard the event payload
-                event_payload = self._read_exact(sock, length)
-                if event_payload is None:
-                    return False, None, "Connection closed while reading event"
-                # Read the next frame header
-                header = self._read_exact(sock, FRAME_HEADER_SIZE)
-                if not header:
-                    return False, None, "Connection closed"
-                length = struct.unpack(">I", header[:4])[0]
-                msg_type = struct.unpack("<I", header[4:8])[0]
-
-            if msg_type != IPC_TYPE_RESPONSE:
-                return False, None, f"Unexpected message type: {msg_type}"
-
-            # Read payload
-            response_data = self._read_exact(sock, length)
-            if not response_data:
-                return False, None, "Connection closed"
-
-            response = json.loads(response_data.decode("utf-8"))
-            # Unwrap the IPC response structure: {"id": ..., "result": <data>, "error": ...}
-            # The IPC server wraps responses, so extract the actual result
-            if "result" in response:
-                return True, response["result"], None
-            return True, response, None
-
-        except json.JSONDecodeError as e:
-            return False, None, f"Invalid JSON response: {e}"
-        except (TimeoutError, ConnectionRefusedError, OSError):
-            return False, None, "Connection failed"
-        finally:
-            sock.close()
+        # One connection per request. The client's reader thread routes the
+        # reply by its id; the INITIAL_SYNC the service pushes on connect, and
+        # any event that arrives meanwhile, go to its event queue and are
+        # dropped when the client disconnects.
+        with IPCClient(self.socket_path) as client:
+            if not client.connect(timeout=timeout):
+                return False, None, "Connection failed"
+            result, error = client.send_request(method, params, timeout=timeout)
+        if error is not None:
+            return False, None, error
+        return True, result, None

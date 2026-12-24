@@ -1,8 +1,8 @@
 """Single terminal owner: prompt_toolkit application + Rich rendering.
 
 This module contains :class:`InteractiveDashboard`, the **coordinated terminal
-UI layer** that replaces the blocking main loop in :mod:`forgedl.dashboard`.
-It enforces the single ownership contract:
+UI layer** that ``forgedl`` opens when run with no arguments. It enforces the
+single ownership contract:
 
 * **One input owner.** A single prompt_toolkit :class:`Application` is the only
   thing that reads stdin and edits the command line. All input handling lives
@@ -666,13 +666,13 @@ def run_interactive(
     """
     # Build defaults when called from the CLI (``run_interactive()``).
     if producer is None:
-        from ..dashboard import AsyncIPCClient
+        from ..service.client import IPCClient
         from ..service.lifecycle import ServiceLifecycle
         from ..service.telemetry import TelemetryClient
 
         lifecycle = ServiceLifecycle()
         state = app_state or AppState()
-        ipc = ipc_client or AsyncIPCClient(lifecycle.get_socket_path())
+        ipc = ipc_client or IPCClient(lifecycle.get_socket_path())
         telemetry = TelemetryClient(lifecycle.get_telemetry_socket_path())
         producer = ServiceProducer(state, lifecycle, ipc, telemetry)
     elif app_state is None:

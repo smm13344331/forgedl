@@ -12,25 +12,31 @@ Architecture:
            |
        TelemetryServer    <-- Unix socket server
            |
-       Dashboard          <-- Dedicated telemetry client
+       Interactive app    <-- Dedicated telemetry client
+
+Its frames are the IPC socket's frames (:mod:`forgedl.service.framing`).
 """
 
 import asyncio
-import json
 import os
 import socket
-import struct
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .client import open_unix_socket
+from .framing import (
+    FrameError,
+    FrameTimeout,
+    decode_payload,
+    encode_frame,
+    read_frame,
+)
+
 # Message types for telemetry protocol
 TELEMETRY_TYPE_SNAPSHOT = 1
 TELEMETRY_TYPE_UPDATE = 2
-
-# Frame header size: 4 bytes length + 4 bytes type
-FRAME_HEADER_SIZE = 8
 
 
 @dataclass
@@ -427,10 +433,7 @@ class TelemetryServer:
 
         snapshot = self.collector.get_snapshot()
 
-        frame = self._encode_frame(
-            TELEMETRY_TYPE_SNAPSHOT,
-            snapshot.to_dict(),
-        )
+        frame = encode_frame(TELEMETRY_TYPE_SNAPSHOT, snapshot.to_dict())
 
         writer.write(frame)
 
@@ -442,24 +445,11 @@ class TelemetryServer:
         except (asyncio.TimeoutError, ConnectionResetError):
             pass
 
-    def _encode_frame(
-        self,
-        msg_type: int,
-        data: dict,
-    ) -> bytes:
-        """Encode a telemetry frame."""
-        payload = json.dumps(data).encode("utf-8")
-        return (
-            struct.pack(">I", len(payload))
-            + struct.pack("<I", msg_type)
-            + payload
-        )
-
 
 class TelemetryClient:
     """Client for connecting to the telemetry server.
 
-    This runs in the dashboard process and connects to the dedicated
+    This runs in the interactive app's process and connects to the dedicated
     telemetry socket for real-time telemetry updates.
     """
 
@@ -480,12 +470,10 @@ class TelemetryClient:
             return False
 
         try:
-            self._socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            self._socket.settimeout(timeout)
-            self._socket.connect(str(self.socket_path))
+            self._socket = open_unix_socket(self.socket_path, timeout)
             self._connected = True
             return True
-        except (ConnectionRefusedError, OSError, FileNotFoundError):
+        except OSError:
             self._connected = False
             return False
 
@@ -513,51 +501,18 @@ class TelemetryClient:
             return None
 
         try:
-            # Use select to wait for data with timeout
-            import select
-            ready = select.select([self._socket], [], [], timeout)
-            if not ready[0]:
-                return None
+            msg_type, payload = read_frame(self._socket, timeout)
+        except FrameTimeout:
+            return None  # no snapshot in time; the stream is still in step
+        except (FrameError, OSError):
+            self._connected = False  # closed, failed or out of step
+            return None
 
-            # Read frame header (8 bytes: 4 for length, 4 for type)
-            header = self._read_exact(FRAME_HEADER_SIZE, timeout)
-            if header is None:
-                return None
+        if msg_type != TELEMETRY_TYPE_SNAPSHOT:
+            return None
 
-            length = struct.unpack(">I", header[:4])[0]
-            msg_type = struct.unpack("<I", header[4:8])[0]
-
-            if msg_type != TELEMETRY_TYPE_SNAPSHOT:
-                return None
-
-            # Read payload
-            payload = self._read_exact(length, timeout)
-            if payload is None:
-                return None
-
-            return json.loads(payload.decode("utf-8"))
-
-        except Exception:
+        try:
+            return decode_payload(payload)
+        except FrameError:
             self._connected = False
             return None
-
-    def _read_exact(self, size: int, timeout: float) -> bytes | None:
-        """Read exactly size bytes from socket."""
-        if self._socket is None:
-            return None
-
-        data = b""
-        self._socket.settimeout(timeout)
-
-        while len(data) < size:
-            try:
-                chunk = self._socket.recv(size - len(data))
-                if not chunk:
-                    return None if len(data) == 0 else None
-                data += chunk
-            except TimeoutError:
-                return None if len(data) == 0 else None
-            except OSError:
-                return None
-
-        return data

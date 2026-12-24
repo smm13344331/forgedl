@@ -453,8 +453,8 @@ class TestCLIIntegration:
     def test_dashboard_entry_point(self) -> None:
         """Test that the dashboard entry point is available."""
         # Just verify the module can be imported
-        from forgedl.dashboard import run_dashboard
-        assert callable(run_dashboard)
+        from forgedl.interactive import run_interactive
+        assert callable(run_interactive)
 
 
 class TestProcessOwnership:
@@ -602,14 +602,14 @@ class TestShutdownIPCValidity:
 
 
 class TestSingleReaderIPC:
-    """Tests for single-reader IPC behavior in dashboard."""
+    """Tests for single-reader IPC behavior in the service's IPC client."""
 
     def test_ipc_client_has_single_reader_thread(self, tmp_path: Path) -> None:
-        """Test that AsyncIPCClient uses a single reader thread."""
-        from forgedl.dashboard import AsyncIPCClient
+        """Test that IPCClient uses a single reader thread."""
+        from forgedl.service.client import IPCClient
 
         # Create a mock socket
-        client = AsyncIPCClient(tmp_path / "test.sock")
+        client = IPCClient(tmp_path / "test.sock")
 
         # Verify the client has the correct internal structure
         assert hasattr(client, '_reader_thread')

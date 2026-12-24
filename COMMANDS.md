@@ -1,5 +1,9 @@
 # Forge-DL CLI Commands
 
+`forgedl` with no arguments opens the interactive dashboard (see README.md); with a
+command, it runs that command. Every command that talks to the background service
+uses the service's one IPC client (`forgedl.service.client`).
+
 ## Download Commands
 
 ### `forgedl download <URL>`
@@ -8,7 +12,13 @@ Download a file from a URL.
 
 ```bash
 forgedl download https://example.com/file.zip
+
+# Show live progress until the downloads finish
+forgedl download https://example.com/file.zip --watch
 ```
+
+With `--watch` (`-w`), Ctrl+C stops watching and the downloads go on in the
+background. If the service closes the connection, the watch stops and says so.
 
 ### `forgedl retry <ID> [--all]`
 
