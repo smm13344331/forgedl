@@ -1,6 +1,7 @@
 """The native messaging helper (#22): its framing, its commands against a
-stand-in service, the folder dialog and ForgeDL's folder, and one real run of
-the helper as the browser starts it, which starts a stopped service first."""
+stand-in service, the folder dialog and ForgeDL's folder, one real run of the
+helper as the browser starts it, which starts a stopped service first, and a
+withdraw against the real service."""
 
 from __future__ import annotations
 
@@ -27,6 +28,7 @@ from forgedl.service.events import (
     StreamEvent,
 )
 from forgedl.site_request import SiteCookie, SiteRequest
+from forgedl.utils import get_data_dir
 
 from .browser_server import FileServer
 
@@ -466,9 +468,9 @@ def test_withdraw_removes_only_a_file_its_hand_over_began(tmp_path):
         api.DownloadInfo(2, "http://h/old", str(old), "completed", created_at=1000),
     )
     helper, _ = _host(service)
-    assert _ask(helper, cmd="withdraw", download_id=1, remove_file=True,
+    assert _ask(helper, cmd="withdraw", download_id=1, result="added", remove_file=True,
                 browser_path=str(tmp_path / "new.iso"))["ok"]
-    assert _ask(helper, cmd="withdraw", download_id=2, remove_file=True,
+    assert _ask(helper, cmd="withdraw", download_id=2, result="added", remove_file=True,
                 browser_path=str(tmp_path / "old (1).iso"))["ok"]
     assert not new.exists() and old.exists()
     assert service.downloads == []
@@ -484,7 +486,7 @@ def test_withdraw_never_removes_the_file_the_browser_finished(tmp_path, status):
     service = FakeService(api.DownloadInfo(1, "http://h/a.iso", str(target), status,
                                            created_at=int(time.time())))
     helper, _ = _host(service)
-    reply = _ask(helper, cmd="withdraw", download_id=1, remove_file=True,
+    reply = _ask(helper, cmd="withdraw", download_id=1, result="added", remove_file=True,
                  browser_path=str(target))
     assert reply["ok"]
     assert target.read_bytes() == b"the browser's file"
@@ -498,8 +500,61 @@ def test_withdraw_without_the_browsers_path_removes_no_file(tmp_path):
     service = FakeService(api.DownloadInfo(1, "http://h/a.iso", str(path), "downloading",
                                            created_at=int(time.time())))
     helper, _ = _host(service)
-    assert _ask(helper, cmd="withdraw", download_id=1, remove_file=True)["ok"]
+    assert _ask(helper, cmd="withdraw", download_id=1, result="added", remove_file=True)["ok"]
     assert path.exists() and service.downloads == []
+
+
+# The user's own download of the same address, found by the hand-over: the
+# browser finishing first gives it back as it was, never deletes it.
+@pytest.mark.parametrize("status", ["paused", "failed", "cancelled"])
+def test_withdraw_pauses_again_an_older_download_its_hand_over_resumed(tmp_path, status):
+    url, path = "http://h/a.iso", tmp_path / "a.iso"
+    path.write_bytes(b"what ForgeDL fetched before")
+    service = FakeService(api.DownloadInfo(10, url, str(path), status,
+                                           created_at=int(time.time())))
+    helper, _ = _host(service)
+    reply = _ask(helper, cmd="add", url=url, folder=str(tmp_path))
+    assert reply["result"] == "resumed" and reply["download_id"] == 10
+
+    reply = _ask(helper, cmd="withdraw", download_id=10, result="resumed", remove_file=True,
+                 browser_path=str(tmp_path / "a (1).iso"))
+    assert reply["ok"]
+    assert ("pause", 10) in service.calls
+    assert not [c for c in service.calls if c[0] in ("cancel", "delete")]
+    assert [(d.id, d.status) for d in service.downloads] == [(10, "paused")]
+    assert path.read_bytes() == b"what ForgeDL fetched before"
+
+
+def test_withdraw_leaves_alone_a_download_that_was_running_already(tmp_path):
+    url, path = "http://h/a.iso", tmp_path / "a.iso"
+    path.write_bytes(b"what ForgeDL fetched before")
+    service = FakeService(api.DownloadInfo(10, url, str(path), "downloading",
+                                           created_at=int(time.time())))
+    helper, _ = _host(service)
+    reply = _ask(helper, cmd="add", url=url, folder=str(tmp_path))
+    assert reply["result"] == "active" and reply["download_id"] == 10
+
+    reply = _ask(helper, cmd="withdraw", download_id=10, result="active", remove_file=True,
+                 browser_path=str(tmp_path / "a (1).iso"))
+    assert reply["ok"]
+    assert [c[0] for c in service.calls] == ["list"], "only the hand-over's look"
+    assert [(d.id, d.status) for d in service.downloads] == [(10, "downloading")]
+    assert path.read_bytes() == b"what ForgeDL fetched before"
+
+
+@pytest.mark.parametrize("result", [None, "", "deleted", 1])
+def test_withdraw_without_the_hand_overs_result_changes_nothing(tmp_path, result):
+    service = FakeService(api.DownloadInfo(10, "http://h/a.iso", str(tmp_path / "a.iso"),
+                                           "paused", created_at=int(time.time())))
+    started: list[bool] = []
+    helper, _ = _host(service, started=started)
+    message = {"cmd": "withdraw", "download_id": 10, "remove_file": False}
+    if result is not None:
+        message["result"] = result
+    reply = _ask(helper, **message)
+    assert reply["ok"] is False and "result" in reply["error"]
+    assert service.calls == [] and started == []
+    assert [(d.id, d.status) for d in service.downloads] == [(10, "paused")]
 
 
 def test_downloads_are_the_popups_rows():
@@ -640,6 +695,68 @@ def test_the_helper_starts_a_stopped_service_and_hands_over(tmp_path):
         proc.stderr.close()
         server.stop()
     assert "s3cret" not in stderr
+
+
+def _becomes(download_id: int, statuses: tuple[str, ...], timeout: float = 30.0):
+    service = api.ServiceAPI()
+    deadline = time.monotonic() + timeout
+    info = None
+    while time.monotonic() < deadline:
+        info = service.info(download_id)
+        if info.status in statuses:
+            return info
+        time.sleep(0.05)
+    raise AssertionError(f"download {download_id} is {info and info.status}, not {statuses}")
+
+
+def _fetched_before(download_id: int) -> int:
+    """The bytes a download's chunk folder holds."""
+    folders = (get_data_dir() / "chunks").glob(f"download_{download_id}_*")
+    return sum(p.stat().st_size for f in folders for p in f.rglob("*") if p.is_file())
+
+
+def test_withdraw_through_the_service_gives_back_the_users_own_download(tmp_path):
+    # The user's download of an address is paused, with bytes fetched; a
+    # browser download of that address is handed over (resumed), and the
+    # browser finishes first. Then the same while ForgeDL's runs (active).
+    data = bytes(i % 251 for i in range(1200 * 1024))
+    server = FileServer({"/slow.bin": data}, rate=64 * 1024).start()  # per connection
+    folder = tmp_path / "saved"
+    helper = Host(io.BytesIO())
+    try:
+        url = server.url("/slow.bin")
+        first = _ask(helper, cmd="add", url=url, folder=str(folder))
+        assert first["ok"] and first["result"] == "added", first
+        ten = first["download_id"]
+        wait_for = time.monotonic() + 30
+        while time.monotonic() < wait_for and not _fetched_before(ten):
+            time.sleep(0.05)
+        assert _ask(helper, cmd="pause", download_id=ten)["ok"]
+        _becomes(ten, ("paused",))
+        fetched = _fetched_before(ten)
+        assert fetched > 0
+
+        again = _ask(helper, cmd="add", url=url, folder=str(folder), confirm=True)
+        assert again["ok"] and again["result"] == "resumed", again
+        assert again["download_id"] == ten
+        reply = _ask(helper, cmd="withdraw", download_id=ten, result="resumed",
+                     remove_file=False, browser_path=str(folder / "slow (1).bin"))
+        assert reply["ok"], reply
+        assert _becomes(ten, ("paused",)).status == "paused"
+        assert [d.id for d in api.ServiceAPI().list_downloads()] == [ten]
+        assert _fetched_before(ten) >= fetched, "the bytes fetched before went"
+
+        assert _ask(helper, cmd="resume", download_id=ten)["ok"]
+        running = _ask(helper, cmd="add", url=url, folder=str(folder), confirm=True)
+        assert running["ok"] and running["result"] == "active", running
+        reply = _ask(helper, cmd="withdraw", download_id=ten, result="active",
+                     remove_file=True, browser_path=str(folder / "slow (1).bin"))
+        assert reply["ok"], reply
+        _becomes(ten, ("completed",), timeout=60)
+        assert (folder / "slow.bin").read_bytes() == data
+    finally:
+        helper.close()
+        server.stop()
 
 
 def test_site_request_reaches_the_service_as_given():

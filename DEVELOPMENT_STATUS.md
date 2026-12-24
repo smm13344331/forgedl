@@ -99,7 +99,9 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
   the browser's name (ForgeDL takes the browser's path, beside its `.part` or
   `.crdownload`), and when the browser finishes first ForgeDL's copy is dropped and the
   browser's file kept: the helper removes only a file it began at a path of its own,
-  never one at the browser's (#22).
+  never one at the browser's (#22). Only a copy the hand-over added is dropped: an
+  earlier download of the same address that the hand-over resumed is paused again, and
+  one that was running already is left as it was.
 - The site's cookies, referer and user agent go with each hand-over, the cookies only
   after a one-time yes. The service holds them in memory by download id
   (`forgedl.site_request`), sends the cookies each to its own domain and path, and

@@ -34,9 +34,11 @@ true, ...}``, or ``{"id": N, "ok": false, "error": TEXT}``. The commands:
 - ``choose_folder``: the desktop's folder dialog (zenity or kdialog), from
   ``start``: ``{"folder": PATH}``, or ``{"cancelled": true}``.
 - ``withdraw``: the browser finished a download it handed over before ForgeDL
-  could: ForgeDL's copy is cancelled and its record deleted, and with
-  ``remove_file`` the file that hand-over began, unless it is at the
-  browser's own ``browser_path``, where the file is the browser's.
+  could. ``result`` is the hand-over's: a download it ``added`` is cancelled
+  and its record deleted, and with ``remove_file`` the file that hand-over
+  began, unless it is at the browser's own ``browser_path``, where the file is
+  the browser's; an older one it ``resumed`` is paused again, record and file
+  kept; one that was ``active`` already is left as it is.
 
 Nothing a request carries is logged: the helper's own warnings go to its
 standard error, which the browser keeps in its log, and name no cookie, URL or
@@ -84,6 +86,8 @@ WATCH_RETRY = 1.0
 # running.
 RESUMABLE = ("paused", "failed", "cancelled")
 ACTIVE = ("pending", "downloading")
+# What ``add`` did with a hand-over (its reply's ``result``).
+RESULTS = ("added", "resumed", "active")
 # The suffixes kept whole when a file name gets a number: "a (1).tar.gz".
 DOUBLE_SUFFIXES = (".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst", ".tar.lz")
 
@@ -509,21 +513,32 @@ class Host:
                                download_id, exc)
 
     def _withdraw_command(self, message: dict) -> dict:
-        """The browser finished a download it handed over first: ForgeDL's
-        copy is cancelled and its record deleted; with ``remove_file``, its
-        file too, when the record is a new one (made by that hand-over) and
-        its path is not the browser's (``browser_path``): a file there is the
-        one the browser finished, whatever ForgeDL wrote before."""
+        """The browser finished a download it handed over first. Only a
+        download that hand-over added (``result``) is taken back: cancelled
+        and its record deleted; with ``remove_file``, its file too, when the
+        record is a new one and its path is not the browser's
+        (``browser_path``): a file there is the one the browser finished,
+        whatever ForgeDL wrote before. An older download it resumed is paused
+        again, and one that was running already is left alone: both were the
+        user's before the hand-over."""
         download_id = _download_id(message)
+        result = message.get("result")
+        if result not in RESULTS:
+            raise HandOverFailed(
+                "withdraw needs the hand-over's result: added, resumed or active"
+            )
+        if result == "active":
+            return {"download_id": download_id}
         browser = browser_file(message.get("browser_path"))
         self._ensure_service()
         info = self._service.info(download_id)
         made = None
         recent = info.created_at is not None and time.time() - info.created_at < 600
-        if message.get("remove_file") and recent and info.output_path and browser:
-            path = Path(info.output_path)
+        added = result == "added"
+        if added and message.get("remove_file") and recent and browser:
+            path = Path(info.output_path) if info.output_path else browser
             made = path if path != browser else None
-        self._withdraw(download_id, made, keep=False)
+        self._withdraw(download_id, made, keep=not added)
         return {"download_id": download_id}
 
     def _pause(self, message: dict) -> dict:

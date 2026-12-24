@@ -164,15 +164,19 @@ async function send(request, settings) {
 }
 
 // ForgeDL took the browser's download: the browser's stops and leaves its list,
-// unless it was done first, when ForgeDL's copy is taken back instead. The
-// browser's file is named, so the helper never removes it: it removes only a
-// file ForgeDL began at another path.
+// unless it was done first, when ForgeDL's copy is taken back instead: one the
+// hand-over added is cancelled, an older one it resumed is paused again, and
+// one that was running already is left alone. The browser's file is named, so
+// the helper never removes it: it removes only a file ForgeDL began at another
+// path.
 async function settle(downloadId, reply) {
   const [item] = await ext.downloads.search({ id: downloadId });
   if (item?.state === "complete") {
+    if (reply.result === "active") return;
     try {
       await askHelper("withdraw", {
         download_id: reply.download_id,
+        result: reply.result,
         remove_file: reply.result === "added",
         browser_path: item.filename,
       });

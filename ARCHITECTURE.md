@@ -584,10 +584,13 @@ extension (browser/extension/)  --native messaging (stdin/stdout)-->  helper
   same folder is resumed with the new `site` instead of added again. With
   `confirm` (a browser download the switch took), it waits on the event stream
   until ForgeDL fetches the file; when the download fails, or its size is not
-  the browser's, it takes the download back (cancelled, its record deleted) and
-  says why, and the browser goes on with its own. When the browser finishes
-  first, the extension sends `withdraw`, which takes ForgeDL's copy back the
-  same way. Either removes only a file ForgeDL began at a path of its own: a
+  the browser's, it takes the download back (cancelled, its record deleted; an
+  older one it resumed is paused again instead) and says why, and the browser
+  goes on with its own. When the browser finishes first, the extension sends
+  `withdraw` with the hand-over's `result`: a download it `added` is taken back
+  the same way, an older one it `resumed` is paused again, and one that was
+  `active` already is left alone. Either removes only a file ForgeDL began at a
+  path of its own: a
   file at the browser's path is the browser's (it moves its finished file
   there), whatever ForgeDL wrote before, and without `browser_path` no file is
   removed.
