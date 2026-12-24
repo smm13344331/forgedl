@@ -1,9 +1,11 @@
-"""Command-line interface for Forge-DL."""
+"""Command-line interface for Forge-DL.
 
-import os
-import time
+The commands parse their arguments, call the client API (:mod:`forgedl.api`)
+and print what it returns.
+"""
+
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import NoReturn
 
 import typer
 from rich import markup
@@ -19,10 +21,11 @@ from rich.progress import (
 )
 from rich.table import Table
 
-from .database import DownloadDatabase
+from . import api
 from .downloader import DownloadManager  # noqa: F401  (tests patch cli.DownloadManager)
-from .models import ChunkStatus, Download, DownloadStatus
+from .models import ChunkStatus
 from .progress import DownloadProgress
+from .utils import is_http_url, read_url_file
 
 app = typer.Typer(
     name="forgedl",
@@ -31,6 +34,15 @@ app = typer.Typer(
 )
 
 console = Console()
+
+# The service's requests, each sent on a connection of its own.
+client = api.ServiceAPI()
+
+
+def _fail(exc: api.ServiceError) -> NoReturn:
+    """Print an operation's error and exit with code 1."""
+    console.print(f"[red]Error:[/] {markup.escape(str(exc))}")
+    raise typer.Exit(code=1) from exc
 
 
 class RichProgressHandler:
@@ -169,8 +181,8 @@ class RichProgressHandler:
 class WatchProgressHandler:
     """Handles live progress display for watched downloads.
 
-    It subscribes to the service's event stream through the service's one
-    :class:`~forgedl.service.client.IPCClient`: the typed stream the
+    It subscribes to the service's event stream through the client API's
+    :class:`~forgedl.api.EventStream`: the typed stream the
     interactive app reads too (:mod:`forgedl.service.events`), a snapshot of
     every download and then each change. A watched download's bar follows its
     ``progress`` events; ``completed`` or ``verified`` finishes it, and
@@ -204,24 +216,23 @@ class WatchProgressHandler:
         self.download_info: dict[int, dict] = {}
         self.completed_downloads: set[int] = set()
         self.error_downloads: set[int] = set()
-        # The connection: the service's one IPC client. (The name is from when
-        # the handler opened a socket of its own.)
-        self._socket: IPCClient | None = None
+        # The connection: the client API's event stream. (The name is from
+        # when the handler opened a socket of its own.)
+        self._socket: api.EventStream | None = None
         self._running = False
         # The downloads as the stream shows them.
         self._stream = StreamState()
 
     def connect(self) -> bool:
         """Connect to the service IPC socket and subscribe to its stream."""
-        from .service.client import IPCClient
-
-        client = IPCClient(self.socket_path)
-        if not client.connect(timeout=0.5):
+        try:
+            self._socket = api.EventStream.open(
+                self.socket_path,
+                connect_timeout=0.5,
+                timeout=self.SUBSCRIBE_TIMEOUT,
+            )
+        except api.ServiceError:
             return False
-        if client.subscribe(timeout=self.SUBSCRIBE_TIMEOUT) is not None:
-            client.disconnect()
-            return False
-        self._socket = client
         return True
 
     def disconnect(self) -> None:
@@ -285,7 +296,10 @@ class WatchProgressHandler:
         if outcome is Outcome.GAP:
             # An event was lost: subscribing again brings a fresh snapshot.
             if self._socket is not None:
-                self._socket.subscribe(timeout=self.SUBSCRIBE_TIMEOUT)
+                try:
+                    self._socket.subscribe(timeout=self.SUBSCRIBE_TIMEOUT)
+                except api.ServiceError:
+                    pass  # the request failed: no fresh snapshot comes
             return
         if outcome is Outcome.APPLIED:
             self._show(download_ids)
@@ -344,165 +358,6 @@ class WatchProgressHandler:
         else:
             self.progress.update(task_id, description=description)
         self.error_downloads.add(download_id)
-
-
-def get_database_path() -> Path:
-    """Return the XDG-compliant database path."""
-
-    data_home = os.environ.get("XDG_DATA_HOME")
-
-    if data_home:
-        base = Path(data_home)
-        if not base.is_absolute():
-            base = Path.home() / ".local" / "share"
-    else:
-        base = Path.home() / ".local" / "share"
-
-    return base / "forgedl" / "downloads.db"
-
-
-def get_next_download_id(database: DownloadDatabase) -> int:
-    """Generate the next download ID."""
-
-    downloads = database.list_downloads()
-    return max((item.id for item in downloads), default=0) + 1
-
-
-def filename_from_url(url: str) -> str:
-    """Extract a filename from a URL."""
-
-    from urllib.parse import unquote, urlsplit
-
-    path = urlsplit(url).path
-    filename = unquote(Path(path).name)
-
-    if not filename or filename in (".", ".."):
-        return "download.bin"
-
-    return filename
-
-
-def is_http_url(url: str) -> bool:
-    """Check whether a URL is a valid HTTP or HTTPS URL."""
-
-    from urllib.parse import urlsplit
-
-    try:
-        parsed = urlsplit(url)
-        return (
-            parsed.scheme in ("http", "https")
-            and bool(parsed.netloc)
-        )
-    except ValueError:
-        return False
-
-
-def read_url_file(input_file: Path) -> list[str]:
-    """Read URLs from a text file."""
-
-
-    input_file = input_file.expanduser()
-
-    try:
-        contents = input_file.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise ValueError(
-            f"Cannot read input file '{input_file}': {exc}"
-        ) from exc
-
-    urls = []
-    invalid_lines = []
-
-    for line_number, line in enumerate(contents.splitlines(), start=1):
-        url = line.strip()
-
-        # Ignore empty lines and comments.
-        if not url or url.startswith("#"):
-            continue
-
-        if not is_http_url(url):
-            invalid_lines.append(line_number)
-            continue
-
-        urls.append(url)
-
-    if invalid_lines:
-        lines = ", ".join(str(number) for number in invalid_lines)
-        raise ValueError(
-            f"Invalid URL on line(s): {lines}"
-        )
-
-    if not urls:
-        raise ValueError("The input file contains no URLs.")
-
-    return urls
-
-
-def open_database() -> DownloadDatabase:
-    """Create and connect the application database."""
-
-    database = DownloadDatabase(get_database_path())
-    database.connect()
-    return database
-
-
-def create_downloads(
-    urls: list[str],
-    output: Path | None,
-    first_id: int,
-) -> list[Download]:
-    """Create download objects for a list of URLs."""
-
-
-    downloads = []
-    now = int(time.time())
-
-    for index, url in enumerate(urls):
-        if output is not None:
-            output_path = output.expanduser()
-        else:
-            output_path = Path(filename_from_url(url))
-
-        downloads.append(
-            Download(
-                id=first_id + index,
-                url=url,
-                output_path=output_path,
-                total_bytes=None,
-                created_at=now,
-                updated_at=now,
-            )
-        )
-
-    # Reject duplicate destinations before creating database records.
-    destinations = [
-        item.output_path.resolve()
-        for item in downloads
-    ]
-
-    if len(destinations) != len(set(destinations)):
-        raise ValueError(
-            "Multiple URLs have the same destination filename. "
-            "Rename the files or use different URLs."
-        )
-
-    return downloads
-
-
-def send_ipc_request(method: str, params: dict) -> tuple[bool, dict | None, str | None]:
-    """Send an IPC request to the service.
-
-    Returns:
-        Tuple of (success, response_dict, error_message)
-    """
-    from .service.lifecycle import ServiceLifecycle
-
-    lifecycle = ServiceLifecycle()
-
-    if not lifecycle.is_service_running():
-        return False, None, "Service is not running. Start the background service first."
-
-    return lifecycle.send_ipc_request(method, params)
 
 
 @app.command(name="download")
@@ -573,21 +428,19 @@ def download(
         raise typer.Exit(code=1) from exc
 
     # Ensure service is running, start if necessary
-    from .service.lifecycle import ServiceLifecycle
-    lifecycle = ServiceLifecycle()
+    lifecycle = api.get_lifecycle()
 
-    if not lifecycle.is_service_running():
-        started, error = lifecycle.start_detached_service()
-        if not started:
-            console.print(
-                "[red]Error:[/] Could not start background service: "
-                f"{markup.escape(str(error))}"
-            )
-            raise typer.Exit(code=1)
-        time.sleep(0.5)  # Give service time to start
+    try:
+        api.ensure_service(lifecycle, settle=api.START_SETTLE)
+    except api.ServiceStartFailed as exc:
+        console.print(
+            "[red]Error:[/] Could not start background service: "
+            f"{markup.escape(str(exc))}"
+        )
+        raise typer.Exit(code=1) from exc
 
     # Submit all URLs through IPC to the service
-    if not lifecycle.is_service_running():
+    if not api.is_running(lifecycle):
         console.print("[red]Error:[/] Service is not running. Start the background service first.")
         raise typer.Exit(code=1)
 
@@ -600,35 +453,25 @@ def download(
     submitted_ids = []
     failed = 0
 
-    for i, url in enumerate(urls):
-        output_path = output if output else Path(filename_from_url(url)) if i == 0 else None
+    for url in urls:
+        # --output names a single URL's file; otherwise each gets its URL's name.
+        output_path = output if output is not None else api.default_output_path(url)
 
-        # Determine output path for batch downloads
-        if input_file is not None and i > 0:
-            output_path = Path(filename_from_url(url))
-
-        success, response, error = send_ipc_request(
-            "ADD_DOWNLOAD",
-            {
-                "url": url,
-                "output_path": str(output_path) if output_path else None,
-            }
-        )
-
-        if success and response and "download_id" in response:
-            download_id = response["download_id"]
-            submitted_ids.append(download_id)
-            console.print(
-                f"[green]Submitted[/]  "
-                f"ID {download_id}: {url}  →  {output_path}"
-            )
-        else:
+        try:
+            added = client.add(url, output_path)
+        except api.ServiceError as exc:
             failed += 1
-            error_msg = error or (response.get("error", {}).get("message") if response else "Unknown error")
             console.print(
                 f"[red]Failed[/]     "
-                f"{url}: {error_msg}"
+                f"{url}: {exc}"
             )
+            continue
+
+        submitted_ids.append(added.download_id)
+        console.print(
+            f"[green]Submitted[/]  "
+            f"ID {added.download_id}: {url}  →  {output_path}"
+        )
 
     console.print()
 
@@ -658,9 +501,6 @@ def download(
 
         import asyncio
 
-        from .service.lifecycle import ServiceLifecycle
-
-        lifecycle = ServiceLifecycle()
         socket_path = lifecycle.socket_path
 
         loop = asyncio.new_event_loop()
@@ -741,63 +581,51 @@ def download(
 def list_downloads() -> None:
     """Display download history."""
 
-    from .service.lifecycle import ServiceLifecycle
-
-    lifecycle = ServiceLifecycle()
-
-    if not lifecycle.is_service_running():
+    if not api.is_running():
         console.print("[red]Error:[/] Service is not running. Start the background service first.")
         raise typer.Exit(code=1)
 
-    success, response, error = send_ipc_request("LIST_DOWNLOADS", {})
+    try:
+        downloads = client.list_downloads()
+    except api.ServiceError as exc:
+        _fail(exc)
 
-    if not success:
-        console.print(f"[red]Error:[/] {markup.escape(str(error))}")
-        raise typer.Exit(code=1)
-
-    if response and "downloads" in response:
-        downloads = response["downloads"]
-
-        if not downloads:
-            console.print("No downloads found.")
-            return
-
-        table = Table(title="Forge-DL Download History")
-        table.add_column("ID", justify="right")
-        table.add_column("Status")
-        table.add_column("Integrity", justify="right")
-        table.add_column("Downloaded", justify="right")
-        table.add_column("Total", justify="right")
-        table.add_column("Destination")
-
-        for item in downloads:
-            # Determine integrity status
-            if item.get('verified_at'):
-                integrity = "[green]✓[/]"
-            elif item.get('status') in ('completed', 'completed'):
-                integrity = "[yellow]?[/]"
-            else:
-                integrity = "[dim]-[/]"
-
-            total = (
-                f"{item['downloaded_bytes']:,}" if item.get('total_bytes') is None
-                else f"{item['total_bytes']:,}"
-            )
-
-            table.add_row(
-                str(item['id']),
-                item['status'],
-                integrity,
-                f"{item['downloaded_bytes']:,}",
-                total,
-                item['output_path'],
-            )
-
-        console.print(table)
+    if not downloads:
+        console.print("No downloads found.")
         return
 
-    console.print("[red]Error:[/] Failed to retrieve download list")
-    raise typer.Exit(code=1)
+    table = Table(title="Forge-DL Download History")
+    table.add_column("ID", justify="right")
+    table.add_column("Status")
+    table.add_column("Integrity", justify="right")
+    table.add_column("Downloaded", justify="right")
+    table.add_column("Total", justify="right")
+    table.add_column("Destination")
+
+    for item in downloads:
+        # Determine integrity status
+        if item.verified_at:
+            integrity = "[green]✓[/]"
+        elif item.status in ('completed', 'completed'):
+            integrity = "[yellow]?[/]"
+        else:
+            integrity = "[dim]-[/]"
+
+        total = (
+            f"{item.downloaded_bytes:,}" if item.total_bytes is None
+            else f"{item.total_bytes:,}"
+        )
+
+        table.add_row(
+            str(item.id),
+            item.status,
+            integrity,
+            f"{item.downloaded_bytes:,}",
+            total,
+            item.output_path,
+        )
+
+    console.print(table)
 
 
 @app.command(name="info")
@@ -809,78 +637,62 @@ def info(
 ) -> None:
     """Display details of a specific download."""
 
-    from .service.lifecycle import ServiceLifecycle
-
-    lifecycle = ServiceLifecycle()
-
-    if not lifecycle.is_service_running():
+    if not api.is_running():
         console.print("[red]Error:[/] Service is not running. Start the background service first.")
         raise typer.Exit(code=1)
 
-    success, response, error = send_ipc_request(
-        "GET_DOWNLOAD",
-        {"download_id": download_id}
-    )
+    try:
+        item = client.info(download_id)
+    except api.DownloadNotFound as exc:
+        console.print(
+            f"[red]Download ID {download_id} not found.[/]"
+        )
+        raise typer.Exit(code=1) from exc
+    except api.ServiceError as exc:
+        _fail(exc)
 
-    if not success:
-        console.print(f"[red]Error:[/] {markup.escape(str(error))}")
-        raise typer.Exit(code=1)
+    console.print(f"[bold]Download ID:[/] {item.id}")
+    console.print(f"[bold]URL:[/] {item.url}")
+    console.print(f"[bold]Destination:[/] {item.output_path}")
+    console.print(f"[bold]Status:[/] {item.status}")
+    console.print(f"[bold]Downloaded:[/] {item.downloaded_bytes:,} bytes")
 
-    if response and "download" in response:
-        item = response["download"]
+    if item.total_bytes is not None:
+        console.print(
+            f"[bold]Total:[/] {item.total_bytes:,} bytes"
+        )
+    else:
+        console.print("[bold]Total:[/] Unknown")
 
-        console.print(f"[bold]Download ID:[/] {item['id']}")
-        console.print(f"[bold]URL:[/] {item['url']}")
-        console.print(f"[bold]Destination:[/] {item['output_path']}")
-        console.print(f"[bold]Status:[/] {item['status']}")
-        console.print(f"[bold]Downloaded:[/] {item['downloaded_bytes']:,} bytes")
+    console.print(f"[bold]Error:[/] {item.error or 'None'}")
+    console.print(f"[bold]Created:[/] {item.created_at}")
+    console.print(f"[bold]Updated:[/] {item.updated_at}")
 
-        if item.get('total_bytes') is not None:
-            console.print(
-                f"[bold]Total:[/] {item['total_bytes']:,} bytes"
-            )
-        else:
-            console.print("[bold]Total:[/] Unknown")
+    # Verification info
+    if item.verified_at:
+        import time
+        ts = item.verified_at
+        console.print("\n[bold]Verification:[/]")
+        console.print("  Status: [green]VERIFIED[/]")
+        console.print(f"  Verified at: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(ts))}")
 
-        console.print(f"[bold]Error:[/] {item.get('error') or 'None'}")
-        console.print(f"[bold]Created:[/] {item['created_at']}")
-        console.print(f"[bold]Updated:[/] {item['updated_at']}")
+        if item.sha256:
+            console.print(f"  SHA-256: {item.sha256}")
 
-        # Verification info
-        if item.get('verified') or item.get('verified_at'):
-            console.print("\n[bold]Verification:[/]")
-            if item.get('verified_at'):
-                import time
-                ts = item['verified_at']
-                console.print("  Status: [green]VERIFIED[/]")
-                console.print(f"  Verified at: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(ts))}")
+        if item.actual_size:
+            console.print(f"  Actual size: {item.actual_size:,} bytes")
+
+        if item.sha256 and item.expected_sha256:
+            if item.sha256 == item.expected_sha256:
+                console.print("  Checksum match: [green]YES[/]")
             else:
-                console.print("  Status: [yellow]UNVERIFIED[/]")
+                console.print("  Checksum match: [red]NO[/]")
+                console.print(f"  Expected: {item.expected_sha256}")
 
-            if item.get('sha256'):
-                console.print(f"  SHA-256: {item['sha256']}")
-
-            if item.get('actual_size'):
-                console.print(f"  Actual size: {item['actual_size']:,} bytes")
-
-            if item.get('sha256') and item.get('expected_sha256'):
-                if item['sha256'] == item['expected_sha256']:
-                    console.print("  Checksum match: [green]YES[/]")
-                else:
-                    console.print("  Checksum match: [red]NO[/]")
-                    console.print(f"  Expected: {item['expected_sha256']}")
-
-            if item.get('verification_error'):
-                console.print(f"  Verification error: {markup.escape(str(item['verification_error']))}")
-        else:
-            console.print("\n[dim]Verification: Not performed[/]")
-
-        return
-
-    console.print(
-        f"[red]Download ID {download_id} not found.[/]"
-    )
-    raise typer.Exit(code=1)
+        if item.verification_error:
+            console.print(f"  Verification error: {markup.escape(str(item.verification_error))}")
+    else:
+        console.print("\n[dim]Verification: Not performed[/]")
 
 
 @app.command(name="flush")
@@ -908,11 +720,7 @@ def flush(
 
     Does not delete the actual downloaded files.
     """
-    from .service.lifecycle import ServiceLifecycle
-
-    lifecycle = ServiceLifecycle()
-
-    if not lifecycle.is_service_running():
+    if not api.is_running():
         console.print("[red]Error:[/] Service is not running. Start the background service first.")
         raise typer.Exit(code=1)
 
@@ -921,47 +729,19 @@ def flush(
         console.print("[red]Error:[/] --all and --completed are mutually exclusive. Use --all to delete everything, or --completed for finished downloads only.")
         raise typer.Exit(code=1)
 
-    # Determine which downloads to delete based on options
-    downloads = []
-
     if delete_all:
         # --all deletes EVERYTHING, show warning
         console.print("[yellow]WARNING: This will delete ALL download records, including active downloads.[/]")
 
-        # Get all downloads via LIST_DOWNLOADS
-        success, response, error = send_ipc_request("LIST_DOWNLOADS", {})
-        if success and response:
-            downloads = response.get("downloads", [])
-    elif completed:
-        # --completed-only deletes completed, verified, cancelled, failed downloads
-        success, response, error = send_ipc_request("GET_HISTORY", {
-            "statuses": [
-                DownloadStatus.COMPLETED.value,
-                DownloadStatus.VERIFIED.value,
-                DownloadStatus.CANCELLED.value,
-                DownloadStatus.FAILED.value,
-            ]
-        })
-        if success:
-            downloads = response.get("downloads", []) if response else []
-    else:
-        # Default: completed, verified, cancelled, failed (like --completed)
-        success, response, error = send_ipc_request("GET_HISTORY", {
-            "statuses": [
-                DownloadStatus.COMPLETED.value,
-                DownloadStatus.VERIFIED.value,
-                DownloadStatus.CANCELLED.value,
-                DownloadStatus.FAILED.value,
-            ]
-        })
-        if success:
-            downloads = response.get("downloads", []) if response else []
+    # --all: every download; otherwise (--completed is the default) the
+    # completed, verified, cancelled and failed ones.
+    downloads = client.flushable(delete_all=delete_all)
 
     if not downloads:
         console.print("[yellow]No downloads to delete.[/]")
         return
 
-    download_ids = [d["id"] for d in downloads]
+    download_ids = [d.id for d in downloads]
 
     # Confirmation prompt
     if not yes:
@@ -969,7 +749,7 @@ def flush(
         console.print(f"[yellow]About to delete {len(download_ids)} download record{plural}.[/]")
         if download_ids:
             for d in downloads[:5]:  # Show first 5
-                console.print(f"  ID {d['id']}: {d['status']}")
+                console.print(f"  ID {d.id}: {d.status}")
             if len(download_ids) > 5:
                 console.print(f"  ... and {len(download_ids) - 5} more")
         console.print("[yellow]Use --yes to skip confirmation.[/]")
@@ -978,16 +758,11 @@ def flush(
         # In a real CLI, we'd prompt for input
 
     # Send delete request to service
-    success, response, error = send_ipc_request(
-        "DELETE_HISTORY",
-        {"download_ids": download_ids}
-    )
+    try:
+        deleted_count = client.delete(download_ids)
+    except api.ServiceError as exc:
+        _fail(exc)
 
-    if not success:
-        console.print(f"[red]Error:[/] {markup.escape(str(error))}")
-        raise typer.Exit(code=1)
-
-    deleted_count = response.get("deleted", 0) if response else 0
     console.print(f"[green]Deleted {deleted_count} download record{'' if deleted_count == 1 else 's'}[/].")
 
 
@@ -1028,17 +803,12 @@ def pause(
         console.print("[red]Error:[/] Either provide a download ID or use --all")
         raise typer.Exit(code=1)
 
-    success, response, error = send_ipc_request("PAUSE_DOWNLOAD", {"download_id": download_id})
+    try:
+        result = client.pause(download_id)
+    except api.ServiceError as exc:
+        _fail(exc)
 
-    if not success:
-        console.print(f"[red]Error:[/] {markup.escape(str(error))}")
-        raise typer.Exit(code=1)
-
-    if response and response.get("error"):
-        console.print(f"[red]Error:[/] {markup.escape(str(response['error']['message']))}")
-        raise typer.Exit(code=1)
-
-    if response and "status" in response:
+    if result.status is not None:
         console.print(f"[green]Paused download {download_id}[/]")
     else:
         console.print("[yellow]Download may have already been paused or completed[/]")
@@ -1081,17 +851,12 @@ def resume(
         console.print("[red]Error:[/] Either provide a download ID or use --all")
         raise typer.Exit(code=1)
 
-    success, response, error = send_ipc_request("RESUME_DOWNLOAD", {"download_id": download_id})
+    try:
+        result = client.resume(download_id)
+    except api.ServiceError as exc:
+        _fail(exc)
 
-    if not success:
-        console.print(f"[red]Error:[/] {markup.escape(str(error))}")
-        raise typer.Exit(code=1)
-
-    if response and response.get("error"):
-        console.print(f"[red]Error:[/] {markup.escape(str(response['error']['message']))}")
-        raise typer.Exit(code=1)
-
-    if response and "status" in response:
+    if result.status is not None:
         console.print(f"[green]Resumed download {download_id}[/]")
     else:
         console.print("[yellow]Download may not have been paused[/]")
@@ -1108,17 +873,12 @@ def cancel(
 
     Cancels the download and cleans up associated resources.
     """
-    success, response, error = send_ipc_request("CANCEL_DOWNLOAD", {"download_id": download_id})
+    try:
+        result = client.cancel(download_id)
+    except api.ServiceError as exc:
+        _fail(exc)
 
-    if not success:
-        console.print(f"[red]Error:[/] {markup.escape(str(error))}")
-        raise typer.Exit(code=1)
-
-    if response and response.get("error"):
-        console.print(f"[red]Error:[/] {markup.escape(str(response['error']['message']))}")
-        raise typer.Exit(code=1)
-
-    if response and "status" in response:
+    if result.status is not None:
         console.print(f"[green]Cancelled download {download_id}[/]")
     else:
         console.print("[yellow]Download may have already completed or been cancelled[/]")
@@ -1161,23 +921,18 @@ def retry(
         console.print("[red]Error:[/] Either provide a download ID or use --all")
         raise typer.Exit(code=1)
 
-    success, response, error = send_ipc_request("RETRY_DOWNLOAD", {"download_id": download_id})
-
-    if not success:
-        console.print(f"[red]Error:[/] {markup.escape(str(error))}")
-        raise typer.Exit(code=1)
-
-    if response and response.get("error"):
-        error_msg = response['error']['message']
+    try:
+        result = client.retry(download_id)
+    except api.ServiceRefused as exc:
+        console.print(f"[red]Error:[/] {markup.escape(str(exc))}")
         # Check for conflict error (destination file exists)
-        if response['error'].get('code') == 409:
-            console.print(f"[red]Error:[/] {markup.escape(str(error_msg))}")
+        if exc.code == 409:
             console.print("[yellow]Resolve the conflict and retry again.[/]")
-        else:
-            console.print(f"[red]Error:[/] {markup.escape(str(error_msg))}")
-        raise typer.Exit(code=1)
+        raise typer.Exit(code=1) from exc
+    except api.ServiceError as exc:
+        _fail(exc)
 
-    if response and "status" in response:
+    if result.status is not None:
         console.print(f"[green]Scheduled retry for download {download_id}[/]")
     else:
         console.print("[yellow]Download may not be in a retryable state[/]")
@@ -1231,69 +986,62 @@ def verify(
         console.print("[red]Error:[/] Either provide a download ID or use --all")
         raise typer.Exit(code=1)
 
-    params = {"download_id": download_id}
-    if expected_sha256:
-        params["expected_sha256"] = expected_sha256
-
     # 1) Request transmitted successfully (IPC acknowledged).
-    success, response, error = send_ipc_request("VERIFY_DOWNLOAD", params)
-
-    if not success:
-        console.print(f"[red]Error:[/] {markup.escape(str(error))}")
-        raise typer.Exit(code=1)
-
-    if response and response.get("error"):
+    try:
+        result = client.verify(download_id, expected_sha256)
+    except api.ServiceRefused as exc:
         # 2) Request accepted but the service rejected it (bad ID, bad state,
         #    malformed checksum, execution failure, etc.).
-        error_msg = response["error"]["message"]
-        if response["error"].get("code") == 404:
+        if exc.code == 404:
             console.print(f"[red]Verification Error:[/] Download ID {download_id} not found.")
-        elif response["error"].get("code") == 409:
-            console.print(f"[red]Verification Error:[/] {markup.escape(str(error_msg))}")
+        elif exc.code == 409:
+            console.print(f"[red]Verification Error:[/] {markup.escape(str(exc))}")
             console.print("[yellow]The destination file exists and cannot be safely resumed. "
                          "Resolve the conflict (verify against the existing file) and retry.[/]")
         else:
-            console.print(f"[red]Verification Error:[/] {markup.escape(str(error_msg))}")
-        raise typer.Exit(code=1)
+            console.print(f"[red]Verification Error:[/] {markup.escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+    except api.ServiceError as exc:
+        _fail(exc)
 
     # 3) Request accepted. Distinguish queued vs completed outcomes.
-    if response and response.get("verification_in_progress"):
+    if result.in_progress:
         console.print(
             f"[yellow]Verification queued for download {download_id}[/] "
             f"(result will be available via [cyan]info {download_id}[/])."
         )
         return
 
-    if response and response.get("already_verified") is not None:
+    if result.already_verified:
         console.print(f"[green]✓ Download {download_id} was already verified.[/]")
-        if response.get("sha256"):
-            console.print(f"  SHA-256: {response['sha256']}")
+        if result.sha256:
+            console.print(f"  SHA-256: {result.sha256}")
         return
 
-    if response and "verified" in response:
-        if response["verified"]:
+    if result.verified is not None:
+        if result.verified:
             console.print(f"[green]✓ Download {download_id} verified successfully.[/]")
-            if response.get("sha256"):
-                console.print(f"  SHA-256: {response['sha256']}")
-            if response.get("actual_size") is not None:
-                console.print(f"  Size: {response['actual_size']:,} bytes")
-            if response.get("verified_at"):
+            if result.sha256:
+                console.print(f"  SHA-256: {result.sha256}")
+            if result.actual_size is not None:
+                console.print(f"  Size: {result.actual_size:,} bytes")
+            if result.verified_at:
                 import time
-                ts = response["verified_at"]
+                ts = result.verified_at
                 console.print(f"  Verified at: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(ts))}")
-            if response.get("existing_download_error"):
+            if result.existing_download_error:
                 console.print(
-                    f"  [dim]Original download failure: {response['existing_download_error']}[/]"
+                    f"  [dim]Original download failure: {result.existing_download_error}[/]"
                 )
         else:
             # Request accepted; execution completed but verification failed.
-            verror = response.get("verification_error") or "Verification failed"
+            verror = result.verification_error or "Verification failed"
             console.print(f"[red]✗ Download {download_id} verification failed:[/] {verror}")
-            if response.get("actual_size") is not None:
-                console.print(f"  Actual size: {response['actual_size']:,} bytes")
-            if response.get("sha256") and response.get("expected_sha256"):
-                console.print(f"  Calculated SHA-256: {response['sha256']}")
-                console.print(f"  Expected SHA-256:   {response['expected_sha256']}")
+            if result.actual_size is not None:
+                console.print(f"  Actual size: {result.actual_size:,} bytes")
+            if result.sha256 and result.expected_sha256:
+                console.print(f"  Calculated SHA-256: {result.sha256}")
+                console.print(f"  Expected SHA-256:   {result.expected_sha256}")
         return
 
     # 4) Fallback: we never reached a defined outcome. Never imply success just
@@ -1306,175 +1054,136 @@ def verify(
 
 def _bulk_retry() -> None:
     """Perform bulk retry operation."""
-    success, response, error = send_ipc_request("BULK_RETRY_DOWNLOADS", {})
+    try:
+        outcome = client.retry_all()
+    except api.ServiceError as exc:
+        _fail(exc)
 
-    if not success:
-        console.print(f"[red]Error:[/] {markup.escape(str(error))}")
-        raise typer.Exit(code=1)
-
-    if response and response.get("error"):
-        console.print(f"[red]Error:[/] {markup.escape(str(response['error']['message']))}")
-        raise typer.Exit(code=1)
-
-    summary = response.get("summary", {}) if response else {}
+    summary = outcome.summary
 
     console.print("Retrying eligible downloads...")
     console.print()
 
-    results = response.get("results", []) if response else []
-    for result in results:
-        dl_id = result.get("download_id")
-        status = result.get("status")
+    for result in outcome.items:
+        dl_id = result.download_id
+        status = result.status
         if status == "submitted":
             console.print(f"ID {dl_id}: [green]Submitted[/]")
         elif status == "skipped":
-            console.print(f"ID {dl_id}: [yellow]Skipped[/] — {result.get('reason', 'unknown')}")
+            console.print(f"ID {dl_id}: [yellow]Skipped[/] — {result.reason}")
         elif status == "failed":
-            console.print(f"ID {dl_id}: [red]Failed[/] — {result.get('reason', 'unknown')}")
+            console.print(f"ID {dl_id}: [red]Failed[/] — {result.reason}")
 
     console.print()
     console.print("Summary:")
-    console.print(f"  Eligible: {summary.get('eligible', 0)}")
-    console.print(f"  Submitted: {summary.get('submitted', 0)}")
-    console.print(f"  Skipped: {summary.get('skipped', 0)}")
-    console.print(f"  Failed: {summary.get('failed', 0)}")
+    console.print(f"  Eligible: {summary.eligible}")
+    console.print(f"  Submitted: {summary.submitted}")
+    console.print(f"  Skipped: {summary.skipped}")
+    console.print(f"  Failed: {summary.failed}")
 
 
 def _bulk_resume() -> None:
     """Perform bulk resume operation."""
-    success, response, error = send_ipc_request("BULK_RESUME_DOWNLOADS", {})
+    try:
+        outcome = client.resume_all()
+    except api.ServiceError as exc:
+        _fail(exc)
 
-    if not success:
-        console.print(f"[red]Error:[/] {markup.escape(str(error))}")
-        raise typer.Exit(code=1)
-
-    if response and response.get("error"):
-        console.print(f"[red]Error:[/] {markup.escape(str(response['error']['message']))}")
-        raise typer.Exit(code=1)
-
-    summary = response.get("summary", {}) if response else {}
+    summary = outcome.summary
 
     console.print("Resuming eligible downloads...")
     console.print()
 
-    results = response.get("results", []) if response else []
-    for result in results:
-        dl_id = result.get("download_id")
-        status = result.get("status")
+    for result in outcome.items:
+        dl_id = result.download_id
+        status = result.status
         if status == "resumed":
             console.print(f"ID {dl_id}: [green]Resumed[/]")
         elif status == "skipped":
-            console.print(f"ID {dl_id}: [yellow]Skipped[/] — {result.get('reason', 'unknown')}")
+            console.print(f"ID {dl_id}: [yellow]Skipped[/] — {result.reason}")
         elif status == "failed":
-            console.print(f"ID {dl_id}: [red]Failed[/] — {result.get('reason', 'unknown')}")
+            console.print(f"ID {dl_id}: [red]Failed[/] — {result.reason}")
 
     console.print()
     console.print("Summary:")
-    console.print(f"  Eligible: {summary.get('eligible', 0)}")
-    console.print(f"  Resumed: {summary.get('resumed', 0)}")
-    console.print(f"  Skipped: {summary.get('skipped', 0)}")
-    console.print(f"  Failed: {summary.get('failed', 0)}")
+    console.print(f"  Eligible: {summary.eligible}")
+    console.print(f"  Resumed: {summary.resumed}")
+    console.print(f"  Skipped: {summary.skipped}")
+    console.print(f"  Failed: {summary.failed}")
 
 
 def _bulk_pause() -> None:
     """Perform bulk pause operation."""
-    success, response, error = send_ipc_request("BULK_PAUSE_DOWNLOADS", {})
+    try:
+        outcome = client.pause_all()
+    except api.ServiceError as exc:
+        _fail(exc)
 
-    if not success:
-        console.print(f"[red]Error:[/] {markup.escape(str(error))}")
-        raise typer.Exit(code=1)
-
-    if response and response.get("error"):
-        console.print(f"[red]Error:[/] {markup.escape(str(response['error']['message']))}")
-        raise typer.Exit(code=1)
-
-    summary = response.get("summary", {}) if response else {}
+    summary = outcome.summary
 
     console.print("Pausing eligible downloads...")
     console.print()
 
-    results = response.get("results", []) if response else []
-    for result in results:
-        dl_id = result.get("download_id")
-        status = result.get("status")
+    for result in outcome.items:
+        dl_id = result.download_id
+        status = result.status
         if status == "paused":
             console.print(f"ID {dl_id}: [green]Paused[/]")
         elif status == "skipped":
-            console.print(f"ID {dl_id}: [yellow]Skipped[/] — {result.get('reason', 'unknown')}")
+            console.print(f"ID {dl_id}: [yellow]Skipped[/] — {result.reason}")
         elif status == "failed":
-            console.print(f"ID {dl_id}: [red]Failed[/] — {result.get('reason', 'unknown')}")
+            console.print(f"ID {dl_id}: [red]Failed[/] — {result.reason}")
 
     console.print()
     console.print("Summary:")
-    console.print(f"  Eligible: {summary.get('eligible', 0)}")
-    console.print(f"  Paused: {summary.get('paused', 0)}")
-    console.print(f"  Skipped: {summary.get('skipped', 0)}")
-    console.print(f"  Failed: {summary.get('failed', 0)}")
+    console.print(f"  Eligible: {summary.eligible}")
+    console.print(f"  Paused: {summary.paused}")
+    console.print(f"  Skipped: {summary.skipped}")
+    console.print(f"  Failed: {summary.failed}")
 
 
 def _bulk_verify() -> None:
     """Perform bulk verify operation."""
-    success, response, error = send_ipc_request("BULK_VERIFY_DOWNLOADS", {})
+    try:
+        outcome = client.verify_all()
+    except api.ServiceError as exc:
+        _fail(exc)
 
-    if not success:
-        console.print(f"[red]Error:[/] {markup.escape(str(error))}")
-        raise typer.Exit(code=1)
-
-    if response and response.get("error"):
-        console.print(f"[red]Error:[/] {markup.escape(str(response['error']['message']))}")
-        raise typer.Exit(code=1)
-
-    summary = response.get("summary", {}) if response else {}
+    summary = outcome.summary
 
     console.print("Verifying eligible downloads...")
     console.print()
 
-    results = response.get("results", []) if response else []
-    for result in results:
-        dl_id = result.get("download_id")
-        if result.get("verified"):
-            sha256 = result.get("sha256", "no checksum")
-            size = result.get("size", 0)
+    for result in outcome.items:
+        dl_id = result.download_id
+        if result.verified:
+            sha256 = result.sha256 if result.sha256 is not None else "no checksum"
+            size = result.size if result.size is not None else 0
             console.print(f"ID {dl_id}: [green]Verified[/] (SHA-256: {sha256}, Size: {size} bytes)")
-        elif result.get("missing_file"):
+        elif result.missing_file:
             console.print(f"ID {dl_id}: [red]Missing file[/] — destination does not exist")
-        elif result.get("inaccessible"):
-            console.print(f"ID {dl_id}: [red]Inaccessible[/] — {result.get('error', 'unknown')}")
-        elif result.get("checksum_mismatch"):
+        elif result.inaccessible:
+            error = result.error if result.error is not None else "unknown"
+            console.print(f"ID {dl_id}: [red]Inaccessible[/] — {error}")
+        elif result.checksum_mismatch:
             console.print(f"ID {dl_id}: [red]Checksum mismatch[/]")
-            console.print(f"  Calculated: {result.get('sha256')}")
-            console.print(f"  Expected:   {result.get('expected_sha256')}")
-        elif result.get("error"):
-            console.print(f"ID {dl_id}: [red]Error[/] — {result.get('error')}")
+            console.print(f"  Calculated: {result.sha256}")
+            console.print(f"  Expected:   {result.expected_sha256}")
+        elif result.error:
+            console.print(f"ID {dl_id}: [red]Error[/] — {result.error}")
 
     console.print()
     console.print("Summary:")
-    console.print(f"  Verified: {summary.get('verified', 0)}")
-    console.print(f"  Checksum mismatch: {summary.get('invalid_checksums', 0)}")
-    console.print(f"  Missing files: {summary.get('missing_files', 0)}")
-    console.print(f"  Inaccessible: {summary.get('inaccessible', 0)}")
-    console.print(f"  Ineligible: {summary.get('ineligible', 0)}")
-    console.print(f"  Errors: {summary.get('errors', 0)}")
+    console.print(f"  Verified: {summary.verified}")
+    console.print(f"  Checksum mismatch: {summary.invalid_checksums}")
+    console.print(f"  Missing files: {summary.missing_files}")
+    console.print(f"  Inaccessible: {summary.inaccessible}")
+    console.print(f"  Ineligible: {summary.ineligible}")
+    console.print(f"  Errors: {summary.errors}")
 
 
 # Alias for test compatibility
 flush_downloads = flush
-
-
-if TYPE_CHECKING:
-    from .service.client import IPCClient
-    from .service.lifecycle import ServiceLifecycle
-
-
-def get_lifecycle() -> "ServiceLifecycle":
-    """Get the service lifecycle instance."""
-    from .service.lifecycle import ServiceLifecycle
-
-    runtime_dir = os.environ.get(
-        "XDG_RUNTIME_DIR",
-        Path.home() / ".cache" / "forgedl"
-    )
-    return ServiceLifecycle(runtime_dir)
 
 
 # Service command group
@@ -1498,19 +1207,16 @@ def service_start(
     If the service is already running, reports success without starting
     another instance.
     """
-    lifecycle = get_lifecycle()
+    try:
+        started = api.start_service(timeout)
+    except api.ServiceStartFailed as exc:
+        _fail(exc)
 
-    if lifecycle.is_service_running():
+    if not started:
         console.print("[green]Service is already running.[/]")
         return
 
-    success, error = lifecycle.start_detached_service(socket_timeout=timeout)
-
-    if success:
-        console.print("[green]Service started successfully.[/]")
-    else:
-        console.print(f"[red]Error:[/] {markup.escape(str(error))}")
-        raise typer.Exit(code=1)
+    console.print("[green]Service started successfully.[/]")
 
 
 @service_app.command("stop")
@@ -1527,36 +1233,25 @@ def service_stop(
     Waits for active downloads to complete (up to the timeout) before
     terminating.
     """
-    lifecycle = get_lifecycle()
-
-    if not lifecycle.is_service_running():
-        console.print("[yellow]Service is not running.[/]")
-        return
-
-    # Send shutdown request
-    success = lifecycle.send_shutdown(timeout=timeout)
-
-    if not success:
-        console.print("[red]Error:[/] Failed to send shutdown request.[/]")
-        raise typer.Exit(code=1)
-
-    # Wait for service to actually stop
-    start = time.monotonic()
+    # Send shutdown request, then wait for service to actually stop
     try:
-        while time.monotonic() - start < timeout + 2:
-            if not lifecycle.is_service_running():
-                console.print("[green]Service stopped successfully.[/]")
-                return
-            time.sleep(0.1)
-
+        stopped = api.stop_service(timeout)
+    except api.ShutdownFailed as exc:
+        console.print("[red]Error:[/] Failed to send shutdown request.[/]")
+        raise typer.Exit(code=1) from exc
+    except api.StopTimeout as exc:
         # Timeout waiting for service to stop
         console.print("[red]Error:[/] Service did not stop within timeout.[/]", markup=False)
-        raise typer.Exit(code=1)
-    except typer.Exit:
-        raise  # Re-raise typer.Exit to avoid swallowing it
+        raise typer.Exit(code=1) from exc
     except Exception as e:
         console.print(f"[red]Error waiting for service termination:[/] {markup.escape(str(e))}", markup=False)
         raise typer.Exit(code=1) from e
+
+    if not stopped:
+        console.print("[yellow]Service is not running.[/]")
+        return
+
+    console.print("[green]Service stopped successfully.[/]")
 
 
 @service_app.command("restart")
@@ -1573,43 +1268,34 @@ def service_restart(
     Stops the existing service (if running) and starts a new instance.
     Never starts a second instance while the old one is still active.
     """
-    lifecycle = get_lifecycle()
+    lifecycle = api.get_lifecycle()
 
     # Stop existing service if running
-    if lifecycle.is_service_running():
+    if api.is_running(lifecycle):
         console.print("[yellow]Stopping existing service...[/]")
-        success = lifecycle.send_shutdown(timeout=timeout)
-        if not success:
-            console.print("[red]Error:[/] Failed to send shutdown request.[/]")
-            raise typer.Exit(code=1)
-
-        # Wait for service to stop
-        start = time.monotonic()
         try:
-            while time.monotonic() - start < timeout + 3:
-                if not lifecycle.is_service_running():
-                    break
-                time.sleep(0.1)
-            else:
-                console.print("[red]Error:[/] Service did not stop within timeout.[/]", markup=False)
-                raise typer.Exit(code=1)
-            console.print("[green]Existing service stopped.[/]")
-        except typer.Exit:
-            raise  # Re-raise typer.Exit
+            api.stop_service(timeout, lifecycle, grace=api.RESTART_STOP_GRACE)
+        except api.ShutdownFailed as exc:
+            console.print("[red]Error:[/] Failed to send shutdown request.[/]")
+            raise typer.Exit(code=1) from exc
+        except api.StopTimeout as exc:
+            console.print("[red]Error:[/] Service did not stop within timeout.[/]", markup=False)
+            raise typer.Exit(code=1) from exc
         except Exception as e:
             console.print(f"[red]Error stopping service:[/] {markup.escape(str(e))}", markup=False)
             raise typer.Exit(code=1) from e
+        console.print("[green]Existing service stopped.[/]")
 
     # Start new service
     console.print("[yellow]Starting new service...[/]")
-    success, error = lifecycle.start_detached_service(socket_timeout=timeout)
-
-    if success:
-        console.print("[green]Service restarted successfully.[/]")
-    else:
-        console.print(f"[red]Error:[/] Failed to start service: {markup.escape(str(error) or 'unknown error')}[/]")
+    try:
+        api.start_service(timeout, lifecycle)
+    except api.ServiceStartFailed as exc:
+        console.print(f"[red]Error:[/] Failed to start service: {markup.escape(str(exc) or 'unknown error')}[/]")
         console.print("[yellow]Service is now stopped.[/]")
-        raise typer.Exit(code=1)
+        raise typer.Exit(code=1) from exc
+
+    console.print("[green]Service restarted successfully.[/]")
 
 
 @service_app.command("status")
@@ -1618,37 +1304,24 @@ def service_status() -> None:
 
     Shows whether the service is running, its PID, and basic statistics.
     """
-    # Get CLI version
-    try:
-        from importlib.metadata import version
-        cli_version = version("forgedl")
-    except Exception:
-        cli_version = "unknown"
+    status = api.service_status()
+    cli_version = status.client_version
 
-    lifecycle = get_lifecycle()
-
-    if not lifecycle.is_service_running():
+    if not status.running:
         console.print("[red]Service status: STOPPED[/]")
         console.print(f"  CLI version: {cli_version}")
         return
 
-    # Query service health via IPC
-    success, response, error = send_ipc_request("HEALTH", {})
+    health = status.health
 
-    if success and response:
-        # Response comes unwrapped from lifecycle.send_ipc_request
-        running = response.get("running", False)
-        pid = response.get("pid")
-        lock_fd = response.get("lock_fd", False)
-        active_downloads = response.get("active_downloads", 0)
-
+    if health is not None:
         # Display status based on the authoritative HEALTH response
-        if running:
+        if health.running:
             # Service is healthy and running
             console.print("[green]Service status: RUNNING[/]")
-            console.print(f"  PID: {pid}")
-            console.print(f"  Singleton lock: {'Held' if lock_fd else 'Not held'}")
-            console.print(f"  Active downloads: {active_downloads}")
+            console.print(f"  PID: {health.pid}")
+            console.print(f"  Singleton lock: {'Held' if health.lock_held else 'Not held'}")
+            console.print(f"  Active downloads: {health.active_downloads}")
             console.print("  IPC health: Connected")
             console.print(f"  CLI version: {cli_version}")
         else:
@@ -1656,15 +1329,15 @@ def service_status() -> None:
             # the socket exists but service has stopped or is unhealthy
             console.print("[red]Service status: UNRESPONSIVE[/]")
             console.print("  IPC health: Not responding")
-            if lifecycle.socket_path.exists():
+            if status.socket_exists:
                 console.print("  Socket exists: True (stale or unresponsive)")
             console.print("  IPC error: Service reports not running")
             console.print(f"  CLI version: {cli_version}")
     else:
         # IPC request failed - determine if socket exists
         console.print("[red]Service status: UNRESPONSIVE[/]")
-        console.print(f"  IPC error: {error}")
-        if lifecycle.socket_path.exists():
+        console.print(f"  IPC error: {status.error}")
+        if status.socket_exists:
             console.print("  Socket exists: True (may be stale)")
         else:
             console.print("  Socket exists: False")

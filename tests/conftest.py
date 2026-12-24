@@ -1,7 +1,7 @@
 """Shared pytest configuration for Forge-DL tests.
 
 The service and the CLI must resolve exactly one canonical database location
-(``cli.get_database_path``). The previous attempt to keep services "isolated"
+(``utils.get_database_path``). The previous attempt to keep services "isolated"
 by pointing them at ``runtime_dir/downloads.db`` broke that invariant and is the
 cause of the post-restart records-disappeared regression.
 
@@ -146,7 +146,7 @@ def pytest_sessionfinish(session, exitstatus):
 def isolate_forgedl_environment(tmp_path, monkeypatch):
     """Redirect Forge-DL's canonical data/runtime/config paths to a sandbox.
 
-    ``XDG_DATA_HOME`` is the sole variable that ``cli.get_database_path`` uses to
+    ``XDG_DATA_HOME`` is the sole variable that ``utils.get_database_path`` uses to
     resolve ``<XDG_DATA_HOME>/forgedl/downloads.db``, so isolating it keeps the
     service and CLI on the same private database without diverging their path
     logic. The data directory is private and per-session, so nothing the service

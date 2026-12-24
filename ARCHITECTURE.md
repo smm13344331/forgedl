@@ -184,7 +184,7 @@ For multiple simultaneous downloads:
 ## 7. Persistence Layer
 
 ### Database Location
-- The database is resolved through `cli.get_database_path()` and is the *only* canonical location.
+- The database is resolved through `utils.get_database_path()` and is the *only* canonical location.
 - Both the CLI (`list`, `info`, `verify`) and the background service use it, so a service restart always preserves access to existing records.
 - The service must **not** resolve its database relative to the runtime dir; doing so opens an empty database after a restart and makes existing records invisible.
 
@@ -253,7 +253,9 @@ class ProgressEvent:
 ```
 src/forgedl/
 ├── __init__.py
-├── cli.py              # CLI interface (Typer)
+├── cli.py              # CLI interface (Typer): parses arguments, prints
+├── api.py              # Client API: the CLI's and the app's way to the service (9.3)
+├── utils.py            # Shared helpers: database path, next id, URLs
 ├── models.py           # Domain models
 ├── transport.py        # HTTP transport layer
 ├── scheduler.py        # Chunk scheduling
@@ -357,10 +359,11 @@ connection that subscribes, the service's event stream.
   thread reads every frame: a reply goes to the request with its `id`, an event to
   a queue (`read_event`). Requests may come from several threads; when the service
   closes the connection, waiting requests fail at once. Its users:
-  - the interactive app (`interactive/app.py`, `interactive/producer.py`);
-  - `download --watch` (`cli.WatchProgressHandler`);
-  - `ServiceLifecycle.send_ipc_request` and `send_shutdown`, which every CLI
-    command that talks to the service goes through.
+  - the client API's `EventStream` (9.3), the connection of the interactive app
+    (`interactive/producer.py`) and of `download --watch`
+    (`cli.WatchProgressHandler`);
+  - `ServiceLifecycle.send_ipc_request` and `send_shutdown`, which the client
+    API's requests from the CLI go through.
 
   `client.py` is also the one place a client opens a Unix socket
   (`open_unix_socket`, and `socket_accepts` for the lifecycle's is-it-running
@@ -377,6 +380,32 @@ state, asks for a fresh snapshot after a gap, and when the service goes it
 shows the app disconnected and reconnects with a backoff that doubles from
 0.25 s up to 5 s, rebuilding the list from the new snapshot. `download --watch`
 (`cli.WatchProgressHandler`) reads the same stream.
+
+## 9.3 The client API (`src/forgedl/api.py`)
+
+The CLI and the interactive app reach the service only through `forgedl.api`.
+It imports no Rich, Typer or prompt_toolkit; what to print is the front end's.
+
+- **`ServiceAPI`** - every request, with typed parameters and a typed result:
+  `add`, `list_downloads`, `info`, `pause`, `resume`, `cancel`, `retry`, `verify`,
+  their `--all` forms (`pause_all`, `resume_all`, `retry_all`, `verify_all`),
+  `flushable` and `delete` (flush), and `health`. It sends through a transport:
+  the CLI's sends each request on a connection of its own (`send_ipc_request`);
+  the app's sends on its subscribed connection (`EventStream.send`).
+- **`EventStream`** - a connection subscribed to the event stream (9.2): the
+  app's producer and `download --watch` read it, and subscribe again after a gap.
+- **The service** - `ensure_service` (the app, and `download`), `start_service`,
+  `stop_service`, `is_running` and `service_status` (the `service` commands).
+- **Errors** - an operation that does not succeed raises a `ServiceError`, whose
+  text is the message to show: `ServiceNotRunning`, `ServiceStartFailed`,
+  `RequestFailed` (no reply came), `ServiceRefused` (the service's own error,
+  with its `code`), `DownloadNotFound`, `UnexpectedReply`, `ShutdownFailed` and
+  `StopTimeout`.
+
+`cli.py` parses arguments, calls the API and prints. The helpers the CLI, the app
+and the service share (`get_database_path`, `get_next_download_id`,
+`filename_from_url`, `read_url_file`) are in `utils.py`, so the service imports
+nothing from `cli.py` and loads no Typer.
 
 ## 10. Testing Architecture
 

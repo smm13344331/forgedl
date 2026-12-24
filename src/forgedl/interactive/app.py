@@ -48,7 +48,15 @@ from rich.console import Console
 from rich.markup import escape
 from rich.text import Text
 
-from ..cli import read_url_file
+from ..api import (
+    DownloadNotFound,
+    EventStream,
+    ServiceError,
+    ServiceRefused,
+    UnexpectedReply,
+    get_lifecycle,
+)
+from ..utils import read_url_file
 from .app_state import AppSnapshot, AppState, DownloadView
 from .command_interface import CommandExecutorProtocol, CommandInterface, ParsedCommand
 from .producer import ServiceProducer
@@ -89,8 +97,10 @@ def _text_to_fragments(console: Console, content: Text) -> list[tuple[str, str]]
 class CommandExecutor(CommandExecutorProtocol):
     """Runs validated commands against the service via an injected producer.
 
-    The executor owns no rendering. It performs the network round-trip and
-    returns either a :class:`CommandFeedback` (formatted output) or ``None``.
+    The executor owns no rendering. It performs the network round-trip through
+    the client API on the producer's connection (``producer.api``, a
+    :class:`~forgedl.api.ServiceAPI`) and returns either a
+    :class:`CommandFeedback` (formatted output) or ``None``.
 
     Each command is submitted to the producer's shared thread pool, so the
     input thread only waits on a bounded result and never on a raw socket op.
@@ -211,37 +221,32 @@ class CommandExecutor(CommandExecutorProtocol):
 
     def _submit_one(self, url: str, output: str | None):
         """Submit a single download. Returns None on success, a feedback Text on error."""
-        response, error = self._producer.submit(
-            "ADD_DOWNLOAD",
-            {"url": url, "output_path": output} if output else {"url": url},
-        )
-        if error:
-            return _text_rich(f"[red]Error:[/] {error}", "red")
-        if not response:
+        try:
+            self._producer.api.add(url, Path(output) if output else None)
+        except UnexpectedReply:
             return _text_rich("[red]Error:[/] Unexpected empty response", "red")
-        dl_id = response.get("download_id")
-        if dl_id is None:
-            return _text_rich(f"[red]Error:[/] Unexpected response: {response!r}", "red")
+        except ServiceError as exc:
+            return _text_rich(f"[red]Error:[/] {exc}", "red")
         # Success: signal by returning None.
         return None
 
     # -- list / info -----------------------------------------------------
     def _run_list(self, parsed: ParsedCommand, interface: CommandInterface):
-        response, error = self._producer.submit("LIST_DOWNLOADS", {})
-        if error:
-            return _text_rich(f"[red]Error:[/] {error}", "red")
-        if not response:
+        try:
+            downloads = self._producer.api.list_downloads()
+        except UnexpectedReply:
             return _text_rich("[yellow]No downloads found.[/]", "yellow")
-        downloads = response.get("downloads", [])
+        except ServiceError as exc:
+            return _text_rich(f"[red]Error:[/] {exc}", "red")
         if not downloads:
             return _text_rich("[cyan]No downloads found.[/]", "cyan")
         lines = ["[bold]Downloads:[/]"]
         for dl in downloads:
-            dl_id = dl.get("id", "?")
-            status = escape(str(dl.get("status", "unknown")))
-            filename = escape(str(Path(dl.get("output_path", "")).name))
-            downloaded = dl.get("downloaded_bytes", 0)
-            total = dl.get("total_bytes", "unknown")
+            dl_id = dl.id
+            status = escape(str(dl.status))
+            filename = escape(str(Path(dl.output_path).name))
+            downloaded = dl.downloaded_bytes
+            total = dl.total_bytes
             lines.append(f"  #{dl_id}: {filename:<30} [{status:<12}] {downloaded}/{total} bytes")
         return _text_rich("\n".join(lines))
 
@@ -250,23 +255,21 @@ class CommandExecutor(CommandExecutorProtocol):
             download_id = int(parsed.args[0])
         except (ValueError, IndexError):
             return _text_rich("[red]Usage: info <ID>[/]", "red")
-        response, error = self._producer.submit(
-            "GET_DOWNLOAD", {"download_id": download_id}
-        )
-        if error:
-            return _text_rich(f"[red]Error:[/] {error}", "red")
-        if not isinstance(response, dict) or "download" not in response:
+        try:
+            dl = self._producer.api.info(download_id)
+        except DownloadNotFound:
             return _text_rich(f"[red]Download #{download_id} not found.[/]", "red")
-        dl = response["download"]
+        except ServiceError as exc:
+            return _text_rich(f"[red]Error:[/] {exc}", "red")
         lines = [f"[bold]Download #{escape(str(download_id))}:[/]"]
-        lines.append(f"  URL: {escape(str(dl.get('url', 'N/A')))}")
-        lines.append(f"  Destination: {escape(str(dl.get('output_path', 'N/A')))}")
-        lines.append(f"  Status: {escape(str(dl.get('status', 'N/A')))}")
-        lines.append(f"  Downloaded: {dl.get('downloaded_bytes', 0):,} bytes")
-        if dl.get("total_bytes"):
-            lines.append(f"  Total: {dl.get('total_bytes'):,} bytes")
-        if dl.get("error"):
-            lines.append(f"  Error: {escape(str(dl.get('error')))}")
+        lines.append(f"  URL: {escape(str(dl.url))}")
+        lines.append(f"  Destination: {escape(str(dl.output_path))}")
+        lines.append(f"  Status: {escape(str(dl.status))}")
+        lines.append(f"  Downloaded: {dl.downloaded_bytes:,} bytes")
+        if dl.total_bytes:
+            lines.append(f"  Total: {dl.total_bytes:,} bytes")
+        if dl.error:
+            lines.append(f"  Error: {escape(str(dl.error))}")
         return _text_rich("\n".join(lines))
 
     # -- mutations -------------------------------------------------------
@@ -277,35 +280,40 @@ class CommandExecutor(CommandExecutorProtocol):
             download_id = int(parsed.args[0])
         except ValueError:
             return _text_rich(f"[red]Invalid download ID '{parsed.args[0]}'[/]", "red")
+        service = self._producer.api
         method = {
-            "pause": "PAUSE_DOWNLOAD",
-            "resume": "RESUME_DOWNLOAD",
-            "cancel": "CANCEL_DOWNLOAD",
-            "retry": "RETRY_DOWNLOAD",
-            "verify": "VERIFY_DOWNLOAD",
+            "pause": service.pause,
+            "resume": service.resume,
+            "cancel": service.cancel,
+            "retry": service.retry,
+            "verify": service.verify,
         }[parsed.command]
-        response, error = self._producer.submit(method, {"download_id": download_id})
-        if error:
-            return _text_rich(f"[red]Error {parsed.command} download #{download_id}:[/] {error}", "red")
-        if not isinstance(response, dict):
-            return _text_rich(f"[yellow]{parsed.command} #{download_id}: no confirmation[/]", "yellow")
+        msg = None
         success = False
-        if parsed.command == "verify":
-            success = bool(response.get("verified"))
-        elif parsed.command in ("pause",):
-            success = response.get("status") == "paused"
-        elif parsed.command in ("resume",):
-            success = response.get("status") == "resumed"
-        elif parsed.command in ("cancel",):
-            success = response.get("status") == "cancelled"
-        elif parsed.command in ("retry",):
-            success = response.get("status") == "scheduled"
+        try:
+            result = method(download_id)
+        except ServiceRefused as exc:
+            msg = exc.message
+        except ServiceError as exc:
+            return _text_rich(f"[red]Error {parsed.command} download #{download_id}:[/] {exc}", "red")
+        else:
+            if parsed.command == "verify":
+                success = bool(result.verified)
+            elif result.status is None:
+                return _text_rich(f"[yellow]{parsed.command} #{download_id}: no confirmation[/]", "yellow")
+            elif parsed.command in ("pause",):
+                success = result.status == "paused"
+            elif parsed.command in ("resume",):
+                success = result.status == "resumed"
+            elif parsed.command in ("cancel",):
+                success = result.status == "cancelled"
+            elif parsed.command in ("retry",):
+                success = result.status == "scheduled"
         if success:
             if parsed.command == "verify":
-                sha = escape(str(response.get("sha256", "")))
+                sha = escape(str(result.sha256 or ""))
                 return _text_rich(f"[green]Verified download #{download_id}:[/] SHA-256={sha}", "green")
             return _text_rich(f"[green]{parsed.command.capitalize()} download #{download_id}[/]", "green")
-        msg = response.get("error", {}).get("message") if isinstance(response.get("error"), dict) else None
         return _text_rich(
             f"[red]Error {parsed.command} download #{download_id}:[/] {escape(str(msg)) or 'unknown error'}",
             "red",
@@ -320,15 +328,15 @@ class CommandExecutor(CommandExecutorProtocol):
             params["completed"] = True
         if delete_all:
             params["delete_all"] = True
-        response, error = self._producer.submit("LIST_DOWNLOADS", {})
-        if error:
-            return _text_rich(f"[red]Error:[/] {error}", "red")
-        if not response:
+        try:
+            downloads = self._producer.api.list_downloads()
+        except UnexpectedReply:
             return _text_rich("[red]Could not list downloads for confirmation[/]", "red")
-        downloads = response.get("downloads", [])
+        except ServiceError as exc:
+            return _text_rich(f"[red]Error:[/] {exc}", "red")
         if delete_all:
             return _text_rich(f"[yellow]Would delete {len(downloads)} download record(s)[/]", "yellow")
-        completed_count = sum(1 for d in downloads if d.get("status") == "completed")
+        completed_count = sum(1 for d in downloads if d.status == "completed")
         return _text_rich(f"[yellow]Would delete {completed_count} completed download record(s)[/]", "yellow")
 
 
@@ -691,12 +699,9 @@ def run_interactive(
     """
     # Build defaults when called from the CLI (``run_interactive()``).
     if producer is None:
-        from ..service.client import IPCClient
-        from ..service.lifecycle import ServiceLifecycle
-
-        lifecycle = ServiceLifecycle()
+        lifecycle = get_lifecycle()
         state = app_state or AppState()
-        ipc = ipc_client or IPCClient(lifecycle.get_socket_path())
+        ipc = ipc_client or EventStream.at(lifecycle.get_socket_path())
         producer = ServiceProducer(state, lifecycle, ipc)
     elif app_state is None:
         state = producer._state

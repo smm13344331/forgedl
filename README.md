@@ -144,7 +144,8 @@ Forge-DL uses a client-server architecture:
 1. **CLI Dashboard** - The interactive terminal interface (`src/forgedl/interactive/`)
 2. **Background Service** - Manages downloads independently
 3. **IPC** - Unix domain socket communication between client and service; the
-   dashboard and the CLI commands share one client (`forgedl.service.client`)
+   dashboard and the CLI commands share one client API (`forgedl.api`) over one
+   IPC client (`forgedl.service.client`)
 4. **Database** - SQLite persistence for download state
 5. **Download Engine** - Handles actual HTTP downloads with chunked parallelism
 

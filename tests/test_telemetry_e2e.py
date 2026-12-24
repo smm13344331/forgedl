@@ -23,7 +23,7 @@ import pytest
 from aiohttp import web
 from rich.console import Console
 
-from forgedl.cli import WatchProgressHandler, get_database_path
+from forgedl.cli import WatchProgressHandler
 from forgedl.database import DownloadDatabase
 from forgedl.interactive.app_state import AppState
 from forgedl.interactive.producer import CONNECTION_LOST, ServiceProducer
@@ -40,6 +40,7 @@ from forgedl.service.events import (
 )
 from forgedl.service.ipc import IPC_TYPE_EVENT, IPC_TYPE_REQUEST, IPCServer
 from forgedl.service.lifecycle import ServiceLifecycle
+from forgedl.utils import get_database_path
 
 FILE_SIZE = 6 * 1024 * 1024
 
