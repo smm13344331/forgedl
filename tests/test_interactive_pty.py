@@ -65,8 +65,8 @@ class PTYSession:
             import struct  # noqa: PLC0415
             winsize = struct.pack("HHHH", 50, 120, 0, 0)
             fcntl.ioctl(self.slave, termios.TIOCSWINSZ, winsize)  # noqa: PLC0415
-        except Exception:
-            pass
+        except (ImportError, OSError):
+            pass  # the default size will do
 
         # Set master to non-blocking.
         try:
@@ -74,8 +74,8 @@ class PTYSession:
 
             fl = fcntl.fcntl(self.master, fcntl.F_GETFL)
             fcntl.fcntl(self.master, fcntl.F_SETFL, fl | os.O_NONBLOCK)
-        except Exception:
-            pass
+        except (ImportError, OSError):
+            pass  # reads then block, with their own timeouts
 
         env = dict(os.environ)
         env["XDG_RUNTIME_DIR"] = str(runtime_dir)
@@ -256,8 +256,8 @@ def started_service(runtime_env: Path):
     yield lifecycle
     try:
         lifecycle.send_shutdown(timeout=5.0)
-    except Exception:
-        pass
+    except OSError:
+        pass  # gone already: the conftest stops what is left
 
 
 # ---------------------------------------------------------------------------

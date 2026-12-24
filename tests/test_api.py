@@ -333,7 +333,10 @@ class TestTheService:
             api.ensure_service(lifecycle)
         with pytest.raises(api.ServiceStartFailed, match="port in use"):
             api.start_service(3.0, lifecycle)
-        assert lifecycle.starts[-1] == {"socket_timeout": 3.0}
+        assert lifecycle.starts[-1] == {"socket_timeout": 3.0, "log_level": None}
+        with pytest.raises(api.ServiceStartFailed, match="port in use"):
+            api.start_service(3.0, lifecycle, log_level="debug")
+        assert lifecycle.starts[-1] == {"socket_timeout": 3.0, "log_level": "debug"}
 
     def test_start_service_when_running(self) -> None:
         assert api.start_service(lifecycle=FakeLifecycle()) is False

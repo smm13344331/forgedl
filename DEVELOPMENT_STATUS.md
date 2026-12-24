@@ -207,6 +207,36 @@
   changed only there) and a PTY test that the running app's process has one
   thread
 
+### ✅ COMPLETED - Error Handling and Logging: No Swallowed Exceptions, No Silent Drops (#8)
+- On main at 82916fc, `src/` held 43 `except Exception` blocks (one of them in a stray
+  editor backup, `downloader.py.save`, now deleted), 8 of which only passed, and two
+  `contextlib.suppress(Exception)`; the service and `config.py` printed instead of
+  logging. No broad catch is left that swallows: each one left is a boundary that
+  logs what it caught with its context and traceback, or re-raises it; the others
+  are narrowed to what they expect (ARCHITECTURE.md 15.9). Ruff's `BLE001` and
+  `S110` join the rule set of #12, and the tree passes them
+- Every module logs to its own logger under `forgedl` (`forgedl.logs`). The service
+  writes `service.log` in the XDG state folder (`~/.local/state/forgedl` by
+  default), rotated at 1 MiB with five old files kept; `forgedl service start` and
+  `restart` take `--log-level` (`debug`, `info`, `warning`, `error`). Its warnings
+  and errors still go to its standard error, where the launcher reads a failed
+  start's `[Service] Error:` line
+- Nothing is dropped silently: the service counts the events a full queue drops
+  (`EventStream.dropped`) and warns when a subscriber starts to lose them and how
+  many it lost; both clients count and warn of a frame they cannot read
+  (`dropped`); the decoder counts its skips by kind; and a gap or a malformed
+  event is counted (`StreamState.lost`), logged as a warning and answered with a
+  request for a fresh snapshot
+- Tests: `tests/test_logs.py` (the state folder, levels, the rotated log file, the
+  start error line, a service started at `debug`, `service start --log-level`, and
+  a caught error logged at each boundary: a progress callback, a request, a state
+  subscriber, a failed download with a traceback only for a bug),
+  `tests/test_event_stream.py` (dropped events counted and warned of once a run, a
+  failed writer, gaps and malformed events counted and logged, the producer's
+  resync), `tests/test_ipc_client.py` and `tests/test_async_client.py` (frames
+  that are not JSON or of an unknown type counted and logged). Tests point
+  `XDG_STATE_HOME` at their own folder (`tests/conftest.py`)
+
 ### ⚠️ PENDING - Verification
 - Chunk verification methods implemented
 - State transition infrastructure available

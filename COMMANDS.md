@@ -148,8 +148,20 @@ forgedl flush --completed
 
 Start the background download service.
 
+Options:
+- `--timeout`, `-t`: Seconds to wait for the service to start (default 10)
+- `--log-level LEVEL`: What the service's log keeps: `debug`, `info` (the default),
+  `warning` or `error`. The log is `service.log` in the state folder
+  (`$XDG_STATE_HOME/forgedl`, by default `~/.local/state/forgedl`), rotated at 1 MiB
+  with five old files kept. Another level is refused with exit code 2.
+
+```bash
+forgedl service start --log-level debug
+```
+
 If the service cannot start, the command prints the service's own error (also in
-`service.log` in the runtime folder) and exits with code 1, for example:
+`service.log` in the runtime folder, the service's standard error) and exits with
+code 1, for example:
 
 ```
 Error: Service exited with code 1: [Errno 20] Not a directory: '/home/user/data/forgedl' (log: /run/user/1000/service.log)
@@ -164,7 +176,9 @@ Stop the background download service gracefully.
 
 ### `forgedl service restart`
 
-Restart the background download service.
+Restart the background download service. It takes `--timeout` and `--log-level`, as
+`service start` does: `forgedl service restart --log-level debug` brings a running
+service back with a debug log.
 
 ### `forgedl service status`
 

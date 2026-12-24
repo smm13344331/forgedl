@@ -41,7 +41,7 @@ class TestAutomaticServiceStartup:
         sock.settimeout(5.0)
         try:
             sock.connect(str(lifecycle.get_socket_path()))
-        except Exception:
+        except OSError:
             pass
         finally:
             sock.close()
@@ -289,7 +289,7 @@ class TestExplicitStopService:
             # Read response (will error but proves endpoint works)
             sock.recv(8)
 
-        except Exception:
+        except OSError:
             pass
         finally:
             sock.close()

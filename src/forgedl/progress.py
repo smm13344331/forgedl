@@ -1,9 +1,12 @@
 """Progress tracking infrastructure for Forge-DL."""
 
+import logging
 import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -59,7 +62,11 @@ class ChunkProgress:
 
 
 class ProgressCallbacks:
-    """Callbacks for progress notifications."""
+    """Callbacks for progress notifications.
+
+    A callback that raises does not stop the download that called it: its
+    error is logged with its traceback, and the download goes on.
+    """
 
     def __init__(
         self,
@@ -79,7 +86,10 @@ class ProgressCallbacks:
             try:
                 self._on_download_progress(progress)
             except Exception:
-                pass  # Don't propagate callback exceptions
+                logger.exception(
+                    "The progress callback failed for download %s",
+                    progress.download_id,
+                )
 
     def on_download_complete(self, download_id: int) -> None:
         """Called when download completes."""
@@ -87,7 +97,9 @@ class ProgressCallbacks:
             try:
                 self._on_download_complete(download_id)
             except Exception:
-                pass  # Don't propagate callback exceptions
+                logger.exception(
+                    "The completion callback failed for download %s", download_id
+                )
 
     def on_download_error(self, download_id: int, error: str) -> None:
         """Called when download errors."""
@@ -95,7 +107,9 @@ class ProgressCallbacks:
             try:
                 self._on_download_error(download_id, error)
             except Exception:
-                pass  # Don't propagate callback exceptions
+                logger.exception(
+                    "The error callback failed for download %s", download_id
+                )
 
     def on_chunk_progress(self, download_id: int, progress: ChunkProgress) -> None:
         """Called when chunk progress updates."""
@@ -103,7 +117,11 @@ class ProgressCallbacks:
             try:
                 self._on_chunk_progress(download_id, progress)
             except Exception:
-                pass  # Don't propagate callback exceptions
+                logger.exception(
+                    "The chunk progress callback failed for download %s, chunk %s",
+                    download_id,
+                    progress.chunk_id,
+                )
 
 
 class SpeedCalculator:

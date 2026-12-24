@@ -14,6 +14,7 @@ A connection sends requests and gets their replies. One that sends
 import asyncio
 import contextlib
 import json
+import logging
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -29,6 +30,8 @@ from .framing import (
     encode_frame,
     read_frame_async,
 )
+
+logger = logging.getLogger(__name__)
 
 # IPC message types
 IPC_TYPE_REQUEST = 1
@@ -210,8 +213,16 @@ class IPCServer:
                         )
                 except (asyncio.IncompleteReadError, asyncio.TimeoutError):
                     break
-                except (IPCProtocolError, json.JSONDecodeError, OSError):
+                except (IPCProtocolError, json.JSONDecodeError) as e:
+                    # A frame that cannot be read leaves the stream out of step.
+                    logger.warning(
+                        "Closing connection %s: a frame it sent cannot be read (%s)",
+                        connection.id,
+                        e,
+                    )
                     break
+                except OSError:
+                    break  # the connection went
 
                 response = await self._route_request(frame, handler, connection)
 
@@ -229,7 +240,8 @@ class IPCServer:
             if self.stream is not None:
                 self.stream.unsubscribe(connection.id)
             writer.close()
-            with contextlib.suppress(Exception):
+            # A connection that broke reports its error once more here.
+            with contextlib.suppress(OSError):
                 await writer.wait_closed()
 
     async def _route_request(
@@ -269,6 +281,8 @@ class IPCServer:
                 "error": None
             }
         except Exception as e:
+            # The client gets the error; the service goes on serving.
+            logger.exception("Request %s (%s) failed", method, request_id)
             return {
                 "id": request_id,
                 "result": None,
@@ -281,6 +295,8 @@ class IPCServer:
         try:
             seq = self.stream.subscribe(connection.id, connection.send)
         except Exception as e:
+            # The snapshot could not be built: the client is told, and may retry.
+            logger.exception("Could not subscribe connection %s", connection.id)
             return {
                 "id": request_id,
                 "result": None,

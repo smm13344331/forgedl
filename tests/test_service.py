@@ -200,8 +200,8 @@ class TestServiceDownloadIntegration:
                     continue
                 elif msg_type == 2:  # RESPONSE
                     return json.loads(data.decode())
-            except Exception:
-                return None
+            except (OSError, ValueError):
+                return None  # the socket went, or the reply is not JSON
         return None
 
     def test_service_download_and_verify(self, tmp_path: Path) -> None:
@@ -306,12 +306,12 @@ class TestServiceDownloadIntegration:
                         if len(header) == 8:
                             # Already got some data, that's fine
                             pass
-                    except BaseException:
+                    except OSError:
                         pass
-                except BaseException:
+                except OSError:
                     pass
                 sock.close()
-            except BaseException:
+            except OSError:
                 pass
 
             try:
@@ -409,9 +409,9 @@ class TestIPCReliability:
                 # Read and discard any response or INIT_SYNC
                 try:
                     _ = self._read_message_skip_events(sock)
-                except BaseException:
+                except OSError:
                     pass
-            except BaseException:
+            except OSError:
                 pass
             sock.close()
             try:

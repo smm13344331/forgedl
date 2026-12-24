@@ -366,8 +366,15 @@ class TestStartFailure:
         assert not success
         assert error.startswith("Service exited with code 1: "), error
         assert f"Is a directory: '{socket_path}'" in error
-        log_text = (tmp_path / "rt" / "service.log").read_text()
-        assert "[Service] Initialized with 0 recovered downloads" in log_text
+        # Its standard error (read back above) holds the error line; its own
+        # log, in the state folder, holds every line up to it.
+        start_output = (tmp_path / "rt" / "service.log").read_text()
+        assert f"[Service] Error: [Errno 21] Is a directory: '{socket_path}'" in (
+            start_output
+        )
+        log_text = (tmp_path / "state" / "forgedl" / "service.log").read_text()
+        assert "INFO forgedl.service.download_handler: Initialized with 0 " in log_text
+        assert "ERROR forgedl.service: [Errno 21] Is a directory" in log_text
         assert wait_for(lambda: not marked_services(stop_test_services))
 
 

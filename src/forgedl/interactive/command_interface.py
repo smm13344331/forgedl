@@ -20,12 +20,15 @@ separate from dashboard state in :mod:`forgedl.interactive.app_state`.
 
 from __future__ import annotations
 
+import logging
 from collections import deque
 from dataclasses import dataclass
 
 from prompt_toolkit.buffer import Buffer
 
 from .app_state import CommandFeedback
+
+logger = logging.getLogger(__name__)
 
 # Fixed command set (no ``config`` command, per requirements).
 COMMANDS = {
@@ -320,6 +323,10 @@ class CommandInterface:
             try:
                 result = self.executor.submit(parsed, self)
             except Exception as exc:  # pragma: no cover - defensive
+                # The input line stays usable. The error is the command's
+                # feedback; the traceback is logged at debug level (the app
+                # shows its warnings in the same output area).
+                logger.debug("Submitting %s failed", parsed.command, exc_info=True)
                 result = CommandFeedback(f"[red]Executor error:[/] {exc}", "red")
 
         self.buffer.text = ""

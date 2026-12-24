@@ -37,8 +37,10 @@ UNIX_SOCKET_PATH_LIMIT = (
     104 if sys.platform == "darwin" or "bsd" in sys.platform else 108
 )
 
-# The service prints its own start error on a line that starts with this; the
-# launcher reads it back from the service's log when a start fails.
+# The service logs its own start error to standard error on a line that starts
+# with this (forgedl.logs.StartOutputFormatter); the launcher reads it back
+# from the service's standard error, in the runtime folder's service.log, when
+# a start fails.
 SERVICE_ERROR_PREFIX = "[Service] Error:"
 
 # How much of the service's log a failed start reads back.
@@ -600,7 +602,8 @@ class ServiceLifecycle:
 
     def start_detached_service(
         self,
-        socket_timeout: float = 5.0
+        socket_timeout: float = 5.0,
+        log_level: str | None = None,
     ) -> tuple[bool, str | None]:
         """Start the service as a detached subprocess.
 
@@ -610,11 +613,15 @@ class ServiceLifecycle:
 
         Args:
             socket_timeout: Max seconds to wait for socket readiness.
+            log_level: The service's ``--log-level`` (``debug``, ``info``,
+                ``warning`` or ``error``); None for its default, ``info``.
 
         Returns:
             Tuple of (success, error_message). When the service exits or
             times out, error_message carries the service's own start error
-            from its log (``service.log`` in the runtime folder).
+            from its standard error (``service.log`` in the runtime folder;
+            the service's own log is in the state folder, see
+            :mod:`forgedl.logs`).
         """
         # No socket path can be bound: say why instead of starting a service
         # that would fail.
@@ -642,21 +649,26 @@ class ServiceLifecycle:
         except OSError:
             log_offset = 0
 
+        command = [
+            sys.executable,
+            "-m", "forgedl.service",
+            "--runtime-dir", str(self.runtime_dir),
+        ]
+        if log_level is not None:
+            command += ["--log-level", log_level]
+
         try:
             with open(log_path, "ab") as log_file:
                 proc = subprocess.Popen(
-                    [
-                        sys.executable,
-                        "-m", "forgedl.service",
-                        "--runtime-dir", str(self.runtime_dir),
-                    ],
+                    command,
                     stdin=subprocess.DEVNULL,
                     stdout=log_file,
                     stderr=subprocess.STDOUT,
                     start_new_session=True,
                     close_fds=True,
                 )
-        except Exception as e:
+        except (OSError, subprocess.SubprocessError) as e:
+            # The log could not be opened, or the interpreter not run.
             return False, f"Failed to start service: {e}"
 
         # Wait for socket readiness

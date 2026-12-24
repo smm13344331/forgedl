@@ -259,6 +259,7 @@ src/forgedl/
 ├── cli.py              # CLI interface (Typer): parses arguments, prints
 ├── api.py              # Client API: the CLI's and the app's way to the service (9.3)
 ├── utils.py            # Shared helpers: database path, next id, URLs
+├── logs.py             # Logging: the service's log file and its level (15.9)
 ├── models.py           # Domain models
 ├── transport.py        # HTTP transport layer
 ├── scheduler.py        # Chunk scheduling
@@ -352,17 +353,23 @@ connection that subscribes, the service's event stream.
   - `removed`: the ids of downloads whose records were deleted (`flush`).
 
   `EventDecoder` skips what it cannot read (an unknown type, another version, a
-  malformed body) and logs each kind once; it never raises. `StreamState`
-  folds a subscriber's events into its downloads and checks the numbers: a
-  skipped `seq` means an event was lost, so the client stops applying events
-  and subscribes again for a fresh snapshot.
+  malformed body), counts every skip by kind (`skipped`) and logs each kind
+  once, as a warning; it never raises. `StreamState` folds a subscriber's
+  events into its downloads and checks the numbers: a skipped `seq` means an
+  event was lost, and so does a malformed event (the change it carried is
+  missing), so the client counts them (`lost`), logs a warning, stops
+  applying events and subscribes again for a fresh snapshot. An unknown type
+  is skipped and takes its number, as the stream allows: it is not a gap.
 - **`stream.py`** - `EventStream`, the service's side: a client sends
   `SUBSCRIBE` and gets a snapshot, then every event the service publishes,
   numbered per connection. Each subscriber has a bounded queue and its own
   writer task, so one that does not read holds up no one; when its queue is
   full an event is dropped but its number is used, and the client sees the gap.
-  Subscribing again on the same connection empties the queue and sends a fresh
-  snapshot first.
+  Every dropped event is counted (`EventStream.dropped`); a warning says when a
+  subscriber starts to lose events, and another how many it lost once it
+  resyncs or goes, so a client that stopped reading does not write one warning
+  per event. Subscribing again on the same connection empties the queue and
+  sends a fresh snapshot first.
 - **`client.py`** - `IPCClient`, the synchronous client of the IPC socket, the
   CLI's. One reader thread reads every frame: a reply goes to the request with its
   `id`, an event to a queue (`read_event`). Requests may come from several threads;
@@ -375,6 +382,12 @@ connection that subscribes, the service's event stream.
   `client.py` is also the one place a synchronous client opens a Unix socket
   (`open_unix_socket`, and `socket_accepts` for the lifecycle's is-it-running
   check).
+
+  A frame the reader cannot hand on (not JSON, or of a type it does not know)
+  is dropped, counted (`IPCClient.dropped`) and logged as a warning, and the
+  next frame is read; a dropped event leaves a gap in the numbers, so the
+  stream's reader asks for a fresh snapshot at the next event. The async
+  client does the same.
 - **`async_client.py`** - `AsyncIPCClient`, the same client on an asyncio loop:
   the same frames, requests, replies and events, read and written with asyncio
   streams (`asyncio.open_unix_connection`). Each connection has one reader task: a
@@ -672,13 +685,48 @@ service and every client (CLI, `download --watch`, interactive app) agree on it:
    the limit and why each folder was refused. The launcher reports it without starting a
    service, and the service exits with it.
 
-The lock, pid and log files stay in the runtime folder.
+The lock and pid files, and the service's standard error (`service.log`), stay in the
+runtime folder; the service's own log is in the state folder (15.9).
 
 ### 15.8 Start Errors
 
-The service writes its log, `service.log` in the runtime folder, a line at a time. A start
-that fails prints `[Service] Error: <cause>`, removes its socket and pid files and exits
-with code 1. The launcher
-(`start_detached_service`) reads what this start wrote to the log when the service exits
-or does not answer in time, and returns that cause in its error, which
-`forgedl service start` prints.
+The launcher writes the service's standard output and error to `service.log` in the
+runtime folder. The service logs its warnings and errors there as well as in its log
+file (15.9), one line each: `[Service] Warning: ...`, `[Service] Error: ...`. A start
+that fails logs `[Service] Error: <cause>` and its traceback, removes its socket and
+pid files and exits with code 1. The launcher (`start_detached_service`) reads what this
+start wrote to that file when the service exits or does not answer in time, and returns
+that cause in its error, which `forgedl service start` prints.
+
+### 15.9 Logging and Error Handling
+
+Every module of the library and the service logs to a logger of its own,
+`logging.getLogger(__name__)`, under the `forgedl` logger; `print()` is left only for the
+CLI's output to its user. Where the records go is up to the program (`forgedl.logs`):
+
+- The service sends every record from its level up to its log file, `service.log` in
+  the state folder (`$XDG_STATE_HOME/forgedl`, by default `~/.local/state/forgedl`),
+  rotated at 1 MiB with five old files kept, and its warnings and errors also to its
+  standard error (15.8). Its level is `info` unless `--log-level` says otherwise
+  (`forgedl service start --log-level debug`, and `service restart`); other libraries
+  log their warnings and errors only. The file is opened once the service holds its
+  lock, so an instance that finds another running writes nothing to the other's log; one
+  that cannot open it says so on standard error and goes on.
+- The CLI sets nothing up: Python prints a warning or an error on standard error.
+- The interactive app shows the `forgedl` warnings in its output area while it runs.
+
+No error is swallowed. A broad `except Exception` is left only at a boundary that must
+not end on any error (a download's task, a request of the IPC server, an item of a bulk
+command, a progress callback, a subscriber, the service's start) and logs what it caught
+with its context and traceback, or re-raises it (a database rollback). The failures a
+download expects (`downloader.EXPECTED_FAILURES`: the server's or the network's, a
+timeout, the disk's, a refused request) are logged as a warning with their message, any
+other with its traceback. Elsewhere the catch names the exceptions it expects. Where the
+app or the CLI shows the error to its user (a command's error in the app's output
+area, a watch that stopped), its traceback is logged at `debug`. Ruff's `BLE001` and
+`S110` hold every broad catch to this.
+
+Nothing is dropped silently: an event the service drops for a client that does not keep
+up, a frame a client cannot read, an event a client skips or loses: each is counted and
+logged as a warning, and the client asks for a fresh snapshot where the stream allows
+(9.2).

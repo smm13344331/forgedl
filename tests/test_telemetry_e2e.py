@@ -123,10 +123,9 @@ async def isolated_service(tmp_path):
     yield lifecycle
     try:
         await svc.shutdown()
-    except Exception:
-        pass
-    ipc.stop()
-    lifecycle.release_singleton_lock()
+    finally:
+        ipc.stop()
+        lifecycle.release_singleton_lock()
 
 
 # Every blocking socket read in these tests is bounded by this many seconds.
@@ -262,8 +261,8 @@ class Subscriber:
         self.writer.close()
         try:
             await self.writer.wait_closed()
-        except Exception:
-            pass
+        except OSError:
+            pass  # the service closed it first
 
 
 def _of(download_id, *types):
@@ -598,5 +597,5 @@ async def test_app_reconnects_when_the_service_restarts(short_runtime_dir) -> No
         await producer.stop()
         try:
             lifecycle.send_shutdown(timeout=5.0)
-        except Exception:
-            pass
+        except OSError:
+            pass  # gone already: the conftest stops what is left

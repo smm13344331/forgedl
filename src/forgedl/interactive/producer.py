@@ -34,6 +34,7 @@ connection, in a task the producer owns.
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from collections.abc import Coroutine
 from typing import Any
@@ -42,6 +43,8 @@ from ..api import AsyncEventStream, AsyncServiceAPI, ServiceError, ensure_servic
 from ..service.events import EventDecoder, Outcome, StreamState
 from ..service.lifecycle import ServiceLifecycle
 from .app_state import AppSnapshotBuilder, AppState
+
+logger = logging.getLogger(__name__)
 
 # The reconnect backoff: the first wait after the connection goes, doubled
 # after each failed attempt up to the cap.
@@ -177,7 +180,15 @@ class ServiceProducer:
             if not await self._ipc.connect():
                 return False
             await self._ipc.subscribe(timeout=_SUBSCRIBE_TIMEOUT)
+        except ServiceError as exc:
+            # The app shows itself disconnected and tries again later.
+            logger.info("Could not subscribe to the service's events: %s", exc)
+            await self._ipc.disconnect()
+            return False
         except Exception:
+            # Not one of the client's own errors: a bug. The stream task must
+            # not end on it, or the app would stop following the service.
+            logger.exception("Connecting to the service failed")
             await self._ipc.disconnect()
             return False
         self._subscribed = True
@@ -228,7 +239,13 @@ class ServiceProducer:
         """
         try:
             await self._ipc.subscribe(timeout=_SUBSCRIBE_TIMEOUT)
+        except ServiceError as exc:
+            logger.warning(
+                "Could not ask for a fresh snapshot (%s): reconnecting", exc
+            )
+            await self._ipc.disconnect()
         except Exception:
+            logger.exception("Asking for a fresh snapshot failed: reconnecting")
             await self._ipc.disconnect()
 
     def _publish(self) -> None:

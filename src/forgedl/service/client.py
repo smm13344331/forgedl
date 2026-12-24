@@ -18,11 +18,18 @@ the service sends and hands it on:
 Requests may be sent from several threads at once. When the service closes
 the connection, the reader marks the client disconnected and every waiting
 request fails at once with "Connection closed".
+
+A frame the reader cannot hand on (one that is not JSON, or of a type it does
+not know) is dropped, counted in :attr:`IPCClient.dropped` and logged as a
+warning. A dropped event leaves a gap in the stream's numbers, so the client
+API's reader asks for a fresh snapshot at the next event
+(:class:`~forgedl.service.events.StreamState`).
 """
 
 from __future__ import annotations
 
 import itertools
+import logging
 import queue
 import socket
 import threading
@@ -43,9 +50,28 @@ from .ipc import (
     IPCProtocol,
 )
 
+logger = logging.getLogger(__name__)
+
 # How often the reader thread looks up from the socket to see whether the
 # client is closing.
 _READER_POLL = 0.5
+
+# What a frame of each type carries, for the warning about one dropped.
+_FRAME_KINDS = {IPC_TYPE_RESPONSE: "a reply", IPC_TYPE_EVENT: "an event"}
+
+
+def log_dropped_frame(
+    log: logging.Logger, msg_type: int, why: str, dropped: int
+) -> None:
+    """Warn, on the client module's logger ``log``, of a frame from the
+    service that the client dropped (its ``dropped``th)."""
+    kind = _FRAME_KINDS.get(msg_type, f"a frame of type {msg_type}")
+    log.warning(
+        "Dropped %s from the service: %s (%d dropped on this client)",
+        kind,
+        why,
+        dropped,
+    )
 
 # Put in a waiting request's slot when the connection goes.
 _LOST = object()
@@ -116,6 +142,8 @@ class IPCClient:
         self._response_queues: dict[str, queue.Queue] = {}
         self._event_queue: queue.Queue = queue.Queue()
         self._ids = itertools.count(1)
+        # Frames from the service the reader dropped, on every connection.
+        self.dropped = 0
 
     # -- connection ------------------------------------------------------
     def connect(self, timeout: float = 5.0) -> bool:
@@ -278,15 +306,24 @@ class IPCClient:
                     break  # closed by the peer or by disconnect(), or broken
                 try:
                     message = decode_payload(payload)
-                except FrameError:
-                    continue  # a whole frame that is not JSON: skip it
+                except FrameError as exc:
+                    # A whole frame that is not JSON: the next one is read.
+                    self._drop(msg_type, f"it is not JSON ({exc})")
+                    continue
                 if msg_type == IPC_TYPE_RESPONSE:
                     self._deliver(message)
                 elif msg_type == IPC_TYPE_EVENT:
                     self._event_queue.put(message)
+                else:
+                    self._drop(msg_type, "this client does not read its type")
         finally:
             self._mark_lost(sock)
             sock.close()
+
+    def _drop(self, msg_type: int, why: str) -> None:
+        """Count a frame the reader dropped, and warn of it."""
+        self.dropped += 1
+        log_dropped_frame(logger, msg_type, why, self.dropped)
 
     def _deliver(self, reply: dict) -> None:
         """Hand a reply to the request waiting for its ``id``, if any."""

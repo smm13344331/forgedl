@@ -437,7 +437,7 @@ class TestServiceStart:
             def is_service_running(self):
                 return self._running
 
-            def start_detached_service(self, socket_timeout=5.0):
+            def start_detached_service(self, socket_timeout=5.0, log_level=None):
                 self._running = True
                 return True, None
 
@@ -457,7 +457,7 @@ class TestServiceStart:
             def is_service_running(self):
                 return True
 
-            def start_detached_service(self, socket_timeout=5.0):
+            def start_detached_service(self, socket_timeout=5.0, log_level=None):
                 return True, None
 
         mock_lifecycle = MockLifecycle()
@@ -529,7 +529,7 @@ class TestServiceRestart:
             def is_service_running(self):
                 return self._running
 
-            def start_detached_service(self, socket_timeout=5.0):
+            def start_detached_service(self, socket_timeout=5.0, log_level=None):
                 self._running = True
                 return True, None
 
@@ -555,7 +555,7 @@ class TestServiceRestart:
                 self._running = False
                 return True
 
-            def start_detached_service(self, socket_timeout=5.0):
+            def start_detached_service(self, socket_timeout=5.0, log_level=None):
                 assert not self._running, "Service should be stopped before starting new instance"
                 self._running = True
                 return True, None
@@ -841,8 +841,9 @@ class TestWatchProgressHandler:
         handler.stop()
         assert handler._running is False
 
-    def test_watch_handler_stop_without_raise_on_progress_error(self) -> None:
-        """Verify WatchProgressHandler.stop() catches exceptions from progress.stop()."""
+    def test_watch_handler_stop_without_raise_on_progress_error(self, caplog) -> None:
+        """Verify WatchProgressHandler.stop() catches exceptions from progress.stop(),
+        logs them with their traceback, and still disconnects."""
         from pathlib import Path
 
         from forgedl.cli import WatchProgressHandler
@@ -856,9 +857,14 @@ class TestWatchProgressHandler:
         handler.progress.stop = lambda: (_ for _ in ()).throw(RuntimeError("Progress stop error"))
 
         # stop() should catch the exception and still disconnect
-        handler.stop()
+        with caplog.at_level("WARNING", logger="forgedl.cli"):
+            handler.stop()
         assert handler._running is False
         assert handler._socket is None
+        [record] = caplog.records
+        assert record.levelname == "WARNING"
+        assert record.getMessage() == "Could not stop the progress display"
+        assert str(record.exc_info[1]) == "Progress stop error"
 
         # Restore
         handler.progress.stop = original_stop

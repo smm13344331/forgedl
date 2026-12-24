@@ -25,10 +25,13 @@ separate from this dashboard state.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 
 from ..service.events import DownloadState
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -234,4 +237,4 @@ class AppState:
                 cb(snapshot)
             except Exception:
                 # A bad subscriber must never break the producer.
-                pass
+                logger.exception("A subscriber to the app's state failed")

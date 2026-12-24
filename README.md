@@ -119,8 +119,8 @@ progress_interval_ms = 100         # Time between progress updates, 100 to 200
 `progress_interval_ms` sets how often the service sends a running download's
 progress to the dashboard and `download --watch`: every 100 ms (10 times a
 second) by default, and from 100 to 200 ms (10 to 5 times a second). A value
-outside that range is refused: the service writes why in its log
-(`service.log` in its runtime folder) and starts with the default settings.
+outside that range is refused: the service writes why in its log (see
+[Logs](#logs)) and starts with the default settings.
 
 Database: `~/.local/share/forgedl/downloads.db`
 
@@ -179,6 +179,27 @@ goes to a private folder instead, `/tmp/forgedl-<uid>` (mode 0700, owned by you;
 service cannot start, `forgedl service start` prints its error, which is also in
 `service.log` in the runtime folder.
 
+### Logs
+
+The service writes its log to `service.log` in the state folder,
+`$XDG_STATE_HOME/forgedl` (by default `~/.local/state/forgedl`). The file is rotated
+when it reaches 1 MiB, and the five newest old files are kept (`service.log.1` to
+`service.log.5`). Each line has the time, the level, the module and the message; an
+unexpected error comes with its traceback.
+
+The service logs at the `info` level: its start and stop, and every warning and error,
+such as a download that failed, or events dropped for a client that does not keep up.
+For more, start it at the `debug` level:
+
+```bash
+forgedl service restart --log-level debug
+```
+
+The service's warnings and errors also go to its standard error, which is
+`service.log` in the runtime folder: that is where `forgedl service start` reads a
+failed start's error from. The CLI commands print a warning or an error of their own
+on standard error; the dashboard shows them in its output area.
+
 ### Service Commands
 
 ```bash
@@ -187,6 +208,9 @@ forgedl service status
 
 # Start the service
 forgedl service start
+
+# Start it with a more detailed log
+forgedl service start --log-level debug
 
 # Stop the service gracefully
 forgedl service stop
@@ -216,8 +240,10 @@ Check code quality:
 ruff check .
 ```
 
-The rules ruff checks (`E4`, `E7`, `E9`, `F`, `I`, `UP`, `B`) are set in
-`[tool.ruff.lint]` of `pyproject.toml`; the whole tree passes them.
+The rules ruff checks (`E4`, `E7`, `E9`, `F`, `I`, `UP`, `B`, and `BLE001` and `S110`:
+no broad `except` that neither logs the error with its traceback nor re-raises it, and
+none that only passes) are set in `[tool.ruff.lint]` of `pyproject.toml`; the whole
+tree passes them.
 
 ### Continuous integration
 

@@ -21,6 +21,12 @@ connection, every waiting request fails at once with "Connection closed", and
 None.
 
 The client starts no thread and runs nothing in an executor.
+
+As the synchronous client's reader, the reader task drops a frame it cannot
+hand on (not JSON, or of a type it does not know), counts it in
+:attr:`AsyncIPCClient.dropped` and logs it as a warning; a dropped event
+leaves a gap in the stream's numbers, and the reader of the stream asks for a
+fresh snapshot at the next event.
 """
 
 from __future__ import annotations
@@ -28,12 +34,21 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import itertools
+import logging
 from pathlib import Path
 
-from .client import IPCConnectionLost, IPCError, IPCNotConnected, IPCTimeout
+from .client import (
+    IPCConnectionLost,
+    IPCError,
+    IPCNotConnected,
+    IPCTimeout,
+    log_dropped_frame,
+)
 from .events import STREAM_VERSION, SUBSCRIBE
 from .framing import FrameError, decode_payload, read_frame_async
 from .ipc import DEFAULT_TIMEOUT, IPC_TYPE_EVENT, IPC_TYPE_RESPONSE, IPCProtocol
+
+logger = logging.getLogger(__name__)
 
 # How long a disconnect waits for the socket to close before it drops it.
 _CLOSE_WAIT = 1.0
@@ -73,6 +88,8 @@ class AsyncIPCClient:
         self._link: _Link | None = None  # the connection, while it is up
         self._last: _Link | None = None  # the newest connection, up or gone
         self._ids = itertools.count(1)
+        # Frames from the service the reader dropped, on every connection.
+        self.dropped = 0
 
     # -- connection ------------------------------------------------------
     async def connect(self, timeout: float = 5.0) -> bool:
@@ -227,14 +244,23 @@ class AsyncIPCClient:
                     break  # closed by the peer or by disconnect(), or broken
                 try:
                     message = decode_payload(payload)
-                except FrameError:
-                    continue  # a whole frame that is not JSON: skip it
+                except FrameError as exc:
+                    # A whole frame that is not JSON: the next one is read.
+                    self._drop(msg_type, f"it is not JSON ({exc})")
+                    continue
                 if msg_type == IPC_TYPE_RESPONSE:
                     self._deliver(link, message)
                 elif msg_type == IPC_TYPE_EVENT:
                     link.events.put_nowait(message)
+                else:
+                    self._drop(msg_type, "this client does not read its type")
         finally:
             self._lose(link)
+
+    def _drop(self, msg_type: int, why: str) -> None:
+        """Count a frame the reader dropped, and warn of it."""
+        self.dropped += 1
+        log_dropped_frame(logger, msg_type, why, self.dropped)
 
     @staticmethod
     def _deliver(link: _Link, reply: dict) -> None:

@@ -27,15 +27,18 @@ Each is one IPC frame of type ``IPC_TYPE_EVENT`` whose JSON payload is::
 - ``type`` is one of :class:`EventType`; ``data`` is that type's body.
 
 :class:`EventDecoder` skips what it cannot read (an unknown type, another
-version, a malformed body) and logs each kind of it once, never raising.
-:class:`StreamState` folds the decoded events into the current downloads and
-checks the sequence.
+version, a malformed body), never raising: it counts every skip and logs each
+kind of it once, as a warning. :class:`StreamState` folds the decoded events
+into the current downloads and checks the sequence: an event lost (a number
+skipped, or a malformed event it could not apply) is counted and logged as a
+warning, and the client asks for a fresh snapshot.
 """
 
 from __future__ import annotations
 
 import enum
 import logging
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any
@@ -321,12 +324,19 @@ def encode_event(
 # ---------------------------------------------------------------------------
 # Decoding
 # ---------------------------------------------------------------------------
+# The kinds of message EventDecoder skips.
+SKIP_MALFORMED = "malformed"  # not an object, or a body it cannot read
+SKIP_VERSION = "version"  # another version of the stream
+SKIP_TYPE = "type"  # a type this client does not know
+
+
 class EventDecoder:
     """Decodes the stream's messages into :class:`StreamEvent`.
 
     A message it cannot read is skipped, never raised: one of another version,
-    one of a type it does not know, or one whose body is malformed. Each kind
-    of skip (a version, a type) is logged once per decoder.
+    one of a type it does not know, or one whose body is malformed. Every skip
+    is counted in :attr:`skipped`, by kind; each kind of skip (a version, a
+    type) is logged once per decoder.
 
     :param log: Called with the message of each first skip; logs a warning to
         this module's logger by default.
@@ -335,16 +345,21 @@ class EventDecoder:
     def __init__(self, log: Callable[[str], None] | None = None) -> None:
         self._log = log or logger.warning
         self._reported: set[tuple[str, str]] = set()
+        # How many messages were skipped, by kind (SKIP_MALFORMED, ...).
+        self.skipped: Counter[str] = Counter()
+        # The kind of the last message's skip; None when it was decoded.
+        self.last_skip: str | None = None
 
     def decode(self, message: dict) -> StreamEvent | None:
         """Return the event ``message`` carries, or ``None`` when skipped."""
+        self.last_skip = None
         if not isinstance(message, dict):
-            self._report("malformed", "not an object", "a stream message")
+            self._report(SKIP_MALFORMED, "not an object", "a stream message")
             return None
         version = message.get("v")
         if version != STREAM_VERSION:
             self._report(
-                "version",
+                SKIP_VERSION,
                 repr(version),
                 f"events of stream version {version!r} "
                 f"(this client reads version {STREAM_VERSION})",
@@ -354,20 +369,22 @@ class EventDecoder:
         try:
             event_type = EventType(name)
         except ValueError:
-            self._report("type", repr(name), f"events of unknown type {name!r}")
+            self._report(SKIP_TYPE, repr(name), f"events of unknown type {name!r}")
             return None
         try:
             body = BODY_TYPES[event_type].from_wire(message.get("data") or {})
             return StreamEvent(event_type, int(message["seq"]), body, version)
         except (KeyError, TypeError, ValueError) as exc:
             self._report(
-                "malformed",
+                SKIP_MALFORMED,
                 event_type.value,
                 f"malformed {event_type.value} events ({exc!r})",
             )
             return None
 
     def _report(self, kind: str, key: str, what: str) -> None:
+        self.skipped[kind] += 1
+        self.last_skip = kind
         if (kind, key) in self._reported:
             return
         self._reported.add((kind, key))
@@ -404,14 +421,22 @@ class StreamState:
     A ``snapshot`` replaces the downloads and sets the next expected number.
     Each event after it must carry that number: one that skips ahead means an
     event was lost, so :meth:`receive` returns :attr:`Outcome.GAP` and applies
-    nothing more until the next snapshot. The caller then asks for one
-    (subscribes again).
+    nothing more until the next snapshot. So does a malformed event: the
+    change it carried is lost as well. The caller then asks for a fresh
+    snapshot (subscribes again). Each lost event is counted in :attr:`lost`,
+    and each gap logged as a warning.
+
+    (A type this client does not know is skipped and takes its number, as the
+    stream allows: it is not a gap. The events that come before a snapshot
+    are not applied, since the snapshot holds them.)
     """
 
     def __init__(self, decoder: EventDecoder | None = None) -> None:
         self.decoder = decoder or EventDecoder()
         self.downloads: dict[int, DownloadState] = {}
         self._next_seq: int | None = None
+        # How many events were lost, at every gap since the start.
+        self.lost = 0
 
     @property
     def synced(self) -> bool:
@@ -427,11 +452,19 @@ class StreamState:
         event = self.decoder.decode(message)
         if event is not None:
             return self.apply(event)
+        if self._next_seq is None:
+            return Outcome.SKIPPED
         seq = message_seq(message)
-        if seq is not None and self._next_seq is not None:
+        if self.decoder.last_skip == SKIP_MALFORMED and (
+            seq is None or seq >= self._next_seq
+        ):
+            # An event this client could not apply: the downloads miss its change.
+            if seq is None:
+                return self._gap(1, "a malformed event")
+            return self._gap(seq - self._next_seq + 1, f"a malformed event {seq}")
+        if seq is not None:
             if seq > self._next_seq:
-                self._next_seq = None
-                return Outcome.GAP
+                return self._gap(seq - self._next_seq, f"event {seq}")
             if seq == self._next_seq:
                 self._next_seq += 1
         return Outcome.SKIPPED
@@ -447,11 +480,23 @@ class StreamState:
         if event.seq < self._next_seq:
             return Outcome.SKIPPED
         if event.seq > self._next_seq:
-            self._next_seq = None
-            return Outcome.GAP
+            return self._gap(event.seq - self._next_seq, f"event {event.seq}")
         self._next_seq += 1
         self._fold(event)
         return Outcome.APPLIED
+
+    def _gap(self, lost: int, came: str) -> Outcome:
+        """Count ``lost`` events, warn, and wait for a fresh snapshot."""
+        logger.warning(
+            "Lost %d event(s) of the service's stream: expected event %d, "
+            "got %s; asking for a fresh snapshot",
+            lost,
+            self._next_seq,
+            came,
+        )
+        self.lost += lost
+        self._next_seq = None
+        return Outcome.GAP
 
     def _fold(self, event: StreamEvent) -> None:
         body = event.body
@@ -504,6 +549,9 @@ __all__ = [
     "Outcome",
     "Progress",
     "Removed",
+    "SKIP_MALFORMED",
+    "SKIP_TYPE",
+    "SKIP_VERSION",
     "Snapshot",
     "StreamEvent",
     "StreamState",
