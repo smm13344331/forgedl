@@ -374,9 +374,17 @@ class Download:
         self.updated_at = int(time.time())
 
 
+# The time between two progress updates of a download on the service's event
+# stream, in milliseconds: 100 (10 a second) by default, 100 to 200 accepted.
+PROGRESS_INTERVAL_MS_DEFAULT = 100
+PROGRESS_INTERVAL_MS_MIN = 100
+PROGRESS_INTERVAL_MS_MAX = 200
+
+
 @dataclass(init=False)
 class DownloadConfig:
-    """Configuration controlling download behavior."""
+    """Configuration controlling download behavior, and the service's
+    progress interval (``progress_interval_ms``)."""
 
     chunk_size: int
     min_file_size: int
@@ -390,6 +398,7 @@ class DownloadConfig:
     retry_backoff_max: float
     max_redirects: int
     bandwidth_limit: int | None
+    progress_interval_ms: int
 
     def __init__(
         self,
@@ -406,10 +415,12 @@ class DownloadConfig:
         max_redirects: int = 5,
         bandwidth_limit: int | None = None,
         max_concurrent: int | None = None,
+        progress_interval_ms: int = PROGRESS_INTERVAL_MS_DEFAULT,
     ) -> None:
         if max_concurrent is not None:
             max_concurrent_files = max_concurrent
 
+        self.progress_interval_ms = progress_interval_ms
         self.chunk_size = chunk_size
         self.min_file_size = min_file_size
         self.min_chunk_size = min_chunk_size
@@ -474,3 +485,15 @@ class DownloadConfig:
 
         if self.bandwidth_limit is not None and self.bandwidth_limit <= 0:
             raise ValueError("bandwidth_limit must be positive or None")
+
+        interval = self.progress_interval_ms
+        if (
+            isinstance(interval, bool)
+            or not isinstance(interval, int)
+            or not PROGRESS_INTERVAL_MS_MIN <= interval <= PROGRESS_INTERVAL_MS_MAX
+        ):
+            raise ValueError(
+                "progress_interval_ms must be a whole number of milliseconds "
+                f"from {PROGRESS_INTERVAL_MS_MIN} to {PROGRESS_INTERVAL_MS_MAX} "
+                f"(10 to 5 progress updates a second), not {interval!r}"
+            )

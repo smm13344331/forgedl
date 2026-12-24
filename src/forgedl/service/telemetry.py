@@ -3,14 +3,17 @@
 :class:`TelemetryCollector` holds what the progress callbacks report: each
 running download's bytes, percentage and speed, and each of its chunks. It
 feeds the event stream (:mod:`forgedl.service.stream`): the service builds its
-``progress`` and ``chunk_progress`` events from it, and lays it over the
-database's records in a ``snapshot``, so a subscriber sees the live numbers of
-a running download rather than the last ones saved.
+``progress`` updates from it (at most one per download per interval, with the
+chunks that changed), and lays it over the database's records in a
+``snapshot``, so a subscriber sees the live numbers of a running download
+rather than the last ones saved.
 
 Architecture:
     DownloadManager --progress callbacks--> DownloadService
                                                |
                                       TelemetryCollector (live numbers)
+                                               |
+                                      ProgressCoalescer (one update an interval)
                                                |
                                       EventStream --> subscribers (IPC socket)
 """
@@ -163,10 +166,46 @@ class TelemetryCollector:
 
         return download
 
+    def track(
+        self,
+        download_id: int,
+        url: str,
+        output_path: str,
+        status: str,
+        downloaded_bytes: int,
+        total_bytes: int | None,
+    ) -> None:
+        """Start a download's telemetry from its record, unless it has some.
+
+        For a download whose chunks report before it does; its speed is
+        measured from its own reports (:meth:`update_download`).
+        """
+        with self._lock:
+            if download_id in self._downloads:
+                return
+            self._downloads[download_id] = DownloadTelemetry(
+                id=download_id,
+                url=url,
+                output_path=output_path,
+                status=status,
+                downloaded_bytes=downloaded_bytes,
+                total_bytes=total_bytes,
+                progress=self._calculate_download_progress(
+                    downloaded_bytes, total_bytes
+                ),
+                timestamp=time.monotonic(),
+            )
+            self._sync_download_chunks(download_id)
+
     def get(self, download_id: int) -> DownloadTelemetry | None:
         """The download's telemetry, or ``None`` when it has none."""
         with self._lock:
             return self._downloads.get(download_id)
+
+    def chunk(self, download_id: int, chunk_id: int) -> ChunkTelemetry | None:
+        """One chunk's telemetry, or ``None`` when it has none."""
+        with self._lock:
+            return self._chunks.get((download_id, chunk_id))
 
     def chunks(self, download_id: int) -> dict[int, ChunkTelemetry]:
         """The telemetry of the download's chunks, by chunk id."""

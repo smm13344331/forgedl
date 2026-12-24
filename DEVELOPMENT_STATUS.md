@@ -150,6 +150,33 @@
   commands through the API, and `forgedl.service` and `forgedl.api` imported in a
   fresh interpreter with Typer, Rich and prompt_toolkit refused)
 
+### ✅ COMPLETED - Progress Pushed as It Happens, With Its Chunks (#5)
+- The service sent a `progress` event on each progress report of a download and
+  a `chunk_progress` event on each 64 KiB a chunk wrote. It now sends one
+  `progress` update per running download per interval
+  (`forgedl.service.coalescer.ProgressCoalescer`): a change after a quiet
+  interval at once, the changes within an interval together at its end, and
+  nothing while nothing changes
+- The interval is one setting, `progress_interval_ms` in `config.toml`: 100 ms
+  (10 updates a second) by default, 100 to 200 accepted; another value is
+  refused with a message (by `SET_CONFIG`, and at start in the service log)
+- Each update carries the chunks that changed in it (id, byte range, bytes
+  done, status, retries, error) and `sampled_at`, the time the service took the
+  numbers, so a client derives a chunk's speed from two updates; the service
+  computes no speed per chunk. `chunk_progress` is retired. The stream stays at
+  version 1: the new fields are added, and a client skips an unknown type
+- An event with a download's whole record (`completed`, `paused`, `removed` ...)
+  drops its waiting changes, so no update follows it with older numbers
+- The interactive app redraws on each event and has no timer of its own; its
+  rows look as before (it keeps the chunks but does not draw them yet)
+- Tests: `tests/test_progress_coalescer.py` (the coalescing on a fake clock, the
+  service's callbacks and its config, and 50 simulated downloads each sending at
+  most one update an interval at 100 and 200 ms), `tests/test_progress_latency.py`
+  (a real transfer read through the client API: 5 to 10 updates a second, none
+  while nothing runs, and every chunk change reaching the client within 250 ms),
+  `tests/test_config.py` (the setting) and `tests/test_event_stream.py` (the
+  update's shape, its fold, and the app redrawing on updates only)
+
 ### ⚠️ PENDING - Verification
 - Chunk verification methods implemented
 - State transition infrastructure available

@@ -30,7 +30,6 @@ from forgedl.service.events import (
     BODY_TYPES,
     DOWNLOAD_EVENTS,
     STREAM_VERSION,
-    ChunkProgress,
     ChunkState,
     DownloadChanged,
     DownloadState,
@@ -95,7 +94,10 @@ class TestEventTypes:
             (EventType.CANCELLED, DownloadChanged(replace(DOWNLOAD, status="cancelled"))),
             (EventType.VERIFIED, DownloadChanged(replace(DOWNLOAD, status="verified"))),
             (EventType.REMOVED, Removed((1, 2))),
-            (EventType.CHUNK_PROGRESS, ChunkProgress(1, CHUNK)),
+            (
+                EventType.PROGRESS,
+                Progress(1, 40, 200, 20.0, 5.0, "downloading", (CHUNK,), 812.5),
+            ),
         ],
     )
     def test_what_the_service_encodes_the_client_decodes(self, event_type, body) -> None:
@@ -116,6 +118,49 @@ class TestEventTypes:
     def test_a_body_of_the_wrong_kind_is_refused(self) -> None:
         with pytest.raises(TypeError):
             StreamEvent(EventType.PROGRESS, 1, Removed((1,)))
+
+    def test_progress_carries_its_changed_chunks_and_their_time(self) -> None:
+        """#5: each chunk whole (id, byte range, bytes done, status, retries,
+        error) and the sample's time, so a client draws the chunks and derives
+        a chunk's speed with no other request; no speed per chunk is sent."""
+        failed = ChunkState(2, 100, 200, 7, "failed", retries=1, error="reset")
+        body = Progress(1, 47, 200, 23.5, 9.0, "downloading", (CHUNK, failed), 31.25)
+        data = wire(EventType.PROGRESS, body, 2)["data"]
+        assert data["sampled_at"] == 31.25
+        assert data["chunks"] == [
+            {
+                "id": 1,
+                "start_byte": 0,
+                "end_byte": 100,
+                "downloaded_bytes": 40,
+                "status": "downloading",
+                "retries": 0,
+                "error": None,
+            },
+            {
+                "id": 2,
+                "start_byte": 100,
+                "end_byte": 200,
+                "downloaded_bytes": 7,
+                "status": "failed",
+                "retries": 1,
+                "error": "reset",
+            },
+        ]
+        assert not any("speed" in chunk for chunk in data["chunks"])
+
+    def test_progress_without_chunks_from_an_older_service_reads(self) -> None:
+        """A ``progress`` with no chunks and no time (as the stream sent before
+        #5) still decodes: no chunk changed, the time is 0."""
+        message = wire(EventType.PROGRESS, Progress(1, 50, 200, 25.0, 0.0, "downloading"), 2)
+        del message["data"]["chunks"], message["data"]["sampled_at"]
+        body = EventDecoder(log=pytest.fail).decode(message).body
+        assert (body.chunks, body.sampled_at) == ((), 0.0)
+
+    def test_chunk_progress_is_retired(self) -> None:
+        """#5: a chunk's change rides in its download's ``progress`` update;
+        the separate ``chunk_progress`` event is gone."""
+        assert "chunk_progress" not in {t.value for t in EventType}
 
 
 class TestDecoder:
@@ -174,10 +219,15 @@ class TestStreamState:
         assert state.downloads[1].progress == 50.0
         assert state.downloads[1].downloaded_bytes == 100
 
+        # A progress update carries only the chunks that changed: the others
+        # are kept, a new one is added in id order.
         chunk = replace(CHUNK, downloaded_bytes=100, status="completed")
-        state.receive(wire(EventType.CHUNK_PROGRESS, ChunkProgress(1, chunk), 3))
         new_chunk = ChunkState(id=2, start_byte=100, end_byte=200)
-        state.receive(wire(EventType.CHUNK_PROGRESS, ChunkProgress(1, new_chunk), 4))
+        body = Progress(1, 100, 200, 50.0, 0.0, "downloading", (new_chunk,), 1.0)
+        state.receive(wire(EventType.PROGRESS, body, 3))
+        assert state.downloads[1].chunks == (CHUNK, new_chunk)
+        body = Progress(1, 100, 200, 50.0, 0.0, "downloading", (chunk,), 1.1)
+        state.receive(wire(EventType.PROGRESS, body, 4))
         assert state.downloads[1].chunks == (chunk, new_chunk)
 
         added = replace(DOWNLOAD, id=2, chunks=())
@@ -419,6 +469,54 @@ class TestProducer:
         assert view.downloaded_bytes == 100
         assert " 50.0%" in dashboard._render_download_row(view)
         assert "##########----------" in dashboard._render_download_row(view)
+
+    def test_the_app_redraws_on_each_progress_update_and_not_between(
+        self, scripted
+    ) -> None:
+        """#5: each progress update the stream brings redraws the app (the
+        dashboard refreshes when the state publishes); with no update, nothing
+        is redrawn: there is no tick. A row looks as before: the chunks an
+        update carries change the stored download, not the row."""
+        client, state, producer = scripted
+        client.on_subscribe = lambda n: client.events.put(
+            wire(EventType.SNAPSHOT, Snapshot((DOWNLOAD,)), 1)
+        )
+        assert producer.connect()
+        redraws: list[float] = []
+        state.subscribe(lambda snapshot: redraws.append(time.monotonic()))
+        redraws.clear()  # subscribing draws the current state once
+        producer.start()
+        dashboard = InteractiveDashboard(app_state=state)
+
+        time.sleep(1.2)  # longer than any tick would wait
+        assert redraws == []
+
+        chunk = replace(CHUNK, downloaded_bytes=100, status="completed")
+        updates = [
+            Progress(1, 100, 200, 50.0, 8.0, "downloading", (chunk,), 1.0),
+            Progress(1, 150, 200, 75.0, 8.0, "downloading", (), 1.1),
+        ]
+        for seq, body in enumerate(updates, start=2):
+            client.events.put(wire(EventType.PROGRESS, body, seq))
+        _wait_for(lambda: state.snapshot.download(1).progress == 75.0)
+        assert len(redraws) == len(updates)
+        view = state.snapshot.download(1)
+        assert [c.downloaded_bytes for c in view.chunks] == [100]
+
+        # The row of the same numbers without chunks, as the stream sent it
+        # before #5.
+        before = AppState()
+        before_producer = ServiceProducer(before, FakeLifecycle(), ScriptedClient())
+        before_producer._stream.receive(
+            wire(EventType.SNAPSHOT, Snapshot((replace(DOWNLOAD, chunks=()),)), 1)
+        )
+        before_producer._stream.receive(
+            wire(EventType.PROGRESS, Progress(1, 150, 200, 75.0, 8.0, "downloading"), 2)
+        )
+        before_producer._publish()
+        old_row = dashboard._render_download_row(before.snapshot.download(1))
+        assert dashboard._render_download_row(view) == old_row
+        assert " 75.0%" in old_row
 
     def test_removing_the_last_download_empties_the_list(self, scripted) -> None:
         """#4: the 2 s poll published only a non-empty list, so the last
