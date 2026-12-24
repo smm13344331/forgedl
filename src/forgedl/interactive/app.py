@@ -13,7 +13,7 @@ single ownership contract:
   ``invalidate()`` call. There is no competing Rich ``Live`` renderer.
 * **Rendering is non-blocking.** The render path only turns the current
   immutable :class:`~forgedl.interactive.app_state.AppSnapshot` into Rich
-  segments; it never touches the network, DB, or telemetry.
+  segments; it never touches the network or the DB.
 
 The architecture (input reliability comes from prompt_toolkit, not hand-rolled
 parsing):
@@ -30,6 +30,7 @@ IPC even for ``LIST_DOWNLOADS``.
 from __future__ import annotations
 
 import concurrent.futures
+import logging
 import sys
 import threading
 from pathlib import Path
@@ -488,8 +489,6 @@ class InteractiveDashboard:
             )
         else:
             parts.append("Service: [red]STOPPED[/]")
-        if conn.telemetry_connected:
-            parts.append("  [black]| telemetry: connected[/]")
         parts.append("")
 
         downloads = snapshot.downloads
@@ -596,6 +595,14 @@ class InteractiveDashboard:
 
         self.state.subscribe(_on_update)
 
+        # The app owns the terminal: its own warnings (a stream event it
+        # skipped) go to its output area, not to stderr under the screen.
+        log_handler = _FeedbackLogHandler(self)
+        package_logger = logging.getLogger("forgedl")
+        package_logger.addHandler(log_handler)
+        propagate = package_logger.propagate
+        package_logger.propagate = False
+
         self._before_run()
         try:
             self.app.run()
@@ -604,16 +611,19 @@ class InteractiveDashboard:
             return 1
         finally:
             self._after_run()
+            package_logger.removeHandler(log_handler)
+            package_logger.propagate = propagate
         self._should_exit.clear()
         return 0
 
     def _before_run(self) -> None:
-        """Hook for subclasses to set up service/telemetry before the app.
+        """Hook for subclasses to set up the service connection before the app.
 
-        The producer ensures the background service is running, connects the IPC
-        and telemetry clients, and starts its consumer/command threads *before*
-        the prompt_toolkit app starts. A failure to connect is surfaced through
-        the connection state the dashboard renders.
+        The producer ensures the background service is running, connects and
+        subscribes to its event stream, and starts its consumer/command threads
+        *before* the prompt_toolkit app starts. A failure to connect is surfaced
+        through the connection state the dashboard renders, and the producer
+        keeps trying to reconnect.
         """
         if self._producer is None:
             return
@@ -626,12 +636,27 @@ class InteractiveDashboard:
         return connected
 
     def _after_run(self) -> None:
-        """Hook for subclasses to tear down service/telemetry after the app."""
+        """Hook for subclasses to tear down the service connection after the app."""
         if self._producer is not None:
             self._producer.stop()
 
     def is_running(self) -> bool:
         return bool(self.app and self.app.is_running)
+
+
+class _FeedbackLogHandler(logging.Handler):
+    """Shows ForgeDL's warnings in the dashboard's output area."""
+
+    def __init__(self, dashboard: InteractiveDashboard) -> None:
+        super().__init__(level=logging.WARNING)
+        self._dashboard = dashboard
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            message = escape(record.getMessage())
+            self._dashboard._emit_feedback(Text(message, style="yellow"))
+        except Exception:  # a warning must never break the app
+            self.handleError(record)
 
 
 def _truncate(text: str, width: int) -> str:
@@ -668,13 +693,11 @@ def run_interactive(
     if producer is None:
         from ..service.client import IPCClient
         from ..service.lifecycle import ServiceLifecycle
-        from ..service.telemetry import TelemetryClient
 
         lifecycle = ServiceLifecycle()
         state = app_state or AppState()
         ipc = ipc_client or IPCClient(lifecycle.get_socket_path())
-        telemetry = TelemetryClient(lifecycle.get_telemetry_socket_path())
-        producer = ServiceProducer(state, lifecycle, ipc, telemetry)
+        producer = ServiceProducer(state, lifecycle, ipc)
     elif app_state is None:
         state = producer._state
     else:

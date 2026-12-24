@@ -315,17 +315,44 @@ The TUI package provides a terminal-based interface for monitoring and managing 
 
 ## 9.2 Service IPC (`src/forgedl/service/`)
 
-The background service listens on two Unix sockets in the runtime directory: the
-IPC socket (`forgedl.sock`: requests, replies and pushed events) and the telemetry
-socket (`forgedl-telemetry.sock`: live progress snapshots for the interactive app).
+The background service listens on one Unix socket in the runtime directory, the
+IPC socket (`forgedl.sock`). It carries requests and their replies, and, to a
+connection that subscribes, the service's event stream.
 
-- **`framing.py`** - the one frame format of both sockets: a 4-byte big-endian
+- **`framing.py`** - the one frame format of the socket: a 4-byte big-endian
   payload length, a 4-byte little-endian message type, then a JSON payload. It
   encodes frames and reads them whole (read-exact with a timeout), for the IPC
-  server and client and the telemetry server and client. A frame cut short is an
-  error that ends the connection, never a reader left out of step.
+  server and client and the event stream. A frame cut short is an error that
+  ends the connection, never a reader left out of step.
 - **`ipc.py`** - the message types (REQUEST=1, RESPONSE=2, EVENT=3), `IPCProtocol`
-  and the asyncio `IPCServer`.
+  and the asyncio `IPCServer`. A connection that has not subscribed is closed
+  after 5 s without a request; a subscribed one stays open while the client
+  keeps it.
+- **`events.py`** - the event stream's typed events, defined once and used by
+  the service's encoder and every client's decoder (the stream's version is
+  `STREAM_VERSION`, one integer raised only by a breaking change). Each event is
+  one EVENT frame: `{"v": 1, "seq": N, "type": ..., "data": ...}`. The types:
+  - `snapshot`: every download with its chunks; the first thing a subscriber
+    gets;
+  - `added`, `paused`, `resumed` (a resume or a retry), `completed`, `error`,
+    `cancelled`, `verified`: the download's whole record after the change;
+  - `progress`: a running download's bytes, `progress` (a percentage), speed
+    and status;
+  - `chunk_progress`: one chunk of a running download;
+  - `removed`: the ids of downloads whose records were deleted (`flush`).
+
+  `EventDecoder` skips what it cannot read (an unknown type, another version, a
+  malformed body) and logs each kind once; it never raises. `StreamState`
+  folds a subscriber's events into its downloads and checks the numbers: a
+  skipped `seq` means an event was lost, so the client stops applying events
+  and subscribes again for a fresh snapshot.
+- **`stream.py`** - `EventStream`, the service's side: a client sends
+  `SUBSCRIBE` and gets a snapshot, then every event the service publishes,
+  numbered per connection. Each subscriber has a bounded queue and its own
+  writer task, so one that does not read holds up no one; when its queue is
+  full an event is dropped but its number is used, and the client sees the gap.
+  Subscribing again on the same connection empties the queue and sends a fresh
+  snapshot first.
 - **`client.py`** - `IPCClient`, the one client of the IPC socket. One reader
   thread reads every frame: a reply goes to the request with its `id`, an event to
   a queue (`read_event`). Requests may come from several threads; when the service
@@ -338,10 +365,18 @@ socket (`forgedl-telemetry.sock`: live progress snapshots for the interactive ap
   `client.py` is also the one place a client opens a Unix socket
   (`open_unix_socket`, and `socket_accepts` for the lifecycle's is-it-running
   check).
-- **`telemetry.py`** - the telemetry collector, server and `TelemetryClient`.
+- **`telemetry.py`** - `TelemetryCollector`, the live numbers of the running
+  downloads from the progress callbacks. It feeds the stream: the service builds
+  its `progress` and `chunk_progress` events from it and lays it over the
+  database's records in a snapshot.
 
 The interactive app (`src/forgedl/interactive/`) is what `forgedl` opens with no
-arguments; the Textual `tui/` package of 9.1 was retired before it.
+arguments; the Textual `tui/` package of 9.1 was retired before it. Its
+`ServiceProducer` holds one subscription: it publishes each change to the app's
+state, asks for a fresh snapshot after a gap, and when the service goes it
+shows the app disconnected and reconnects with a backoff that doubles from
+0.25 s up to 5 s, rebuilding the list from the new snapshot. `download --watch`
+(`cli.WatchProgressHandler`) reads the same stream.
 
 ## 10. Testing Architecture
 
@@ -491,10 +526,11 @@ Service detection uses multiple methods:
 
 Once the service is confirmed running:
 
-1. The TUI client connects via IPC
-2. INITIAL_SYNC event establishes baseline state
+1. The app's client connects via IPC and subscribes to the event stream (9.2)
+2. The stream's snapshot establishes the baseline state
 3. The download list screen displays current downloads
-4. Live updates continue via IPC events
+4. Live updates continue via the stream's events; when the service goes, the app
+   shows it is disconnected and reconnects with a capped backoff
 
 ### 15.4 TUI Exit vs Service Shutdown
 

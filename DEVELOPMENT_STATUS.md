@@ -86,6 +86,36 @@
 - Tests: `tests/test_ipc_client.py` (connect, a request and its reply, pushed
   events, a timeout, a disconnect, the frame code, and the client's users)
 
+### ✅ COMPLETED - One Typed, Versioned Event Stream (#4)
+- The interactive app read the service three ways at once: events pushed on
+  the IPC socket, a telemetry snapshot every second on a second socket
+  (`forgedl-telemetry.sock`), and a `LIST_DOWNLOADS` request every 2 s. It now
+  reads one stream on the IPC socket: on `SUBSCRIBE`, a snapshot of every
+  download with its chunks, then one typed event per change (`added`,
+  `progress`, `paused`, `resumed`, `completed`, `error`, `cancelled`,
+  `verified`, `removed`, `chunk_progress`), each with the stream's version and
+  a sequence number
+- The event types are defined once (`forgedl.service.events`) and used by the
+  service's encoder and the clients' decoder; an unknown type or another
+  version is logged once and skipped (in the app, the warning shows in its
+  output area)
+- The telemetry socket (`TelemetryServer`, `TelemetryClient`) and the 2 s poll
+  are gone; `TelemetryCollector` feeds the stream. The connect-time
+  `INITIAL_SYNC`, the lifecycle queue, the reconciliation log and the
+  per-writer versions it needed are gone too
+- Fixed in the app: pushed progress now moves the bar (the service sent
+  `percentage` and the app read `progress`); the list empties when its last
+  download is removed or flushed (the poll published only a non-empty list);
+  the app shows `DISCONNECTED` when the service goes and reconnects with a
+  capped backoff, rebuilding from the new snapshot; a gap in the sequence
+  numbers asks for a fresh snapshot
+- `download --watch` reads the same stream
+- Tests: `tests/test_event_stream.py` (the event types, the decoder, the
+  stream's state and gaps, the service's subscribers and queues, the app's
+  producer), `tests/test_telemetry_e2e.py` (the stream end to end on a real
+  transfer, `--watch`, and the app across a service restart) and a PTY test of
+  the dashboard across a service restart
+
 ### ⚠️ PENDING - Verification
 - Chunk verification methods implemented
 - State transition infrastructure available

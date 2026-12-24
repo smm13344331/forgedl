@@ -1,27 +1,52 @@
-"""End-to-end live telemetry integration tests for the full pipeline.
+"""End-to-end tests of the service's event stream, the live telemetry path.
 
-These tests stand up an *isolated* DownloadService + IPC server pointed at a
-temp DB, submit a download through the real IPC contract, and verify that live
-progress, chunk telemetry, and lifecycle events flow all the way to the client
-while a real transfer is in flight.
+Most tests stand up an *isolated* DownloadService + IPC server pointed at a
+temp DB, submit a download through the real IPC contract, subscribe to the
+stream and check that the snapshot, live progress, chunk progress and
+lifecycle events reach the client while a real transfer is in flight. Every
+message is read with the decoder the app and the CLI use.
+
+The last test runs the service as its own process, so it can be stopped and
+started again under the app's producer.
 """
 import asyncio
+import io
 import json
+import shutil
 import socket
 import struct
+import tempfile
 import time
+from pathlib import Path
 
 import pytest
 from aiohttp import web
+from rich.console import Console
 
+from forgedl.cli import WatchProgressHandler, get_database_path
+from forgedl.database import DownloadDatabase
+from forgedl.interactive.app_state import AppState
+from forgedl.interactive.producer import CONNECTION_LOST, ServiceProducer
+from forgedl.models import Download, DownloadStatus
+from forgedl.service.client import IPCClient
 from forgedl.service.download_handler import DownloadService
-from forgedl.service.ipc import IPCServer
+from forgedl.service.events import (
+    STREAM_VERSION,
+    SUBSCRIBE,
+    EventDecoder,
+    EventType,
+    Outcome,
+    StreamState,
+)
+from forgedl.service.ipc import IPC_TYPE_EVENT, IPC_TYPE_REQUEST, IPCServer
 from forgedl.service.lifecycle import ServiceLifecycle
+
+FILE_SIZE = 6 * 1024 * 1024
 
 
 @pytest.fixture
 async def slow_stream_server():
-    payload = bytes((j) % 251 for j in range(6 * 1024 * 1024))
+    payload = bytes((j) % 251 for j in range(FILE_SIZE))
 
     async def handler(request):
         cl = len(payload)
@@ -90,19 +115,16 @@ async def isolated_service(tmp_path):
     assert lifecycle.acquire_singleton_lock()
     svc = DownloadService(lifecycle, runtime)
     await svc.initialize()
-    shutdown = asyncio.Event()
-    ipc = IPCServer(lifecycle.get_socket_path(), lambda: svc)
-    svc.set_ipc_server(ipc)
-    ipc.set_state_provider(svc.get_snapshot)
+    ipc = IPCServer(lifecycle.get_socket_path(), lambda: svc, stream=svc.stream)
     await ipc.start()
     asyncio.ensure_future(ipc.run())
     await asyncio.sleep(0.3)  # let server settle
     yield lifecycle
-    shutdown.set()
     try:
         await svc.shutdown()
     except Exception:
         pass
+    ipc.stop()
     lifecycle.release_singleton_lock()
 
 
@@ -111,9 +133,7 @@ SOCKET_TIMEOUT = 10.0
 
 
 def _read_reply(sock, expected_id):
-    """Read IPC frames from ``sock`` until the response for ``expected_id``
-    arrives, discarding any ``INITIAL_SYNC`` event the server pushes on
-    connect (which is delivered before the request reply).
+    """Read IPC frames from ``sock`` until the response for ``expected_id``.
 
     The caller sets a timeout on ``sock``, so a silent server raises
     ``TimeoutError`` instead of blocking forever.
@@ -149,7 +169,7 @@ def _request_sync(socket_path, request_id, method, params):
         sock.connect(str(socket_path))
         sock.sendall(
             struct.pack(">I", len(payload))
-            + struct.pack("<I", 1)  # IPC_TYPE_REQUEST
+            + struct.pack("<I", IPC_TYPE_REQUEST)
             + payload
         )
         response = _read_reply(sock, request_id)
@@ -169,113 +189,260 @@ async def _request(lifecycle, request_id, method, params):
     )
 
 
-async def _add_download(lifecycle, url, out_dir):
+async def _add_download(lifecycle, url, out_dir, name="f.bin"):
     """Send ADD_DOWNLOAD and return the download_id."""
     response = await _request(
         lifecycle,
         "s",
         "ADD_DOWNLOAD",
-        {"url": url, "output_path": str(out_dir / "f.bin")},
+        {"url": url, "output_path": str(out_dir / name)},
     )
     return response["result"]["download_id"]
 
 
-async def _read_one_event(reader, timeout=1.0):
-    try:
-        header = await asyncio.wait_for(reader.readexactly(8), timeout=timeout)
-    except (asyncio.IncompleteReadError, asyncio.TimeoutError):
-        return None
-    length = struct.unpack(">I", header[:4])[0]
-    mtype = struct.unpack("<I", header[4:8])[0]
-    payload = (
-        await asyncio.wait_for(reader.readexactly(length), timeout=SOCKET_TIMEOUT)
-        if length
-        else b"{}"
-    )
-    return mtype, json.loads(payload)
+class Subscriber:
+    """A raw subscriber on the IPC socket: it sends SUBSCRIBE and reads the
+    stream's messages, as the app does, without the app."""
+
+    def __init__(self, reader, writer):
+        self.reader = reader
+        self.writer = writer
+        self.messages: list[dict] = []
+
+    @classmethod
+    async def open(cls, lifecycle) -> "Subscriber":
+        reader, writer = await asyncio.open_unix_connection(
+            str(lifecycle.get_socket_path())
+        )
+        subscriber = cls(reader, writer)
+        await subscriber.subscribe()
+        return subscriber
+
+    async def subscribe(self) -> None:
+        payload = json.dumps(
+            {"id": "sub", "method": SUBSCRIBE, "params": {"version": STREAM_VERSION}}
+        ).encode()
+        self.writer.write(
+            struct.pack(">I", len(payload)) + struct.pack("<I", IPC_TYPE_REQUEST) + payload
+        )
+        await self.writer.drain()
+
+    async def next(self, timeout=1.0) -> dict | None:
+        """The next stream message (replies are skipped), or None."""
+        while True:
+            try:
+                header = await asyncio.wait_for(self.reader.readexactly(8), timeout)
+            except (asyncio.IncompleteReadError, asyncio.TimeoutError):
+                return None
+            length = struct.unpack(">I", header[:4])[0]
+            mtype = struct.unpack("<I", header[4:8])[0]
+            payload = (
+                await asyncio.wait_for(self.reader.readexactly(length), SOCKET_TIMEOUT)
+                if length
+                else b"{}"
+            )
+            if mtype == IPC_TYPE_EVENT:
+                message = json.loads(payload)
+                self.messages.append(message)
+                return message
+
+    async def until(self, predicate, timeout=40.0) -> dict:
+        """Read until a message satisfies ``predicate``; return it."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            message = await self.next(timeout=1.0)
+            if message is not None and predicate(message):
+                return message
+        raise AssertionError(
+            f"no such message in {timeout} s; saw {[m.get('type') for m in self.messages]}"
+        )
+
+    async def close(self) -> None:
+        self.writer.close()
+        try:
+            await self.writer.wait_closed()
+        except Exception:
+            pass
 
 
-async def test_cli_watch_flows(isolated_service, slow_stream_server, tmp_path):
-    """Test that progress events flow to a client connected via raw socket."""
+def _of(download_id, *types):
+    names = {t.value for t in types}
+
+    def match(message):
+        if message.get("type") not in names:
+            return False
+        data = message["data"]
+        found = data.get("download_id", data.get("download", {}).get("id"))
+        return found == download_id
+
+    return match
+
+
+async def test_progress_flows_to_a_subscriber(isolated_service, slow_stream_server, tmp_path):
+    """Typed progress events carry the moving bytes and percentage, then
+    ``completed``; every message has the version and the next number."""
     lifecycle = isolated_service
+    sub = await Subscriber.open(lifecycle)
+    first = await sub.next(timeout=5.0)
+    assert first["type"] == EventType.SNAPSHOT.value
+
     dl_id = await _add_download(lifecycle, f"{slow_stream_server}/f.bin", tmp_path)
+    await sub.until(_of(dl_id, EventType.COMPLETED))
+    await sub.close()
 
-    reader, writer = await asyncio.open_unix_connection(str(lifecycle.get_socket_path()))
-    await _read_one_event(reader, timeout=1.0)  # INITIAL_SYNC
+    decoder = EventDecoder(log=pytest.fail)
+    events = [decoder.decode(m) for m in sub.messages]
+    assert all(e is not None for e in events)
+    assert {m["v"] for m in sub.messages} == {STREAM_VERSION}
+    seqs = [e.seq for e in events]
+    assert seqs == list(range(seqs[0], seqs[0] + len(seqs)))
 
-    seen_bytes = []
-    status = None
-    deadline = time.monotonic() + 40
-    while time.monotonic() < deadline:
-        ev = await _read_one_event(reader, timeout=1.0)
-        if ev is None:
-            continue
-        mtype, msg = ev
-        if mtype != 3:
-            continue
-        if (msg.get("event") == "DOWNLOAD_PROGRESS"
-                and msg["data"].get("download_id") == dl_id):
-            d = msg["data"]
-            seen_bytes.append(d["downloaded_bytes"])
-            status = d["status"]
-            # Stop once the whole file is in: the last progress event need not
-            # carry status "completed" (the service signals DOWNLOAD_COMPLETE).
-            if status == "completed" or seen_bytes[-1] == 6 * 1024 * 1024:
-                break
+    types = [e.type for e in events]
+    assert EventType.ADDED in types
+    progress = [
+        e.body for e in events
+        if e.type is EventType.PROGRESS and e.body.download_id == dl_id
+    ]
+    assert len(progress) >= 2, f"too few progress events: {len(progress)}"
+    shown = [p.progress for p in progress]
+    assert any(b > a for a, b in zip(shown, shown[1:], strict=False)), shown[:10]
+    assert progress[-1].downloaded_bytes == FILE_SIZE
+    assert progress[-1].progress == 100.0
 
-    writer.close()
-    try:
-        await writer.wait_closed()
-    except Exception:
-        pass
-
-    increases = sum(
-        1 for a, b in zip(seen_bytes, seen_bytes[1:], strict=False) if b > a
-    )
-    assert len(seen_bytes) >= 2, f"too few progress events: {len(seen_bytes)}"
-    assert increases >= 1, f"bytes never increased: {seen_bytes[:10]}"
-    assert seen_bytes[-1] == 6 * 1024 * 1024, f"final bytes {seen_bytes[-1]} != 6MiB"
+    state = StreamState(decoder)
+    for message in sub.messages:
+        assert state.receive(message) is Outcome.APPLIED
+    assert state.downloads[dl_id].status == "completed"
+    assert state.downloads[dl_id].downloaded_bytes == FILE_SIZE
 
 
-async def test_chunk_events_flows(isolated_service, slow_stream_server, tmp_path):
-    """Test that chunk-level events are delivered."""
+async def test_chunk_events_flow(isolated_service, slow_stream_server, tmp_path):
+    """Chunk-level events are delivered, and fold into the download's chunks."""
     lifecycle = isolated_service
+    sub = await Subscriber.open(lifecycle)
     dl_id = await _add_download(lifecycle, f"{slow_stream_server}/g.bin", tmp_path)
+    await sub.until(_of(dl_id, EventType.COMPLETED, EventType.ERROR))
+    await sub.close()
 
-    # Use async socket to connect and read events
-    reader, writer = await asyncio.open_unix_connection(str(lifecycle.get_socket_path()))
-    
-    # Read INITIAL_SYNC
-    await _read_one_event(reader, timeout=2.0)
+    chunk_events = [
+        m for m in sub.messages
+        if m["type"] == EventType.CHUNK_PROGRESS.value and m["data"]["download_id"] == dl_id
+    ]
+    assert chunk_events, "expected chunk events"
+    state = StreamState(EventDecoder(log=pytest.fail))
+    for message in sub.messages:
+        state.receive(message)
+    chunks = state.downloads[dl_id].chunks
+    assert len(chunks) > 1
+    assert sum(c.end_byte - c.start_byte for c in chunks) == FILE_SIZE
 
-    chunk_events = []
-    progress_events = []
-    start_time = time.monotonic()
 
-    while time.monotonic() - start_time < 30:
-        ev = await _read_one_event(reader, timeout=2.0)
-        if ev is None:
-            continue
-        mtype, msg = ev
-        if mtype != 3:  # IPC_TYPE_EVENT
-            continue
+async def test_snapshot_holds_every_download_with_its_chunks(
+    isolated_service, slow_stream_server, tmp_path
+):
+    """A subscriber that joins mid-download gets the running download in its
+    snapshot, with its chunks and its live bytes."""
+    lifecycle = isolated_service
+    first = await Subscriber.open(lifecycle)
+    done_id = await _add_download(lifecycle, f"{slow_stream_server}/a.bin", tmp_path, "a.bin")
+    await first.until(_of(done_id, EventType.COMPLETED))
+    running_id = await _add_download(lifecycle, f"{slow_stream_server}/b.bin", tmp_path, "b.bin")
+    await first.until(
+        lambda m: m["type"] == "progress"
+        and m["data"]["download_id"] == running_id
+        and m["data"]["downloaded_bytes"] > 0
+    )
+    await first.close()
 
-        if msg.get("event") == "DOWNLOAD_PROGRESS":
-            progress_events.append(msg)
-        elif msg.get("event") == "CHUNK_PROGRESS":
-            if msg.get("data", {}).get("download_id") == dl_id:
-                chunk_events.append(msg["data"])
-        elif msg.get("event") in ("DOWNLOAD_COMPLETE", "DOWNLOAD_ERROR"):
-            break
+    late = await Subscriber.open(lifecycle)
+    snapshot = await late.next(timeout=5.0)
+    await late.close()
+    event = EventDecoder(log=pytest.fail).decode(snapshot)
+    assert event.type is EventType.SNAPSHOT
+    by_id = {d.id: d for d in event.body.downloads}
+    assert set(by_id) == {done_id, running_id}
+    assert by_id[done_id].status == "completed"
+    assert by_id[done_id].chunks
+    running = by_id[running_id]
+    assert running.downloaded_bytes > 0
+    assert running.chunks
+    assert sum(c.end_byte - c.start_byte for c in running.chunks) == FILE_SIZE
 
-    writer.close()
-    try:
-        await writer.wait_closed()
-    except Exception:
-        pass
 
-    assert progress_events, f"no progress events received (got {len(progress_events)} events)"
-    assert chunk_events, f"expected chunk events, got {len(chunk_events)}"
+async def test_removing_the_last_download_empties_the_list(
+    isolated_service, slow_stream_server, tmp_path
+):
+    """Deleting the last record (as ``flush`` does) sends ``removed``, and the
+    subscriber's list is empty."""
+    lifecycle = isolated_service
+    sub = await Subscriber.open(lifecycle)
+    dl_id = await _add_download(lifecycle, f"{slow_stream_server}/r.bin", tmp_path)
+    await sub.until(_of(dl_id, EventType.COMPLETED))
+
+    response = await _request(lifecycle, "d", "DELETE_HISTORY", {"download_ids": [dl_id]})
+    assert response["result"] == {"deleted": 1}
+    removed = await sub.until(lambda m: m["type"] == EventType.REMOVED.value)
+    assert removed["data"] == {"download_ids": [dl_id]}
+    await sub.close()
+
+    state = StreamState(EventDecoder(log=pytest.fail))
+    for message in sub.messages:
+        state.receive(message)
+    assert state.downloads == {}
+
+
+async def test_subscribing_again_sends_a_fresh_snapshot(isolated_service, tmp_path):
+    """What a client does after a gap: SUBSCRIBE again on the same connection;
+    the snapshot comes first, numbered after what was sent before."""
+    lifecycle = isolated_service
+    sub = await Subscriber.open(lifecycle)
+    first = await sub.next(timeout=5.0)
+    await sub.subscribe()
+    second = await sub.next(timeout=5.0)
+    await sub.close()
+    assert first["type"] == second["type"] == EventType.SNAPSHOT.value
+    assert second["seq"] > first["seq"]
+
+
+async def test_watch_reports_progress_and_completion(
+    isolated_service, slow_stream_server, tmp_path
+):
+    """``download --watch`` reads the stream: its bar moves, then completes."""
+    lifecycle = isolated_service
+    dl_id = await _add_download(lifecycle, f"{slow_stream_server}/w.bin", tmp_path)
+    handler = WatchProgressHandler(Console(file=io.StringIO()), lifecycle.get_socket_path())
+    handler.EVENT_WAIT = 0.2
+    seen: list[int] = []
+    handle = handler.handle_message
+
+    def handle_and_record(message, download_ids):
+        handle(message, download_ids)
+        info = handler.download_info.get(dl_id)
+        if info is not None:
+            seen.append(info["downloaded_bytes"])
+
+    handler.handle_message = handle_and_record
+
+    def watch() -> None:
+        # The handler reads with blocking calls, as the CLI's own loop does;
+        # this thread keeps them off the loop the service runs on.
+        assert handler.connect()
+        handler.start()
+        try:
+            deadline = time.monotonic() + 40
+            while dl_id not in handler.completed_downloads and time.monotonic() < deadline:
+                asyncio.run(handler.read_events({dl_id}))
+        finally:
+            handler.stop()
+
+    await asyncio.to_thread(watch)
+
+    assert dl_id in handler.completed_downloads
+    assert dl_id not in handler.error_downloads
+    assert handler.download_info[dl_id]["downloaded_bytes"] == FILE_SIZE
+    assert len(set(seen)) >= 2, f"the bar never moved: {seen[:10]}"
+    task = handler.progress.tasks[0]
+    assert task.completed == task.total == FILE_SIZE
 
 
 async def test_list_downloads_request(isolated_service):
@@ -305,3 +472,102 @@ async def test_get_download_request(isolated_service, slow_stream_server, tmp_pa
     assert "download" in response["result"]
     dl = response["result"]["download"]
     assert dl["id"] == dl_id
+
+
+# ---------------------------------------------------------------------------
+# Reconnect: the service as its own process, stopped and started again
+# ---------------------------------------------------------------------------
+@pytest.fixture
+def short_runtime_dir(monkeypatch):
+    """A short runtime folder for the service's socket (a socket path is
+    limited to about 108 bytes), which the service process inherits."""
+    path = Path(tempfile.mkdtemp(prefix="fdl-"))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(path))
+    yield path
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def _add_record(download_id: int) -> None:
+    """Write a finished download's record straight into the service's database."""
+    database = DownloadDatabase(get_database_path())
+    database.connect()
+    try:
+        database.add_download(
+            Download(
+                id=download_id,
+                url=f"http://127.0.0.1:9/{download_id}.bin",
+                output_path=get_database_path().parent / f"{download_id}.bin",
+                status=DownloadStatus.FAILED,
+                error="test record",
+            )
+        )
+    finally:
+        database.close()
+
+
+def _wait_for(predicate, timeout=15.0, what="condition") -> None:
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() > deadline:
+            raise AssertionError(f"timed out waiting for {what}")
+        time.sleep(0.05)
+
+
+def _start(lifecycle: ServiceLifecycle) -> None:
+    ok, error = lifecycle.start_detached_service()
+    assert ok, error
+    _wait_for(lifecycle.is_service_running, what="the service to listen")
+
+
+def _stop(lifecycle: ServiceLifecycle) -> None:
+    assert lifecycle.send_shutdown(timeout=5.0)
+    _wait_for(lambda: not lifecycle.is_service_running(), what="the service to stop")
+
+
+def test_app_reconnects_when_the_service_restarts(short_runtime_dir) -> None:
+    """The service stops: the app shows it is disconnected. It starts again:
+    the app reconnects, subscribes again and rebuilds its list from the new
+    snapshot (which holds a record written while the service was down)."""
+    lifecycle = ServiceLifecycle(str(short_runtime_dir))
+    _add_record(1)
+    _start(lifecycle)
+    state = AppState()
+    producer = ServiceProducer(
+        state,
+        lifecycle,
+        IPCClient(lifecycle.get_socket_path()),
+        reconnect_first=0.1,
+        reconnect_cap=0.5,
+    )
+    try:
+        assert producer.connect()
+        producer.start()
+        assert state.snapshot.connection.service_connected
+        assert [d.id for d in state.snapshot.downloads] == [1]
+
+        _stop(lifecycle)
+        _wait_for(
+            lambda: not state.snapshot.connection.service_connected,
+            what="the app to show it is disconnected",
+        )
+        assert state.snapshot.connection.last_error == CONNECTION_LOST
+
+        _add_record(2)
+        time.sleep(0.6)  # a few reconnect attempts fail while the service is down
+        assert not state.snapshot.connection.service_connected
+        _start(lifecycle)
+
+        _wait_for(
+            lambda: state.snapshot.connection.service_connected,
+            what="the app to reconnect",
+        )
+        _wait_for(
+            lambda: [d.id for d in state.snapshot.downloads] == [1, 2],
+            what="the list to come back from the new snapshot",
+        )
+    finally:
+        producer.stop()
+        try:
+            lifecycle.send_shutdown(timeout=5.0)
+        except Exception:
+            pass
