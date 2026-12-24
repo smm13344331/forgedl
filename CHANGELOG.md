@@ -34,6 +34,10 @@ is made.
 - The service sends a download's progress as it happens, up to 10 times a second
   (`progress_interval_ms`), with the chunks that changed (#5).
 - The dashboard runs its service I/O on asyncio instead of threads (#7).
+- `ARCHITECTURE.md` describes the code as it is, with what is not built under
+  Planned; `DEVELOPMENT_STATUS.md` says what works, what is known to be broken and
+  how many tests there are; `README.md` and `COMMANDS.md` document every command and
+  option `forgedl --help` shows (#11).
 
 ### Removed
 
