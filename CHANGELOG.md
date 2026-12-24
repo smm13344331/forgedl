@@ -65,5 +65,7 @@ is made.
   in a URL or a file name is kept (#17).
 - A download paused with its chunk files under the home folder moves them to the
   current chunk folder on resume and leaves none behind (#43).
+- The CLI prints a file name or another value that ends in a backslash with one
+  backslash, not two: `-o back\` showed `back\\` (#44).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

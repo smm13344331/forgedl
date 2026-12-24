@@ -1339,6 +1339,123 @@ class TestPrintedAsWritten:
         assert result.output.strip() == printed
 
 
+# A file name ending in a backslash (#44).
+BACKSLASH_FILE = "back\\"
+BACKSLASH_URL = "https://example.com/back.bin"
+
+
+class TestTrailingBackslash:
+    r"""#44: a value ending in a backslash prints with one. rich.markup.escape
+    doubles it for a tag that might follow, and with none after it Rich
+    printed both: '-o back\' showed 'back\\'."""
+
+    @pytest.fixture
+    def plain(self, monkeypatch: pytest.MonkeyPatch) -> Console:
+        """A plain console wide enough that no line wraps."""
+        console = Console(width=200, force_terminal=False, color_system=None)
+        monkeypatch.setattr(cli, "console", console)
+        return console
+
+    @pytest.fixture
+    def service(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A running service holding one download to ``back\\``."""
+        import forgedl.service.lifecycle as lifecycle_module
+
+        record = {
+            "id": 1,
+            "url": BACKSLASH_URL,
+            "output_path": BACKSLASH_FILE,
+            "status": "downloading",
+            "downloaded_bytes": 10,
+            "total_bytes": 100,
+            "error": None,
+            "created_at": 1798135529,
+            "updated_at": 1798135589,
+        }
+
+        def send(method: str, params: dict):
+            if method == "ADD_DOWNLOAD":
+                return True, {"download_id": 1, "status": "pending"}, None
+            if method == "LIST_DOWNLOADS":
+                return True, {"downloads": [record]}, None
+            if method == "GET_DOWNLOAD":
+                return True, {"download": record}, None
+            return False, None, "Unexpected method"
+
+        class MockLifecycle:
+            def is_service_running(self):
+                return True
+
+        monkeypatch.setattr(api, "send_ipc_request", send)
+        monkeypatch.setattr(lifecycle_module, "ServiceLifecycle", lambda: MockLifecycle())
+
+    @pytest.mark.parametrize(
+        "value", ["back\\", "back\\\\", "\\", "x[hd]\\", "a\\[b]", "[hd] clip.mp4"]
+    )
+    def test_escape_prints_as_written(self, plain: Console, value: str) -> None:
+        """At the end of its markup, before plain text, and in a style left
+        open to the end, as the CLI puts a value."""
+        escaped = cli._escape(value)
+        with plain.capture() as printed:
+            plain.print(f"[bold]Destination:[/] {escaped}")
+            plain.print(f"[red]{escaped}: refused")
+            plain.print(f"ID 1: [red]FAILED: {escaped}")
+
+        assert printed.get().splitlines() == [
+            f"Destination: {value}",
+            f"{value}: refused",
+            f"ID 1: FAILED: {value}",
+        ]
+
+    def test_the_submitted_line_shows_one_backslash(self, plain, service) -> None:
+        result = CliRunner().invoke(cli.app, ["download", BACKSLASH_URL, "-o", "back\\"])
+
+        assert result.exit_code == 0, result.output
+        submitted = next(
+            line for line in result.output.splitlines() if line.startswith("Submitted ")
+        )
+        assert submitted == f"Submitted  ID 1: {BACKSLASH_URL}  →  back\\"
+
+    def test_info_shows_one_backslash(self, plain, service) -> None:
+        result = CliRunner().invoke(cli.app, ["info", "1"])
+
+        assert result.exit_code == 0, result.output
+        assert "Destination: back\\" in result.output.splitlines()
+
+    def test_list_shows_one_backslash(self, plain, service) -> None:
+        result = CliRunner().invoke(cli.app, ["list"])
+
+        assert result.exit_code == 0, result.output
+        row = next(line for line in result.output.splitlines() if "downloading" in line)
+        assert row.rstrip(" │").endswith(" back\\")
+
+    def test_watch_bars_show_one_backslash(self) -> None:
+        """A bar's file name, and a failed bar's error."""
+        from forgedl.cli import WatchProgressHandler
+        from forgedl.service.events import (
+            DownloadChanged,
+            DownloadState,
+            EventType,
+            Snapshot,
+            StreamEvent,
+        )
+
+        running = DownloadState(1, BACKSLASH_URL, "/d/back\\", "downloading",
+                                total_bytes=100)
+        failed = DownloadState(2, BACKSLASH_URL, "/d/b.bin", "failed",
+                               error="cannot write C:\\")
+        handler = WatchProgressHandler(Console(quiet=True), Path("/tmp/test.socket"))
+        for message in (
+            StreamEvent(EventType.SNAPSHOT, 1, Snapshot((running,))).to_wire(),
+            StreamEvent(EventType.ERROR, 2, DownloadChanged(failed)).to_wire(),
+        ):
+            handler.handle_message(message, None)
+
+        description = handler.progress.columns[0]
+        shown = [description.render(task).plain for task in handler.progress.tasks]
+        assert shown == ["ID 1: back\\", "ID 2: FAILED: cannot write C:\\"]
+
+
 class TestVersion:
     """#18: ``forgedl --version`` and ``service status`` print the installed
     package's version, whose one source is pyproject.toml."""
