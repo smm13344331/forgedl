@@ -606,7 +606,11 @@ extension (browser/extension/)  --native messaging (stdin/stdout)-->  helper
   allows only the extension's id (`forgedl.browser.GECKO_ID`, and `CHROME_ID`,
   which the manifest's `key` fixes). No network port is opened. The command then
   opens the extension: the signed file in Firefox (from the wheel, the data
-  folder, or the release's assets), the extensions page in the Chrome family.
+  folder, or the release's assets), the extensions page in the Chrome family. A
+  Chrome-family browser whose program runs a snap (`install.snap_program`:
+  snapd's launcher, or a script that starts `/snap/bin/...`) reads manifests
+  only in its own folder and runs the helper confined, so it is not registered,
+  and the command says why. A Flatpak browser is not found.
 - **The site request** (`forgedl.site_request.SiteRequest`): the site's cookies,
   the referring page and the user agent of one download. `ADD_DOWNLOAD`,
   `RESUME_DOWNLOAD` and `RETRY_DOWNLOAD` take it as `site`; a malformed one is

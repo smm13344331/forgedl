@@ -158,6 +158,13 @@ of them):
 `--no-open` only registers the helper. Firefox's install prompt says the extension can read
 your data on all websites: it needs that to read a site's cookies (see below).
 
+**Snap and Flatpak browsers.** A Chrome-family browser installed as a snap, such as
+Ubuntu's Chromium, runs no helper from outside its snap, so it cannot use the extension:
+`forgedl browser install` does not register the helper with it and says so. Install that
+browser from its maker's package (a `.deb` or `.rpm`), or use Firefox, whose snap starts
+the helper through the desktop's portal. A browser installed as a Flatpak keeps the helper
+out of its sandbox too, and the command does not look for one.
+
 New versions of the extension come with forgedl's own updates. After an update, run
 `forgedl browser install` again; in the Chrome family it is enough to click the
 extension's reload button on the extensions page, or to restart the browser. The popup

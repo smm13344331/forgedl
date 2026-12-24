@@ -6,7 +6,8 @@ installed browser, and the extension opened in it (#22).
   that may start it (Firefox: the add-on's id; the Chrome family: the
   extension's origin). The program is a small script in ForgeDL's data folder
   that runs :mod:`forgedl.browser.host` with this forgedl's Python. No network
-  port is opened.
+  port is opened. A Chrome-family browser installed as a snap cannot start it
+  (:func:`snap_program`), so it is not registered there.
 - **Firefox** installs the extension signed by Mozilla (unlisted on
   addons.mozilla.org): the command opens the signed file of this forgedl's
   version in Firefox, which asks the user to Add it. The file comes in a wheel
@@ -115,6 +116,37 @@ def find_program(browser: Browser) -> str | None:
         if found:
             return found
     return None
+
+
+def runs_snap(program: str) -> bool:
+    """Whether ``program`` runs a snap: snapd's launcher, to which each command
+    in /snap/bin links, or a script that starts one, as Ubuntu's
+    ``chromium-browser`` does."""
+    if Path(program).resolve().name == "snap":
+        return True
+    try:
+        with open(program, "rb") as file:
+            head = file.read(4096)
+    except OSError:
+        return False
+    return head.startswith(b"#!") and b"/snap/bin/" in head
+
+
+def snap_program(browser: Browser) -> str | None:
+    """The browser's program on PATH when it is a snap of the Chrome family,
+    which cannot start ForgeDL's helper; else None.
+
+    Such a snap (Ubuntu's Chromium is one) reads native messaging manifests
+    only in its own folder under ``~/snap`` and runs the helper inside its
+    confinement, out of reach of this forgedl's Python. Firefox's snap starts
+    a helper outside it, through the desktop's portal, so it is not one.
+    """
+    if browser.family == FIREFOX:
+        return None
+    program = find_program(browser)
+    if program is None or not runs_snap(program):
+        return None
+    return program
 
 
 def installed(places: Places) -> list[Browser]:

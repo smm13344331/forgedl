@@ -1506,6 +1506,19 @@ def browser_install(
         )
         raise typer.Exit(code=1)
 
+    snaps = [(b, p) for b in chosen if (p := setup.snap_program(b)) is not None]
+    for browser, program in snaps:
+        _say(
+            f"{browser.name} is a snap ({program}), which runs no helper from "
+            "outside its snap, so ForgeDL's helper was not registered with it. "
+            f"{browser.name} from another package, or Firefox, can take it."
+        )
+    skipped = {b for b, _ in snaps}
+    chosen = [b for b in chosen if b not in skipped]
+    if not chosen:
+        console.print("[red]Error:[/] No browser here can start ForgeDL's helper.")
+        raise typer.Exit(code=1)
+
     for browser, manifest in setup.register(places, chosen):
         _say(f"Registered ForgeDL's helper with {browser.name}: {manifest}")
     if no_open:

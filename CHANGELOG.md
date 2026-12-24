@@ -84,5 +84,9 @@ is made.
   when ForgeDL holds more than one message to the browser can carry (1 MiB, some
   3,500 downloads), and says how many older ones it leaves out; it stayed empty, with
   no error (#61).
+- `forgedl browser install` no longer says it registered the helper with a
+  Chrome-family browser installed as a snap, such as Ubuntu's Chromium, which reads
+  no manifest outside its snap and cannot start the helper: it says so instead, and
+  README names the snap and Flatpak limit (#61).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD
