@@ -42,7 +42,7 @@ forgedl retry --all --yes
 
 ### `forgedl pause <ID> [--all]`
 
-Pause an active download.
+Pause a download that is pending or downloading.
 
 - `--all, -a`: Pause all actively downloading downloads
 - `--yes, -y`: Skip confirmation prompt (for bulk operations)
@@ -74,11 +74,31 @@ forgedl resume --all --yes
 
 ### `forgedl cancel <ID>`
 
-Cancel a download.
+Cancel a download that is pending, downloading or paused.
 
 ```bash
 forgedl cancel 123
 ```
+
+### Which state each command accepts
+
+| Command | Accepts a download that is | Puts it in |
+|---------|----------------------------|------------|
+| `pause` | pending, downloading | paused |
+| `resume` | paused | downloading |
+| `cancel` | pending, downloading, paused | cancelled |
+| `retry` | failed, cancelled | pending |
+
+A command given a download in another state is refused and changes nothing:
+the command prints the service's error, naming the state, and exits 1.
+
+```
+$ forgedl pause 2
+Error: Cannot pause download 2 in completed state
+```
+
+An ID with no download is refused the same way (`Download 2 not found`). The
+interactive app shows the same error.
 
 ## Verification Commands
 

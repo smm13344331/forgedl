@@ -26,7 +26,13 @@ from typing import TypeVar
 from ..config import ConfigManager
 from ..database import DownloadDatabase
 from ..downloader import DownloadManager, unexpected_failure
-from ..models import Download, DownloadConfig, DownloadStatus
+from ..models import (
+    DOWNLOAD_COMMANDS,
+    Download,
+    DownloadCommand,
+    DownloadConfig,
+    DownloadStatus,
+)
 from ..progress import ChunkProgress, DownloadProgress, ProgressCallbacks
 from ..utils import filename_from_url, get_database_path, get_next_download_id
 from .coalescer import ProgressCoalescer
@@ -566,46 +572,59 @@ class DownloadService:
             "status": download.status.value,
         }
 
-    def pause_download(self, params: dict) -> dict:
-        """Handle PAUSE_DOWNLOAD request."""
+    def _commanded(
+        self, command: DownloadCommand, params: dict
+    ) -> tuple[Download | None, dict | None]:
+        """The download ``params`` name for ``command``, or the reply refusing it.
+
+        The reply is an error: 400 without a ``download_id``, 500 without a
+        database, 404 for an id with no download, and 400 naming the state
+        when :data:`~forgedl.models.DOWNLOAD_COMMANDS` does not allow the
+        command in the download's state. A refused command has changed
+        nothing: not the record, not its task (#15).
+        """
         download_id = params.get("download_id")
         if download_id is None:
-            return {"error": {"code": 400, "message": "Missing download_id"}}
+            return None, {"error": {"code": 400, "message": "Missing download_id"}}
 
-        if download_id in self.download_tasks:
-            task = self.download_tasks[download_id]
+        if not self.database:
+            return None, {"error": {"code": 500, "message": "Database not initialized"}}
+
+        download = self.database.get_download(download_id)
+        if download is None:
+            return None, {
+                "error": {"code": 404, "message": f"Download {download_id} not found"}
+            }
+
+        refusal = download.refusal(command)
+        if refusal is not None:
+            return None, {"error": {"code": 400, "message": refusal}}
+
+        return download, None
+
+    def pause_download(self, params: dict) -> dict:
+        """Handle PAUSE_DOWNLOAD request: stop a pending or downloading
+        download and keep it as paused."""
+        download, refused = self._commanded(DownloadCommand.PAUSE, params)
+        if refused is not None:
+            return refused
+
+        task = self.download_tasks.get(download.id)
+        if task is not None:
             task.cancel()
 
-        if self.database:
-            download = self.database.get_download(download_id)
-            if download:
-                download.status = DownloadStatus.PAUSED
-                self.database.update_download(download)
-                self._telemetry_collector.pause_download(download_id)
-                self._publish_download(EventType.PAUSED, download_id)
+        download.status = DOWNLOAD_COMMANDS[DownloadCommand.PAUSE].target
+        self.database.update_download(download)
+        self._telemetry_collector.pause_download(download.id)
+        self._publish_download(EventType.PAUSED, download.id)
 
         return {"status": "paused"}
 
     def resume_download(self, params: dict) -> dict:
-        """Handle RESUME_DOWNLOAD request."""
-        download_id = params.get("download_id")
-        if download_id is None:
-            return {"error": {"code": 400, "message": "Missing download_id"}}
-
-        if not self.database:
-            return {"error": {"code": 500, "message": "Database not initialized"}}
-
-        download = self.database.get_download(download_id)
-        if download is None:
-            return {"error": {"code": 404, "message": f"Download {download_id} not found"}}
-
-        if download.status != DownloadStatus.PAUSED:
-            return {
-                "error": {
-                    "code": 400,
-                    "message": f"Cannot resume download in {download.status.value} state"
-                }
-            }
+        """Handle RESUME_DOWNLOAD request: start a paused download again."""
+        download, refused = self._commanded(DownloadCommand.RESUME, params)
+        if refused is not None:
+            return refused
 
         config = self.config or DownloadConfig()
 
@@ -636,7 +655,7 @@ class DownloadService:
         task = asyncio.create_task(run_download())
         self.download_tasks[download.id] = task
 
-        download.status = DownloadStatus.DOWNLOADING
+        download.status = DOWNLOAD_COMMANDS[DownloadCommand.RESUME].target
         self.database.update_download(download)
         self._telemetry_collector.remove_download(download.id)
         self._publish_download(EventType.RESUMED, download.id)
@@ -644,46 +663,30 @@ class DownloadService:
         return {"status": "resumed"}
 
     def cancel_download(self, params: dict) -> dict:
-        """Handle CANCEL_DOWNLOAD request."""
-        download_id = params.get("download_id")
-        if download_id is None:
-            return {"error": {"code": 400, "message": "Missing download_id"}}
+        """Handle CANCEL_DOWNLOAD request: stop a pending, downloading or
+        paused download for good."""
+        download, refused = self._commanded(DownloadCommand.CANCEL, params)
+        if refused is not None:
+            return refused
 
-        if download_id in self.download_tasks:
-            task = self.download_tasks[download_id]
+        task = self.download_tasks.get(download.id)
+        if task is not None:
             task.cancel()
 
-        if self.database:
-            download = self.database.get_download(download_id)
-            if download:
-                download.status = DownloadStatus.CANCELLED
-                download.error = "Cancelled by user"
-                self.database.update_download(download)
-                self._telemetry_collector.set_status(download_id, "cancelled")
-                self._publish_download(EventType.CANCELLED, download_id)
+        download.status = DOWNLOAD_COMMANDS[DownloadCommand.CANCEL].target
+        download.error = "Cancelled by user"
+        self.database.update_download(download)
+        self._telemetry_collector.set_status(download.id, "cancelled")
+        self._publish_download(EventType.CANCELLED, download.id)
 
         return {"status": "cancelled"}
 
     def retry_download(self, params: dict) -> dict:
-        """Handle RETRY_DOWNLOAD request."""
-        download_id = params.get("download_id")
-        if download_id is None:
-            return {"error": {"code": 400, "message": "Missing download_id"}}
-
-        if not self.database:
-            return {"error": {"code": 500, "message": "Database not initialized"}}
-
-        download = self.database.get_download(download_id)
-        if download is None:
-            return {"error": {"code": 404, "message": f"Download {download_id} not found"}}
-
-        if download.status not in (DownloadStatus.FAILED, DownloadStatus.CANCELLED):
-            return {
-                "error": {
-                    "code": 400,
-                    "message": f"Cannot retry download in {download.status.value} state"
-                }
-            }
+        """Handle RETRY_DOWNLOAD request: start a failed or cancelled download
+        again, from pending."""
+        download, refused = self._commanded(DownloadCommand.RETRY, params)
+        if refused is not None:
+            return refused
 
         # Check if destination file exists and cannot be safely resumed
         # A download cannot be retried if:
@@ -701,7 +704,7 @@ class DownloadService:
                     }
 
         # Reset status to allow retry
-        download.status = DownloadStatus.PENDING
+        download.status = DOWNLOAD_COMMANDS[DownloadCommand.RETRY].target
         download.error = None
         self.database.update_download(download)
 
@@ -1115,10 +1118,9 @@ class DownloadService:
         skipped = 0
         failed = 0
 
-        # Get all downloads in FAILED or CANCELLED state
+        # Every download the commands' table lets retry: failed or cancelled.
         downloads = self.database.list_downloads()
-        retryable_statuses = {DownloadStatus.FAILED.value, DownloadStatus.CANCELLED.value}
-        candidates = [d for d in downloads if d.status in retryable_statuses]
+        candidates = [d for d in downloads if d.allows(DownloadCommand.RETRY)]
 
         for download in candidates:
             eligible += 1
@@ -1157,7 +1159,7 @@ class DownloadService:
 
             # Reset status and schedule download
             try:
-                download.status = DownloadStatus.PENDING
+                download.status = DOWNLOAD_COMMANDS[DownloadCommand.RETRY].target
                 download.error = None
                 self.database.update_download(download)
 
@@ -1231,9 +1233,9 @@ class DownloadService:
         skipped = 0
         failed = 0
 
-        # Get all downloads in PAUSED state
+        # Every download the commands' table lets resume: the paused ones.
         downloads = self.database.list_downloads()
-        paused_downloads = [d for d in downloads if d.status == DownloadStatus.PAUSED.value]
+        paused_downloads = [d for d in downloads if d.allows(DownloadCommand.RESUME)]
 
         for download in paused_downloads:
             eligible += 1
@@ -1295,7 +1297,7 @@ class DownloadService:
                 task = asyncio.create_task(run_resume())
                 self.download_tasks[download.id] = task
 
-                download.status = DownloadStatus.DOWNLOADING
+                download.status = DOWNLOAD_COMMANDS[DownloadCommand.RESUME].target
                 self.database.update_download(download)
                 self._telemetry_collector.remove_download(download.id)
                 self._publish_download(EventType.RESUMED, download.id)
@@ -1409,9 +1411,15 @@ class DownloadService:
         skipped = 0
         failed = 0
 
-        # Get all downloads that are currently downloading
+        # Of the downloads the commands' table lets pause, the downloading
+        # ones: --all leaves a pending one to start.
         downloads = self.database.list_downloads()
-        downloading_downloads = [d for d in downloads if d.status == DownloadStatus.DOWNLOADING.value]
+        downloading_downloads = [
+            d
+            for d in downloads
+            if d.allows(DownloadCommand.PAUSE)
+            and d.status == DownloadStatus.DOWNLOADING
+        ]
 
         for download in downloading_downloads:
             eligible += 1
@@ -1437,7 +1445,7 @@ class DownloadService:
                 loop.create_task(pause_task())
 
                 # Update status to PAUSED in database
-                download.status = DownloadStatus.PAUSED
+                download.status = DOWNLOAD_COMMANDS[DownloadCommand.PAUSE].target
                 self.database.update_download(download)
                 self._telemetry_collector.pause_download(download.id)
                 self._publish_download(EventType.PAUSED, download.id)

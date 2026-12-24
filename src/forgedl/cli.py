@@ -794,9 +794,10 @@ def pause(
         help="Skip confirmation prompt for bulk operation.",
     ),
 ) -> None:
-    """Pause an active download.
+    """Pause a download that is pending or downloading.
 
-    The download can be resumed later with 'resume'.
+    The download can be resumed later with 'resume'. A download in another
+    state is refused, and the command exits 1.
 
     Use --all to pause all actively downloading downloads.
     """
@@ -844,7 +845,8 @@ def resume(
 ) -> None:
     """Resume a paused download.
 
-    Preserves existing chunks and continues downloading.
+    Preserves existing chunks and continues downloading. A download in
+    another state is refused, and the command exits 1.
 
     Use --all to resume all eligible paused downloads.
     """
@@ -878,9 +880,10 @@ def cancel(
         help="Download ID to cancel (from 'list' or 'info' output).",
     ),
 ) -> None:
-    """Cancel a download.
+    """Cancel a download that is pending, downloading or paused.
 
-    Cancels the download and cleans up associated resources.
+    Cancels the download and cleans up associated resources. A download in
+    another state is refused, and the command exits 1.
     """
     try:
         result = client.cancel(download_id)
@@ -914,7 +917,7 @@ def retry(
 ) -> None:
     """Retry a failed or cancelled download.
 
-    Only works on downloads that failed or were cancelled.
+    A download in another state is refused, and the command exits 1.
 
     Use --all to retry all eligible downloads.
     """
