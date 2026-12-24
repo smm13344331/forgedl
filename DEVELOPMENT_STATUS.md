@@ -237,6 +237,28 @@
   that are not JSON or of an unknown type counted and logged). Tests point
   `XDG_STATE_HOME` at their own folder (`tests/conftest.py`)
 
+### ✅ COMPLETED - Commands Refused in a State That Does Not Allow Them (#15)
+- On main at 4c05382, `forgedl pause 2` on a completed download printed `Paused
+  download 2` and turned it to paused: pause and cancel changed any download, and
+  answered an unknown id as if it were there
+- `DOWNLOAD_COMMANDS` in `models.py`, beside `Download.can_transition_to`
+  (unchanged), is the one table of the states each command accepts and the one it
+  puts the download in: pause from pending or downloading, resume from paused,
+  cancel from pending, downloading or paused, retry from failed or cancelled (to
+  pending) (ARCHITECTURE.md 3)
+- The service's pause, resume, cancel and retry handlers and `pause --all`,
+  `resume --all` and `retry --all` check it; `--all` takes the downloads it took.
+  A refused command is a 400 naming the state (`Cannot pause download 2 in
+  completed state`) and leaves the record and any running task as they were; an
+  unknown id is a 404 for every one of the four. The CLI prints the error and
+  exits 1, and the interactive app shows it. `verify` and `verify --all` keep
+  their rule
+- Tests: `tests/test_command_states.py` (the table; for each command every state
+  it refuses, the record, its error and its task left as they were, and every
+  state it allows working as before; unknown and missing ids; each `--all`'s
+  selection; the CLI's exit code and message and the app's message, the issue's
+  case among them)
+
 ### ✅ COMPLETED - QA Findings on Main at 2821ce3 (#43)
 - An unfinished chunk resumed from its first byte: after a pause and on each retry
   after a dropped connection, its bytes on disk were discarded, so a server that
@@ -252,8 +274,9 @@
   `utils.get_data_dir()`, and the tests' chunk files stay in their own sandbox
   (`test_successful_assembly_removes_temp_storage_variant4`, which failed on the
   chunk folders other tests left in the home folder, passes and is no longer
-  expected to fail). Tests: `tests/test_utils.py` (the folder with and without `XDG_DATA_HOME`) and
-  `tests/test_downloader.py` (a download's chunks under `XDG_DATA_HOME`)
+  expected to fail). Tests: `tests/test_utils.py` (the folder with and without
+  `XDG_DATA_HOME`) and `tests/test_downloader.py` (a download's chunks under
+  `XDG_DATA_HOME`)
 - A connection error on a plain http URL named ssl: aiohttp's text, `Cannot
   connect to host 127.0.0.1:1 ssl:default [Connect call failed ...]`, was passed
   through. It now reads `Cannot connect to host 127.0.0.1:1: Connection refused`

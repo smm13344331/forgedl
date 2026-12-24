@@ -68,6 +68,27 @@ class Chunk:
 - `VERIFYING`: Final verification
 - `VERIFIED`: Ready for finalization
 
+### The commands on a download
+`DOWNLOAD_COMMANDS` in `models.py` is the one table of the state changes a
+user's command (`DownloadCommand`) allows, beside `Download.can_transition_to`,
+which lists the changes the downloader may make:
+
+| Command | Accepts a download that is | Puts it in |
+|---------|----------------------------|------------|
+| `pause` | pending, downloading | paused |
+| `resume` | paused | downloading |
+| `cancel` | pending, downloading, paused | cancelled |
+| `retry` | failed, cancelled | pending |
+
+The service's handlers of these commands and of their `--all` forms check it
+(`Download.allows`). A command given a download in another state is refused
+with a 400 naming the state (`Download.refusal`: `Cannot pause download 2 in
+completed state`), and changes nothing: not the state, not its error text,
+not a running task. An unknown id is a 404. `--all` takes what it always has:
+`pause --all` the downloading ones, `resume --all` the paused ones, `retry
+--all` the failed and cancelled ones. `verify` and `verify --all` keep their
+own rule (`DownloadService.verify_download`).
+
 ## 4. HTTP Transport Layer
 
 ### Capability Detection
