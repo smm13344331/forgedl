@@ -164,6 +164,9 @@ def isolate_forgedl_environment(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime_dir))
     # Private config dir so config-dependent tests stay isolated too.
     monkeypatch.setenv("XDG_CONFIG_HOME", str(runtime_dir))
+    # Private state dir: the service's log file (forgedl.logs) goes there,
+    # never into the user's own.
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
 
     yield {
         "data_dir": runtime_dir,

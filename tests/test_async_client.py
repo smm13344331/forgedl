@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import shutil
+import struct
 import tempfile
 import threading
 from dataclasses import replace
@@ -25,6 +26,7 @@ from forgedl.service.events import (
     Removed,
     Snapshot,
 )
+from forgedl.service.ipc import IPC_TYPE_EVENT
 
 from .async_service import AsyncFakeService
 
@@ -145,6 +147,37 @@ class TestEvents:
     async def test_no_event_gives_none(self, client) -> None:
         await client.connect()
         assert await client.read_event(timeout=0.05) is None
+
+    async def test_frames_it_cannot_read_are_counted_and_logged(
+        self, client, service, caplog
+    ) -> None:
+        """#8: as the synchronous client's reader, a frame that is not JSON or
+        of a type it does not know is counted and logged; the next is read."""
+        await client.connect()
+        assert await client.subscribe() is None
+        await client.read_event(timeout=2.0)  # the snapshot
+        peer = service.peers[0]
+        with caplog.at_level("WARNING", logger="forgedl.service.async_client"):
+            payload = b"{not json"
+            peer.writer.write(
+                struct.pack(">I", len(payload))
+                + struct.pack("<I", IPC_TYPE_EVENT)
+                + payload
+            )
+            await peer.send(9, {"anything": 1})
+            sent = await peer.push(EventType.REMOVED, Removed((1,)))
+            assert await client.read_event(timeout=2.0) == sent
+        assert client.dropped == 2
+        assert {r.name for r in caplog.records} == {"forgedl.service.async_client"}
+        messages = [record.getMessage() for record in caplog.records]
+        assert messages[0].startswith(
+            "Dropped an event from the service: it is not JSON (Invalid JSON: "
+        )
+        assert messages[0].endswith("(1 dropped on this client)")
+        assert messages[1] == (
+            "Dropped a frame of type 9 from the service: this client does not "
+            "read its type (2 dropped on this client)"
+        )
 
 
 class TestTimeout:

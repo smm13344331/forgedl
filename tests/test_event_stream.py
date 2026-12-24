@@ -30,6 +30,9 @@ from forgedl.interactive.producer import (
 from forgedl.service.events import (
     BODY_TYPES,
     DOWNLOAD_EVENTS,
+    SKIP_MALFORMED,
+    SKIP_TYPE,
+    SKIP_VERSION,
     STREAM_VERSION,
     ChunkState,
     DownloadChanged,
@@ -192,6 +195,19 @@ class TestDecoder:
         assert decoder.decode("not a dict") is None
         assert len(logged) == 2
 
+    def test_every_skip_is_counted_by_kind(self) -> None:
+        """#8: each kind is logged once, and every skip is counted."""
+        decoder = EventDecoder(log=lambda _: None)
+        decoder.decode({"v": STREAM_VERSION, "seq": 1, "type": "nope", "data": {}})
+        decoder.decode({"v": STREAM_VERSION, "seq": 2, "type": "nope", "data": {}})
+        decoder.decode({"v": STREAM_VERSION + 1, "seq": 3, "type": "removed", "data": {}})
+        bad = {"v": STREAM_VERSION, "seq": 4, "type": "progress", "data": {"download_id": "x"}}
+        decoder.decode(bad)
+        assert decoder.skipped == {SKIP_TYPE: 2, SKIP_VERSION: 1, SKIP_MALFORMED: 1}
+        assert decoder.last_skip == SKIP_MALFORMED
+        assert decoder.decode(progress(1, 10, 200, seq=5)) is not None
+        assert decoder.last_skip is None
+
     def test_default_log_is_the_module_logger(self, caplog) -> None:
         decoder = EventDecoder()
         with caplog.at_level("WARNING", logger="forgedl.service.events"):
@@ -268,6 +284,51 @@ class TestStreamState:
         state.receive(wire(EventType.SNAPSHOT, Snapshot((DOWNLOAD,)), 1))
         unknown = {"v": STREAM_VERSION, "seq": 9, "type": "future_kind", "data": {}}
         assert state.receive(unknown) is Outcome.GAP
+
+    def test_a_gap_is_counted_and_logged(self, caplog) -> None:
+        """#8: the events lost at a gap are counted, and the gap is a warning."""
+        state = StreamState()
+        state.receive(wire(EventType.SNAPSHOT, Snapshot((DOWNLOAD,)), 1))
+        state.receive(progress(1, 20, 200, seq=2))
+        with caplog.at_level("WARNING", logger="forgedl.service.events"):
+            assert state.receive(progress(1, 80, 200, seq=5)) is Outcome.GAP
+            # Waiting for the snapshot is not another gap.
+            assert state.receive(progress(1, 90, 200, seq=6)) is Outcome.WAITING
+        assert state.lost == 2
+        assert [(r.levelname, r.getMessage()) for r in caplog.records] == [
+            (
+                "WARNING",
+                "Lost 2 event(s) of the service's stream: expected event 3, "
+                "got event 5; asking for a fresh snapshot",
+            )
+        ]
+        state.receive(wire(EventType.SNAPSHOT, Snapshot((DOWNLOAD,)), 7))
+        state.receive(progress(1, 90, 200, seq=9))
+        assert state.lost == 3
+
+    def test_a_malformed_event_is_lost_and_asks_for_a_snapshot(self, caplog) -> None:
+        """#8: the change a malformed event carried is lost: the client asks
+        for a fresh snapshot instead of going on without it."""
+        state = StreamState()
+        state.receive(wire(EventType.SNAPSHOT, Snapshot((DOWNLOAD,)), 1))
+        bad = {"v": STREAM_VERSION, "seq": 2, "type": "progress", "data": {"download_id": "x"}}
+        with caplog.at_level("WARNING", logger="forgedl.service.events"):
+            assert state.receive(bad) is Outcome.GAP
+        assert not state.synced
+        assert state.lost == 1
+        assert state.decoder.skipped[SKIP_MALFORMED] == 1
+        messages = [r.getMessage() for r in caplog.records]
+        assert messages[0].startswith("Skipping malformed progress events")
+        assert messages[1] == (
+            "Lost 1 event(s) of the service's stream: expected event 2, "
+            "got a malformed event 2; asking for a fresh snapshot"
+        )
+
+    def test_a_malformed_event_before_the_snapshot_is_skipped(self) -> None:
+        state = StreamState(EventDecoder(log=lambda _: None))
+        bad = {"v": STREAM_VERSION, "seq": 2, "type": "progress", "data": {"download_id": "x"}}
+        assert state.receive(bad) is Outcome.SKIPPED
+        assert state.lost == 0
 
 
 # ---------------------------------------------------------------------------
@@ -356,6 +417,54 @@ class TestEventStream:
         assert messages[0]["type"] == "snapshot"
         assert state.receive(messages[0]) is Outcome.APPLIED
         assert state.downloads[1].downloaded_bytes == 99
+        await stream.close()
+
+    async def test_dropped_events_are_counted_and_warned_of_once_a_run(
+        self, caplog
+    ) -> None:
+        """#8: every event a full queue drops is counted; one warning says the
+        subscriber started to lose events, one how many once it resyncs."""
+        release = asyncio.Event()
+
+        async def send(frame: bytes) -> None:
+            await release.wait()
+
+        stream = EventStream(lambda: Snapshot((DOWNLOAD,)), queue_limit=3)
+        stream.subscribe("a", send)
+        with caplog.at_level("WARNING", logger="forgedl.service.stream"):
+            for n in range(10):
+                stream.publish(EventType.PROGRESS, Progress(1, n, 200, n / 2, 0.0, "downloading"))
+            # The snapshot (1) and events 2 and 3 fill the queue: 4 to 11 are dropped.
+            assert stream.dropped == 8
+            assert [r.getMessage() for r in caplog.records] == [
+                "Subscriber a is not keeping up: its queue holds 3 frames, so its "
+                "events are dropped from progress event 4 until it asks for a "
+                "fresh snapshot"
+            ]
+            release.set()
+            await asyncio.sleep(0.05)
+            stream.subscribe("a", send)  # what the client does after the gap
+        assert caplog.records[-1].getMessage() == (
+            "Subscriber a lost 8 events (8 in all) before it asked for a fresh snapshot"
+        )
+        assert [r.levelname for r in caplog.records] == ["WARNING", "WARNING"]
+        assert stream.dropped == 8
+        await stream.close()
+
+    async def test_a_writer_that_fails_is_logged_and_its_subscriber_dropped(
+        self, caplog
+    ) -> None:
+        async def send(frame: bytes) -> None:
+            raise RuntimeError("a bug in the writer")
+
+        stream = EventStream(Snapshot)
+        with caplog.at_level("ERROR", logger="forgedl.service.stream"):
+            stream.subscribe("a", send)
+            await asyncio.sleep(0.05)
+        assert stream.subscriber_count == 0
+        [record] = caplog.records
+        assert record.getMessage() == "The event writer for subscriber a failed"
+        assert str(record.exc_info[1]) == "a bug in the writer"
         await stream.close()
 
     async def test_a_publish_from_another_thread_goes_through_the_loop(self) -> None:
@@ -583,6 +692,17 @@ class TestProducer:
         assert state.snapshot.download(1).downloaded_bytes == 150
         await producer._handle(progress(1, 160, 200, seq=11))
         assert state.snapshot.download(1).downloaded_bytes == 160
+
+    async def test_a_malformed_event_asks_for_a_fresh_snapshot(self, scripted) -> None:
+        client, state, producer = scripted
+        client.on_subscribe = lambda n: client.events.put_nowait(
+            wire(EventType.SNAPSHOT, Snapshot((DOWNLOAD,)), 1)
+        )
+        assert await producer.connect()
+        assert client.subscribes == 1
+        bad = {"v": STREAM_VERSION, "seq": 2, "type": "progress", "data": {"download_id": "x"}}
+        await producer._handle(bad)
+        assert client.subscribes == 2
 
     async def test_a_lost_connection_shows_disconnected_and_reconnects(
         self, scripted

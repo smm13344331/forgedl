@@ -7,6 +7,7 @@ these tests need no running service.
 import asyncio
 import shutil
 import socket
+import struct
 import tempfile
 import threading
 import time
@@ -214,6 +215,51 @@ class TestPushedEvents:
         assert client.read_event(timeout=0.2) is None
         assert time.monotonic() - started < 2.0
         assert client.read_event(timeout=0.0) is None
+
+
+def raw_frame(msg_type: int, payload: bytes) -> bytes:
+    """A frame of any payload, JSON or not."""
+    return struct.pack(">I", len(payload)) + struct.pack("<I", msg_type) + payload
+
+
+class TestDroppedFrames:
+    """#8: a frame the reader cannot hand on is counted and logged, never
+    dropped silently; the frames after it are read."""
+
+    def test_an_event_that_is_not_json_is_counted_and_logged(
+        self, client, service, caplog
+    ) -> None:
+        _connected(client, service)
+        with caplog.at_level("WARNING", logger="forgedl.service.client"):
+            service.conn.sendall(raw_frame(IPC_TYPE_EVENT, b"{not json"))
+            sent = service.push("removed", {"download_ids": [7]}, seq=2)
+            assert client.read_event(timeout=2.0) == sent
+        assert client.dropped == 1
+        [record] = caplog.records
+        assert record.levelname == "WARNING"
+        message = record.getMessage()
+        assert message.startswith(
+            "Dropped an event from the service: it is not JSON (Invalid JSON: "
+        )
+        assert message.endswith("(1 dropped on this client)")
+
+    def test_a_frame_of_an_unknown_type_is_counted_and_logged(
+        self, client, service, caplog
+    ) -> None:
+        _connected(client, service)
+        with caplog.at_level("WARNING", logger="forgedl.service.client"):
+            service.conn.sendall(encode_frame(9, {"anything": 1}))
+            service.conn.sendall(raw_frame(IPC_TYPE_RESPONSE, b"\xff"))
+            sent = service.push("removed", {"download_ids": [7]}, seq=2)
+            assert client.read_event(timeout=2.0) == sent
+        assert client.dropped == 2
+        messages = [record.getMessage() for record in caplog.records]
+        assert messages[0] == (
+            "Dropped a frame of type 9 from the service: this client does not "
+            "read its type (1 dropped on this client)"
+        )
+        assert messages[1].startswith("Dropped a reply from the service: it is not JSON")
+        assert messages[1].endswith("(2 dropped on this client)")
 
 
 class TestTimeout:

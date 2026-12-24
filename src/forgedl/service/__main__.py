@@ -2,14 +2,20 @@
 
 import argparse
 import asyncio
+import logging
 import os
 import signal
 import sys
 from pathlib import Path
 
+from .. import logs
 from .download_handler import DownloadService
 from .ipc import IPCServer
-from .lifecycle import SERVICE_ERROR_PREFIX, ServiceLifecycle
+from .lifecycle import ServiceLifecycle
+
+# Run as ``python -m forgedl.service``, this module is ``__main__``: its logger
+# is named for the package, so it is under ``forgedl`` with the others.
+logger = logging.getLogger("forgedl.service")
 
 
 class ServiceHandler:
@@ -74,7 +80,7 @@ class ServiceHandler:
         return self.download_service.bulk_pause_downloads(params)
 
     def shutdown(self, params: dict) -> dict:
-        print("[Service] SHUTDOWN request received")
+        logger.info("Shutdown requested by a client")
         self._shutdown_event.set()
         return {"status": "shutdown_initiated"}
 
@@ -95,17 +101,18 @@ async def run_service(lifecycle: ServiceLifecycle, download_service: DownloadSer
     # Start the IPC server
     await ipc_server.start()
 
-    print(f"[Service] Download service running on {socket_path}")
+    logger.info("Download service running on %s", socket_path)
 
     # Wait for shutdown signal
     await shutdown_event.wait()
-    print("[Service] Shutdown initiated")
+    logger.info("Shutdown initiated")
 
-    # Shutdown download service gracefully
+    # Shut the downloads down gracefully. A failure there still stops the
+    # server and cleans the runtime files up.
     try:
         await download_service.shutdown()
-    except Exception as e:
-        print(f"[Service] Error during shutdown: {e}")
+    except Exception:
+        logger.exception("Error during shutdown")
 
     # Stop servers
     ipc_server.stop()
@@ -113,21 +120,28 @@ async def run_service(lifecycle: ServiceLifecycle, download_service: DownloadSer
     # Cleanup runtime files (NOT lock file)
     lifecycle.cleanup_runtime_files()
 
-    print("[Service] Shutdown complete")
+    logger.info("Shutdown complete")
 
 
 def main() -> None:
     """Main entry point for the service."""
     parser = argparse.ArgumentParser(description="Forge-DL background download service")
     parser.add_argument("--runtime-dir", type=str, help="Runtime directory for socket and lock files")
+    parser.add_argument(
+        "--log-level",
+        type=str.lower,
+        choices=list(logs.LOG_LEVELS),
+        default=logs.DEFAULT_LOG_LEVEL,
+        help=(
+            "The least important records the log file keeps "
+            f"(default: {logs.DEFAULT_LOG_LEVEL}; debug for the most)"
+        ),
+    )
     args = parser.parse_args()
 
-    # The launcher reads the log back when a start fails, so every line is
-    # written out as soon as it is printed, even if the service is killed.
-    try:
-        sys.stdout.reconfigure(line_buffering=True)
-    except (AttributeError, ValueError):
-        pass
+    # Warnings and errors go to standard error from here on: the launcher
+    # reads a failed start's "[Service] Error:" line back from there.
+    logs.log_to_stderr(logs.parse_level(args.log_level))
 
     runtime_dir = args.runtime_dir or os.environ.get(
         "XDG_RUNTIME_DIR",
@@ -136,24 +150,34 @@ def main() -> None:
     lifecycle = ServiceLifecycle(runtime_dir)
 
     if lifecycle.socket_path_error:
-        print(f"{SERVICE_ERROR_PREFIX} {lifecycle.socket_path_error}")
+        logger.error("%s", lifecycle.socket_path_error)
         sys.exit(1)
 
     Path(runtime_dir).mkdir(parents=True, exist_ok=True)
 
     if not lifecycle.acquire_singleton_lock():
-        print("[Service] Another instance is already running, exiting")
+        logger.warning("Another instance is already running, exiting")
         sys.exit(0)
+
+    log_path = logs.open_service_log()
+    if log_path is not None:
+        logger.info("Logging to %s at level %s", log_path, args.log_level)
+    logger.debug(
+        "Runtime folder %s, socket %s, pid %d",
+        runtime_dir,
+        lifecycle.get_socket_path(),
+        os.getpid(),
+    )
 
     try:
         lifecycle.pid_path.write_text(str(os.getpid()))
     except OSError as e:
-        print(f"[Service] Warning: Could not write PID file: {e}")
+        logger.warning("Could not write PID file %s: %s", lifecycle.pid_path, e)
 
     shutdown_event = asyncio.Event()
 
-    def handle_signal():
-        print("[Service] Signal received")
+    def handle_signal(sig: signal.Signals):
+        logger.info("Received %s: shutting down", sig.name)
         shutdown_event.set()
 
     loop = asyncio.new_event_loop()
@@ -163,9 +187,9 @@ def main() -> None:
     try:
         for sig in (signal.SIGTERM, signal.SIGINT):
             try:
-                loop.add_signal_handler(sig, handle_signal)
-            except (NotImplementedError, ValueError, OSError):
-                pass
+                loop.add_signal_handler(sig, handle_signal, sig)
+            except (NotImplementedError, ValueError, OSError) as e:
+                logger.warning("Cannot handle %s: %s", sig.name, e)
 
         download_service = DownloadService(lifecycle, Path(runtime_dir))
 
@@ -176,26 +200,23 @@ def main() -> None:
         )
 
     except KeyboardInterrupt:
-        print("[Service] Interrupted")
+        logger.info("Interrupted")
     except Exception as e:
+        # The start's (or the run's) error: its line, "[Service] Error: ...",
+        # is what the launcher shows; the traceback follows it.
         failed = True
-        print(f"{SERVICE_ERROR_PREFIX} {e}")
-        import traceback
-        traceback.print_exc()
+        logger.error("%s", e, exc_info=True)
     finally:
         if failed:
             lifecycle.cleanup_runtime_files()
 
         try:
             lifecycle.release_singleton_lock()
-        except OSError:
-            pass
+        except OSError as e:
+            logger.warning("Could not release the service's lock: %s", e)
 
-        try:
-            loop.run_until_complete(loop.shutdown_asyncgens())
-            loop.close()
-        except Exception:
-            pass
+        loop.run_until_complete(loop.shutdown_asyncgens())
+        loop.close()
 
     if failed:
         sys.exit(1)

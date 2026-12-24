@@ -1,5 +1,6 @@
 """Configuration management for Forge-DL."""
 
+import logging
 import os
 import sys
 from pathlib import Path
@@ -12,6 +13,8 @@ if sys.version_info >= (3, 11):
     import tomllib
 else:
     import tomli as tomllib
+
+logger = logging.getLogger(__name__)
 
 
 class ConfigManager:
@@ -91,7 +94,11 @@ class ConfigManager:
             TypeError,
             ValueError,
         ) as exc:
-            print(f"Error loading config: {exc}")
+            logger.error(
+                "Error loading config %s: %s; the defaults apply",
+                self.config_file,
+                exc,
+            )
             return DownloadConfig()
 
     def save_config(self, config: DownloadConfig) -> None:

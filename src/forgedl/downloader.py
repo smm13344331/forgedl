@@ -1,6 +1,7 @@
 """HTTP and HTTPS download manager for Forge-DL."""
 
 import asyncio
+import logging
 import re
 import shutil
 import time
@@ -17,6 +18,8 @@ from .models import (
     DownloadStatus,
 )
 from .progress import ProgressCallbacks, ProgressTracker
+
+logger = logging.getLogger(__name__)
 
 # Every request of a download asks for the file's own bytes. A server that
 # compresses its answers otherwise reports the compressed size and a weak ETag,
@@ -57,6 +60,24 @@ class DownloadError(Exception):
     ) -> None:
         super().__init__(message)
         self.retryable = retryable
+
+
+# The ways a download is expected to fail: the server's or the network's
+# (DownloadError, aiohttp's errors, a timeout), the disk's (OSError) and a
+# request it refuses (ValueError). Anything else is a bug.
+EXPECTED_FAILURES = (
+    DownloadError,
+    aiohttp.ClientError,
+    asyncio.TimeoutError,
+    OSError,
+    ValueError,
+)
+
+
+def unexpected_failure(exc: BaseException) -> bool:
+    """Whether a download's failure is a bug, not one of
+    :data:`EXPECTED_FAILURES`: its log line then carries the traceback."""
+    return not isinstance(exc, EXPECTED_FAILURES)
 
 
 class DownloadManager:
@@ -269,6 +290,13 @@ class DownloadManager:
             raise
 
         except Exception as exc:
+            # Any failure ends this download as failed, never its caller.
+            logger.warning(
+                "Download %s failed: %s",
+                download.id,
+                exc,
+                exc_info=unexpected_failure(exc),
+            )
             download.status = DownloadStatus.FAILED
             download.error = str(exc)
             self._progress_tracker.error(download.id, str(exc))
@@ -600,6 +628,13 @@ class DownloadManager:
             raise
 
         except Exception as exc:
+            # Any failure ends this download as failed, never its caller.
+            logger.warning(
+                "Download %s failed: %s",
+                download.id,
+                exc,
+                exc_info=unexpected_failure(exc),
+            )
             download.status = DownloadStatus.FAILED
             download.error = str(exc)
             self._progress_tracker.error(download.id, str(exc))
@@ -1750,6 +1785,13 @@ class DownloadManager:
                     raise
 
                 except Exception as exc:
+                    # One download's failure does not stop the others.
+                    logger.warning(
+                        "Download %s failed: %s",
+                        item.id,
+                        exc,
+                        exc_info=unexpected_failure(exc),
+                    )
                     item.status = DownloadStatus.FAILED
                     item.error = str(exc)
                     self._progress_tracker.error(item.id, str(exc))

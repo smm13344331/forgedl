@@ -34,7 +34,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import sys
 from pathlib import Path
 
 from prompt_toolkit.application import Application
@@ -63,6 +62,7 @@ from .app_state import AppSnapshot, AppState, DownloadView
 from .command_interface import CommandExecutorProtocol, CommandInterface, ParsedCommand
 from .producer import ServiceProducer
 
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Rich segment helpers
@@ -148,7 +148,11 @@ class CommandExecutor(CommandExecutorProtocol):
         """A command's task: run it, then hand its feedback on."""
         try:
             feedback = await self.execute(parsed, interface)
-        except Exception as exc:  # a command must never break the app
+        except Exception as exc:
+            # A command must never break the app. Its error is the command's
+            # feedback; the traceback is logged at debug level, since the
+            # app shows its warnings in the same output area.
+            logger.debug("The %s command failed", parsed.command, exc_info=True)
             feedback = _text_rich(f"[red]Executor error:[/] {escape(str(exc))}", "red")
         if self.on_feedback is not None:
             self.on_feedback(feedback)
@@ -610,8 +614,11 @@ class InteractiveDashboard:
             self._producer.ensure_service()
         try:
             return asyncio.run(self.run_async())
-        except Exception as exc:  # noqa: BLE001
-            sys.stderr.write(f"\n[red]Interactive dashboard error:[/] {exc}\n")
+        except Exception as exc:
+            # The app's last boundary. The terminal is the shell's again, and
+            # no handler is set up here: Python prints the logged error and
+            # its traceback on standard error.
+            logger.error("Interactive dashboard error: %s", exc, exc_info=True)
             return 1
 
     async def run_async(self) -> int:
@@ -697,7 +704,10 @@ class _FeedbackLogHandler(logging.Handler):
         try:
             message = escape(record.getMessage())
             self._dashboard._emit_feedback(Text(message, style="yellow"))
-        except Exception:  # a warning must never break the app
+        except Exception:  # noqa: BLE001 - handleError reports it
+            # A warning must never break the app. A handler that fails reports
+            # its error and traceback through handleError, as logging's own
+            # handlers do: logging it again could fail the same way.
             self.handleError(record)
 
 

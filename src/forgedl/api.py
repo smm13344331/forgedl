@@ -367,11 +367,15 @@ def ensure_service(
 
 
 def start_service(
-    timeout: float = 10.0, lifecycle: _lifecycle.ServiceLifecycle | None = None
+    timeout: float = 10.0,
+    lifecycle: _lifecycle.ServiceLifecycle | None = None,
+    *,
+    log_level: str | None = None,
 ) -> bool:
     """Start the service, waiting up to ``timeout`` seconds for its socket.
 
-    Returns False when it was already running.
+    ``log_level`` is the service's log level (:data:`forgedl.logs.LOG_LEVELS`);
+    None leaves its default. Returns False when it was already running.
 
     :raises ServiceStartFailed: when it could not be started.
     """
@@ -379,7 +383,9 @@ def start_service(
         lifecycle = get_lifecycle()
     if lifecycle.is_service_running():
         return False
-    started, error = lifecycle.start_detached_service(socket_timeout=timeout)
+    started, error = lifecycle.start_detached_service(
+        socket_timeout=timeout, log_level=log_level
+    )
     if not started:
         raise ServiceStartFailed(str(error))
     return True
@@ -416,11 +422,11 @@ def stop_service(
 
 def client_version() -> str:
     """This forgedl's version, or ``unknown``."""
-    try:
-        from importlib.metadata import version
+    from importlib.metadata import PackageNotFoundError, version
 
+    try:
         return version("forgedl")
-    except Exception:
+    except PackageNotFoundError:
         return "unknown"
 
 
@@ -916,10 +922,7 @@ class EventStream:
         """Send one request on this connection (a :data:`Send`)."""
         if not self._client.is_connected():
             return False, None, NOT_CONNECTED
-        try:
-            result, error = self._client.send_request(method, params)
-        except Exception as exc:  # pragma: no cover - defensive
-            return False, None, str(exc)
+        result, error = self._client.send_request(method, params)
         if error is not None:
             return False, None, error
         return True, result, None

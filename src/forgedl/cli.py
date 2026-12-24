@@ -4,6 +4,7 @@ The commands parse their arguments, call the client API (:mod:`forgedl.api`)
 and print what it returns.
 """
 
+import logging
 from pathlib import Path
 from typing import NoReturn
 
@@ -21,7 +22,7 @@ from rich.progress import (
 )
 from rich.table import Table
 
-from . import api
+from . import api, logs
 from .downloader import DownloadManager  # noqa: F401  (tests patch cli.DownloadManager)
 from .models import ChunkStatus
 from .progress import DownloadProgress
@@ -34,6 +35,10 @@ app = typer.Typer(
 )
 
 console = Console()
+
+# The CLI's own warnings (a stream event it could not ask again for), as the
+# library's: printed on standard error (forgedl.logs).
+logger = logging.getLogger(__name__)
 
 # The service's requests, each sent on a connection of its own.
 client = api.ServiceAPI()
@@ -261,8 +266,8 @@ class WatchProgressHandler:
         try:
             self.progress.stop()
         except Exception:
-            # Ensure we always disconnect even if progress stop fails
-            pass
+            # A display that fails to stop must not keep the watch connected.
+            logger.warning("Could not stop the progress display", exc_info=True)
         self.disconnect()
 
     async def read_events(self, download_ids: set[int] | None = None) -> None:
@@ -298,8 +303,9 @@ class WatchProgressHandler:
             if self._socket is not None:
                 try:
                     self._socket.subscribe(timeout=self.SUBSCRIBE_TIMEOUT)
-                except api.ServiceError:
-                    pass  # the request failed: no fresh snapshot comes
+                except api.ServiceError as exc:
+                    # No fresh snapshot comes: the bars stay where they are.
+                    logger.warning("Could not ask the service for a fresh snapshot: %s", exc)
             return
         if outcome is Outcome.APPLIED:
             self._show(download_ids)
@@ -533,7 +539,13 @@ def download(
                         )
                     except asyncio.TimeoutError:
                         pass
-                    except Exception:
+                    except Exception as exc:
+                        # An error ends the watch, not the downloads.
+                        logger.debug("The watch failed", exc_info=True)
+                        console.print(
+                            f"[red]Watch stopped:[/] {markup.escape(str(exc))}. "
+                            "Downloads continue running in background."
+                        )
                         break
 
                     # Track newly completed downloads
@@ -566,10 +578,7 @@ def download(
             console.print("\n[yellow]Watch stopped by user. Downloads continue running in background.[/]")
         finally:
             # Clean up async generators before closing the loop
-            try:
-                loop.run_until_complete(loop.shutdown_asyncgens())
-            except Exception:
-                pass
+            loop.run_until_complete(loop.shutdown_asyncgens())
             loop.close()
 
         return
@@ -1193,6 +1202,24 @@ service_app = typer.Typer(
 )
 
 
+def _log_level(value: str | None) -> str | None:
+    """Check a ``--log-level`` value; give it in lower case."""
+    if value is None:
+        return None
+    try:
+        logs.parse_level(value)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    return value.strip().lower()
+
+
+LOG_LEVEL_HELP = (
+    "What the service's log file keeps: debug, info (the default), warning "
+    f"or error. The log is {logs.SERVICE_LOG_NAME} in the state folder "
+    "($XDG_STATE_HOME/forgedl, by default ~/.local/state/forgedl)."
+)
+
+
 @service_app.command("start")
 def service_start(
     timeout: float = typer.Option(
@@ -1201,6 +1228,9 @@ def service_start(
         "-t",
         help="Seconds to wait for service startup.",
     ),
+    log_level: str | None = typer.Option(
+        None, "--log-level", help=LOG_LEVEL_HELP, callback=_log_level
+    ),
 ) -> None:
     """Start the background download service.
 
@@ -1208,7 +1238,7 @@ def service_start(
     another instance.
     """
     try:
-        started = api.start_service(timeout)
+        started = api.start_service(timeout, log_level=log_level)
     except api.ServiceStartFailed as exc:
         _fail(exc)
 
@@ -1262,6 +1292,9 @@ def service_restart(
         "-t",
         help="Seconds to wait for each operation.",
     ),
+    log_level: str | None = typer.Option(
+        None, "--log-level", help=LOG_LEVEL_HELP, callback=_log_level
+    ),
 ) -> None:
     """Restart the background download service.
 
@@ -1289,7 +1322,7 @@ def service_restart(
     # Start new service
     console.print("[yellow]Starting new service...[/]")
     try:
-        api.start_service(timeout, lifecycle)
+        api.start_service(timeout, lifecycle, log_level=log_level)
     except api.ServiceStartFailed as exc:
         console.print(f"[red]Error:[/] Failed to start service: {markup.escape(str(exc) or 'unknown error')}[/]")
         console.print("[yellow]Service is now stopped.[/]")

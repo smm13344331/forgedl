@@ -16,6 +16,7 @@ Configuration Semantics:
 
 import asyncio
 import hashlib
+import logging
 import os
 import time
 from collections.abc import Callable
@@ -24,7 +25,7 @@ from typing import TypeVar
 
 from ..config import ConfigManager
 from ..database import DownloadDatabase
-from ..downloader import DownloadManager
+from ..downloader import DownloadManager, unexpected_failure
 from ..models import Download, DownloadConfig, DownloadStatus
 from ..progress import ChunkProgress, DownloadProgress, ProgressCallbacks
 from ..utils import filename_from_url, get_database_path, get_next_download_id
@@ -43,6 +44,8 @@ from .stream import EventStream
 from .telemetry import ChunkTelemetry, TelemetryCollector
 
 T = TypeVar("T")
+
+logger = logging.getLogger(__name__)
 
 # The stream event each final status of a verification is told with.
 _STATUS_EVENTS = {
@@ -124,7 +127,7 @@ class DownloadService:
             if self.database:
                 recovered = self.database.recover_interrupted_downloads()
                 for download in recovered:
-                    print(f"[Service] Recovered download {download.id}")
+                    logger.info("Recovered download %s", download.id)
 
             # Load configuration
             self.config = self.config_manager.load_config()
@@ -146,7 +149,7 @@ class DownloadService:
             # Normal operations will use the database directly with WAL mode
             self.lifecycle.release_database_lock()
 
-        print(f"[Service] Initialized with {len(recovered)} recovered downloads")
+        logger.info("Initialized with %d recovered downloads", len(recovered))
 
     def _configure_download_manager(self) -> None:
         """Apply the loaded config to the active download manager.
@@ -539,6 +542,12 @@ class DownloadService:
                     self.database.update_download(download)
                     self._publish_download(EventType.PAUSED, download.id)
             except Exception as e:
+                logger.warning(
+                    "Download %s failed: %s",
+                    download.id,
+                    e,
+                    exc_info=unexpected_failure(e),
+                )
                 if self.database and download.id in self.download_tasks:
                     download.status = DownloadStatus.FAILED
                     download.error = str(e)
@@ -609,6 +618,12 @@ class DownloadService:
                     self.database.update_download(download)
                     self._publish_download(EventType.PAUSED, download.id)
             except Exception as e:
+                logger.warning(
+                    "Download %s failed: %s",
+                    download.id,
+                    e,
+                    exc_info=unexpected_failure(e),
+                )
                 if self.database:
                     download.status = DownloadStatus.FAILED
                     download.error = str(e)
@@ -701,6 +716,12 @@ class DownloadService:
                     self.database.update_download(download)
                     self._publish_download(EventType.PAUSED, download.id)
             except Exception as e:
+                logger.warning(
+                    "Download %s failed: %s",
+                    download.id,
+                    e,
+                    exc_info=unexpected_failure(e),
+                )
                 if self.database:
                     download.status = DownloadStatus.FAILED
                     download.error = str(e)
@@ -828,7 +849,9 @@ class DownloadService:
 
     async def shutdown(self, timeout: float = 30.0) -> dict:
         """Handle graceful shutdown."""
-        print(f"[Service] Shutdown initiated, {len(self.download_tasks)} active downloads")
+        logger.info(
+            "Shutdown initiated, %d active downloads", len(self.download_tasks)
+        )
 
         self.running = False
 
@@ -851,7 +874,9 @@ class DownloadService:
                         timeout=timeout
                     )
                 except asyncio.TimeoutError:
-                    print("[Service] Timeout waiting for downloads, cancelling remaining")
+                    logger.warning(
+                        "Timeout waiting for downloads, cancelling remaining"
+                    )
                     for task in self.download_tasks.values():
                         if not task.done():
                             task.cancel()
@@ -1147,6 +1172,12 @@ class DownloadService:
                             self.database.update_download(download)
                             self._publish_download(EventType.PAUSED, download.id)
                     except Exception as e:
+                        logger.warning(
+                            "Download %s failed: %s",
+                            download.id,
+                            e,
+                            exc_info=unexpected_failure(e),
+                        )
                         if self.database:
                             download.status = DownloadStatus.FAILED
                             download.error = str(e)
@@ -1167,6 +1198,8 @@ class DownloadService:
                 })
                 submitted += 1
             except Exception as e:
+                # One download that cannot be retried does not stop the rest.
+                logger.exception("Could not retry download %s", download.id)
                 results.append({
                     "download_id": download.id,
                     "status": "failed",
@@ -1244,6 +1277,12 @@ class DownloadService:
                             self.database.update_download(download)
                             self._publish_download(EventType.PAUSED, download.id)
                     except Exception as e:
+                        logger.warning(
+                            "Download %s failed: %s",
+                            download.id,
+                            e,
+                            exc_info=unexpected_failure(e),
+                        )
                         if self.database:
                             download.status = DownloadStatus.FAILED
                             download.error = str(e)
@@ -1267,6 +1306,8 @@ class DownloadService:
                 })
                 resumed += 1
             except Exception as e:
+                # One download that cannot be resumed does not stop the rest.
+                logger.exception("Could not resume download %s", download.id)
                 results.append({
                     "download_id": download.id,
                     "status": "failed",
@@ -1407,6 +1448,8 @@ class DownloadService:
                 })
                 paused += 1
             except Exception as e:
+                # One download that cannot be paused does not stop the rest.
+                logger.exception("Could not pause download %s", download.id)
                 results.append({
                     "download_id": download.id,
                     "status": "failed",

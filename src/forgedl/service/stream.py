@@ -11,6 +11,11 @@ full the event is dropped but its number is still used: the client sees the
 gap and asks for a fresh snapshot (it subscribes again, which empties the
 queue and puts the snapshot first).
 
+Every dropped event is counted (:attr:`EventStream.dropped`). A warning says
+when a subscriber starts to lose events, and another how many it lost once it
+resyncs or goes: a client that has stopped reading does not write a warning
+per event.
+
 Everything here runs on the service's event loop: :meth:`EventStream.publish`
 and :meth:`EventStream.subscribe` are plain calls made from it, so a snapshot
 and the events published after it are always in order. (A publish from
@@ -20,25 +25,32 @@ another thread is handed to the loop.)
 from __future__ import annotations
 
 import asyncio
-import contextlib
+import logging
 from collections.abc import Awaitable, Callable, Hashable
 
 from .events import STREAM_VERSION, EventBody, EventType, Snapshot, encode_event
 from .framing import encode_frame
 from .ipc import IPC_TYPE_EVENT
 
+logger = logging.getLogger(__name__)
+
 # Writes one frame to a subscriber's connection.
 Send = Callable[[bytes], Awaitable[None]]
 
 
 class _Subscriber:
-    """One subscribed connection: its sequence, its queue and its writer task."""
+    """One subscribed connection: its sequence, its queue and its writer task.
+
+    ``dropped`` counts every event it lost; ``unreported`` those lost since
+    the last warning that gave their number.
+    """
 
     def __init__(self, send: Send, limit: int) -> None:
         self.send = send
         self.queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=limit)
         self.last_seq = 0
         self.dropped = 0
+        self.unreported = 0
         self.task: asyncio.Task | None = None
 
     def next_seq(self) -> int:
@@ -71,10 +83,16 @@ class EventStream:
         self._queue_limit = queue_limit or self.QUEUE_LIMIT
         self._subscribers: dict[Hashable, _Subscriber] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._dropped = 0
 
     @property
     def subscriber_count(self) -> int:
         return len(self._subscribers)
+
+    @property
+    def dropped(self) -> int:
+        """How many events were dropped, for every subscriber, since the start."""
+        return self._dropped
 
     def subscribe(self, key: Hashable, send: Send) -> int:
         """Subscribe the connection ``key`` (or resync it); return the
@@ -90,6 +108,7 @@ class EventStream:
             subscriber.task = self._loop.create_task(self._pump(key, subscriber))
             self._subscribers[key] = subscriber
         else:
+            _report_drops(key, subscriber, "it asked for a fresh snapshot")
             subscriber.clear()
         seq = subscriber.next_seq()
         body = self._snapshot()
@@ -99,7 +118,10 @@ class EventStream:
     def unsubscribe(self, key: Hashable) -> None:
         """Forget the connection ``key`` and stop its writer task."""
         subscriber = self._subscribers.pop(key, None)
-        if subscriber is not None and subscriber.task is not None:
+        if subscriber is None:
+            return
+        _report_drops(key, subscriber, "its connection went")
+        if subscriber.task is not None:
             subscriber.task.cancel()
 
     def publish(self, event_type: EventType, body: EventBody) -> None:
@@ -114,24 +136,47 @@ class EventStream:
             self._loop.call_soon_threadsafe(self.publish, event_type, body)
             return
         data = body.to_wire()
-        for subscriber in list(self._subscribers.values()):
-            frame = _frame(event_type, data, subscriber.next_seq())
+        for key, subscriber in list(self._subscribers.items()):
+            seq = subscriber.next_seq()
+            frame = _frame(event_type, data, seq)
             try:
                 subscriber.queue.put_nowait(frame)
             except asyncio.QueueFull:
-                subscriber.dropped += 1  # the client sees the gap and resyncs
+                # The client sees the gap in the numbers and resyncs.
+                self._drop(key, subscriber, event_type, seq)
+
+    def _drop(
+        self, key: Hashable, subscriber: _Subscriber, event_type: EventType, seq: int
+    ) -> None:
+        """Count an event dropped for a subscriber; warn at the first of a run."""
+        self._dropped += 1
+        subscriber.dropped += 1
+        subscriber.unreported += 1
+        if subscriber.unreported == 1:
+            logger.warning(
+                "Subscriber %s is not keeping up: its queue holds %d frames, so "
+                "its events are dropped from %s event %d until it asks for a "
+                "fresh snapshot",
+                key,
+                self._queue_limit,
+                event_type.value,
+                seq,
+            )
 
     async def close(self) -> None:
         """Stop every subscriber's writer task."""
-        subscribers = list(self._subscribers.values())
+        subscribers = list(self._subscribers.items())
         self._subscribers.clear()
-        for subscriber in subscribers:
+        for key, subscriber in subscribers:
+            _report_drops(key, subscriber, "the stream closed")
             if subscriber.task is not None:
                 subscriber.task.cancel()
-        for subscriber in subscribers:
+        for _key, subscriber in subscribers:
             if subscriber.task is not None:
-                with contextlib.suppress(asyncio.CancelledError, Exception):
+                try:
                     await subscriber.task
+                except asyncio.CancelledError:
+                    pass  # stopped, as asked
 
     async def _pump(self, key: Hashable, subscriber: _Subscriber) -> None:
         """Write the subscriber's frames in order until its connection goes."""
@@ -140,8 +185,27 @@ class EventStream:
                 frame = await subscriber.queue.get()
                 await subscriber.send(frame)
         except (ConnectionError, OSError, asyncio.TimeoutError):
-            if self._subscribers.get(key) is subscriber:
-                del self._subscribers[key]
+            pass  # the connection went
+        except Exception:
+            # A writer that failed sends nothing more: forget the subscriber,
+            # rather than queue frames no task writes.
+            logger.exception("The event writer for subscriber %s failed", key)
+        if self._subscribers.get(key) is subscriber:
+            del self._subscribers[key]
+            _report_drops(key, subscriber, "its connection went")
+
+
+def _report_drops(key: Hashable, subscriber: _Subscriber, why: str) -> None:
+    """Warn how many events the subscriber lost since the last such warning."""
+    if subscriber.unreported:
+        logger.warning(
+            "Subscriber %s lost %d events (%d in all) before %s",
+            key,
+            subscriber.unreported,
+            subscriber.dropped,
+            why,
+        )
+        subscriber.unreported = 0
 
 
 def _running_loop() -> asyncio.AbstractEventLoop | None:

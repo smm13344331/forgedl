@@ -322,7 +322,7 @@ def test_a_progress_interval_outside_100_to_200_is_refused(wrong) -> None:
 
 @pytest.mark.parametrize("value", ["50", "250", '"fast"'])
 def test_a_config_file_with_a_wrong_progress_interval_is_refused_with_a_message(
-    value: str, tmp_path: Path, monkeypatch, capsys
+    value: str, tmp_path: Path, monkeypatch, caplog
 ) -> None:
     """The service loads its config at start: a wrong interval there is refused
     with the message in its log, and the defaults apply."""
@@ -333,7 +333,13 @@ def test_a_config_file_with_a_wrong_progress_interval_is_refused_with_a_message(
         f"progress_interval_ms = {value}\n", encoding="utf-8"
     )
 
-    assert manager.load_config() == DownloadConfig()
-    printed = capsys.readouterr().out
-    assert "Error loading config: progress_interval_ms must be" in printed
-    assert "from 100 to 200" in printed
+    with caplog.at_level("ERROR", logger="forgedl.config"):
+        assert manager.load_config() == DownloadConfig()
+    [record] = caplog.records
+    assert record.levelname == "ERROR"
+    message = record.getMessage()
+    assert message.startswith(
+        f"Error loading config {manager.config_file}: progress_interval_ms must be"
+    )
+    assert "from 100 to 200" in message
+    assert message.endswith("; the defaults apply")
