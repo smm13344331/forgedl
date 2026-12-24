@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import NoReturn
 
 import typer
-from rich import markup
 from rich.console import Console
 from rich.progress import (
     BarColumn,
@@ -25,6 +24,7 @@ from rich.table import Table
 
 from . import api, logs
 from .downloader import DownloadManager  # noqa: F401  (tests patch cli.DownloadManager)
+from .markup import escape as _escape
 from .models import ChunkStatus
 from .progress import DownloadProgress
 from .utils import is_http_url, read_url_file
@@ -93,23 +93,6 @@ def _forgedl(
     ),
 ) -> None:
     """A simple and reliable command-line download manager."""
-
-
-def _escape(text: str) -> str:
-    r"""Return ``text`` as Rich markup that prints as written.
-
-    The value must end its markup or be followed by plain text, never by a tag:
-    a style that runs to the value's end is left open (Rich closes it at the
-    end of the text). A part Rich would read as a tag, as ``[hd]``, is escaped
-    (#17). ``rich.markup.escape`` also doubles one trailing backslash, so that a
-    tag after the value is not escaped by it; with no tag after it, Rich prints
-    both, and a file ``back\`` printed as ``back\\`` (#44). That added
-    backslash is taken off again.
-    """
-    escaped = markup.escape(text)
-    if escaped.endswith("\\\\") and not text.endswith("\\\\"):
-        escaped = escaped[:-1]
-    return escaped
 
 
 def _when(timestamp: float | None) -> str:
@@ -1531,7 +1514,7 @@ def browser_install(
     try:
         folder = extension_dir()
     except FileNotFoundError as exc:
-        console.print(f"[red]Error:[/] {markup.escape(str(exc))}")
+        console.print(f"[red]Error:[/] {_escape(str(exc))}")
         raise typer.Exit(code=1) from exc
 
     for browser in chosen:
@@ -1550,14 +1533,14 @@ def browser_install(
 
 def _say(text: str) -> None:
     """Print plain text, a path in it unbroken so it can be copied."""
-    console.print(markup.escape(text), soft_wrap=True)
+    console.print(_escape(text), soft_wrap=True)
 
 
 def _open_in_firefox(setup, places, program, folder: Path, xpi: Path | None) -> None:
     """Open the signed extension file in Firefox, which asks to Add it."""
     version = api.client_version()
     if xpi is not None and not xpi.is_file():
-        console.print(f"[red]Error:[/] {markup.escape(str(xpi))} is not a file.")
+        console.print(f"[red]Error:[/] {_escape(str(xpi))} is not a file.")
         raise typer.Exit(code=1)
     try:
         signed = xpi or setup.signed_file(version, places)
