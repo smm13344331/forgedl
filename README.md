@@ -33,7 +33,9 @@ its dev tools from `uv.lock` and runs the tests.
 Running `forgedl` without arguments launches an interactive CLI dashboard that:
 - Starts the background download service if it is not running, and connects to it
 - Displays downloads in real-time, from the service's event stream: a snapshot
-  of every download when it connects, then each change as it happens
+  of every download when it connects, then each change as it happens (a
+  running download's progress up to 10 times a second, see
+  `progress_interval_ms` below), redrawing only when something changed
 - Allows download management through typed commands
 - Shows download status, progress, and speed
 - Shows when the service is gone (`DISCONNECTED`), reconnects by itself when it
@@ -109,7 +111,14 @@ max_http_requests = 16             # Max total HTTP requests
 timeout = 30.0                     # Connection timeout in seconds
 retry_attempts = 3                 # Retry attempts on failure
 bandwidth_limit = 1048576          # 1 MiB/s limit (unset for unlimited)
+progress_interval_ms = 100         # Time between progress updates, 100 to 200
 ```
+
+`progress_interval_ms` sets how often the service sends a running download's
+progress to the dashboard and `download --watch`: every 100 ms (10 times a
+second) by default, and from 100 to 200 ms (10 to 5 times a second). A value
+outside that range is refused: the service writes why in its log
+(`service.log` in its runtime folder) and starts with the default settings.
 
 Database: `~/.local/share/forgedl/downloads.db`
 

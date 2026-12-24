@@ -71,6 +71,10 @@ SETTINGS: tuple[Setting, ...] = (
         "Reserved, not used yet",
     ),
     Setting(
+        "progress_interval_ms", "progress-interval", "int",
+        "Milliseconds between two progress updates of a download (100 to 200)",
+    ),
+    Setting(
         "download_dir", "output-dir", "path",
         "Default folder for downloads",
         ("download-dir", "dir"),

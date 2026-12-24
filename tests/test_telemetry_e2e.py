@@ -307,8 +307,17 @@ async def test_progress_flows_to_a_subscriber(isolated_service, slow_stream_serv
     assert len(progress) >= 2, f"too few progress events: {len(progress)}"
     shown = [p.progress for p in progress]
     assert any(b > a for a, b in zip(shown, shown[1:], strict=False)), shown[:10]
-    assert progress[-1].downloaded_bytes == FILE_SIZE
-    assert progress[-1].progress == 100.0
+    # A change still waiting for its update when the download completes rides
+    # in the ``completed`` record instead (#5): that carries the end.
+    completed = [
+        e.body.download for e in events
+        if e.type is EventType.COMPLETED and e.body.download.id == dl_id
+    ]
+    assert completed[-1].downloaded_bytes == FILE_SIZE
+    assert completed[-1].progress == 100.0
+    assert types.index(EventType.COMPLETED) > max(
+        i for i, e in enumerate(events) if e.type is EventType.PROGRESS
+    ), "no progress update after the download completed"
 
     state = StreamState(decoder)
     for message in sub.messages:
@@ -317,20 +326,29 @@ async def test_progress_flows_to_a_subscriber(isolated_service, slow_stream_serv
     assert state.downloads[dl_id].downloaded_bytes == FILE_SIZE
 
 
-async def test_chunk_events_flow(isolated_service, slow_stream_server, tmp_path):
-    """Chunk-level events are delivered, and fold into the download's chunks."""
+async def test_chunk_changes_ride_in_progress_updates(
+    isolated_service, slow_stream_server, tmp_path
+):
+    """A chunk's changes reach the client inside its download's ``progress``
+    updates (#5: no ``chunk_progress`` event), each with the sample's time,
+    and fold into the download's chunks."""
     lifecycle = isolated_service
     sub = await Subscriber.open(lifecycle)
     dl_id = await _add_download(lifecycle, f"{slow_stream_server}/g.bin", tmp_path)
     await sub.until(_of(dl_id, EventType.COMPLETED, EventType.ERROR))
     await sub.close()
 
-    chunk_events = [
-        m for m in sub.messages
-        if m["type"] == EventType.CHUNK_PROGRESS.value and m["data"]["download_id"] == dl_id
+    assert "chunk_progress" not in {m["type"] for m in sub.messages}
+    decoder = EventDecoder(log=pytest.fail)
+    updates = [
+        decoder.decode(m).body for m in sub.messages
+        if m["type"] == EventType.PROGRESS.value and m["data"]["download_id"] == dl_id
     ]
-    assert chunk_events, "expected chunk events"
-    state = StreamState(EventDecoder(log=pytest.fail))
+    with_chunks = [u for u in updates if u.chunks]
+    assert with_chunks, "expected progress updates carrying chunks"
+    times = [u.sampled_at for u in updates]
+    assert times == sorted(times) and len(set(times)) == len(times)
+    state = StreamState(decoder)
     for message in sub.messages:
         state.receive(message)
     chunks = state.downloads[dl_id].chunks

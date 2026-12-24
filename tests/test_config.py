@@ -8,6 +8,7 @@ import pytest
 
 from forgedl.config import ConfigManager
 from forgedl.models import DownloadConfig
+from forgedl.settings import parse_value, resolve_setting
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -279,6 +280,7 @@ def test_save_then_load_round_trip(
         retry_backoff_max=45.5,
         max_redirects=0,
         bandwidth_limit=bandwidth_limit,
+        progress_interval_ms=175,
     )
 
     manager.save_config(original)
@@ -286,3 +288,52 @@ def test_save_then_load_round_trip(
     assert_same_config(manager.load_config(), original)
     written = manager.get_config_path().read_text(encoding="utf-8")
     assert ("bandwidth_limit" in written) is (bandwidth_limit is not None)
+
+
+def test_progress_interval_is_one_setting(tmp_path: Path, monkeypatch) -> None:
+    """#5: the time between two progress updates of a download is one setting,
+    ``progress_interval_ms``: 100 by default (10 a second), 100 to 200 (10 to
+    5 a second) accepted, read from config.toml."""
+    assert DownloadConfig().progress_interval_ms == 100
+    for accepted in (100, 150, 200):
+        config = DownloadConfig(progress_interval_ms=accepted)
+        assert config.progress_interval_ms == accepted
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    manager = ConfigManager()
+    manager.config_dir.mkdir(parents=True)
+    manager.config_file.write_text("progress_interval_ms = 150\n", encoding="utf-8")
+    assert manager.load_config().progress_interval_ms == 150
+
+    setting = resolve_setting("progress-interval")
+    assert setting.key == "progress_interval_ms"
+    assert parse_value(setting, "150") == 150
+
+
+@pytest.mark.parametrize("wrong", [99, 201, 0, -100, 150.5, "150", True, None])
+def test_a_progress_interval_outside_100_to_200_is_refused(wrong) -> None:
+    with pytest.raises(ValueError) as refused:
+        DownloadConfig(progress_interval_ms=wrong)
+    assert str(refused.value) == (
+        "progress_interval_ms must be a whole number of milliseconds from 100 "
+        f"to 200 (10 to 5 progress updates a second), not {wrong!r}"
+    )
+
+
+@pytest.mark.parametrize("value", ["50", "250", '"fast"'])
+def test_a_config_file_with_a_wrong_progress_interval_is_refused_with_a_message(
+    value: str, tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """The service loads its config at start: a wrong interval there is refused
+    with the message in its log, and the defaults apply."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    manager = ConfigManager()
+    manager.config_dir.mkdir(parents=True)
+    manager.config_file.write_text(
+        f"progress_interval_ms = {value}\n", encoding="utf-8"
+    )
+
+    assert manager.load_config() == DownloadConfig()
+    printed = capsys.readouterr().out
+    assert "Error loading config: progress_interval_ms must be" in printed
+    assert "from 100 to 200" in printed

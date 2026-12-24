@@ -30,6 +30,7 @@ class ConfigManager:
         "retry_backoff_max",
         "max_redirects",
         "bandwidth_limit",
+        "progress_interval_ms",
     }
 
     def __init__(self) -> None:
@@ -112,6 +113,7 @@ class ConfigManager:
             "retry_backoff_base": config.retry_backoff_base,
             "retry_backoff_max": config.retry_backoff_max,
             "max_redirects": config.max_redirects,
+            "progress_interval_ms": config.progress_interval_ms,
         }
 
         # TOML has no null: no limit (None) leaves the key out, as the toml

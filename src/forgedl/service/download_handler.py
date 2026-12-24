@@ -11,6 +11,7 @@ Configuration Semantics:
 - max_redirects: Apply immediately to new downloads
 - bandwidth_limit: Apply to new downloads, requires service restart to affect
   existing running downloads
+- progress_interval_ms: Applies at once to the event stream's progress updates
 """
 
 import asyncio
@@ -27,7 +28,7 @@ from ..downloader import DownloadManager
 from ..models import Download, DownloadConfig, DownloadStatus
 from ..progress import ChunkProgress, DownloadProgress, ProgressCallbacks
 from ..utils import filename_from_url, get_database_path, get_next_download_id
-from .events import ChunkProgress as ChunkProgressEvent
+from .coalescer import ProgressCoalescer
 from .events import (
     ChunkState,
     DownloadChanged,
@@ -79,6 +80,13 @@ class DownloadService:
         # The event stream: a snapshot, then every change, to each subscriber.
         self.stream = EventStream(self.stream_snapshot)
 
+        # The running downloads' changes, sent as one ``progress`` update per
+        # download per interval (the config's ``progress_interval_ms``).
+        self.progress_updates = ProgressCoalescer(
+            self._progress_update,
+            lambda update: self.stream.publish(EventType.PROGRESS, update),
+        )
+
         # Configuration
         self.config: DownloadConfig | None = None
 
@@ -120,6 +128,7 @@ class DownloadService:
 
             # Load configuration
             self.config = self.config_manager.load_config()
+            self._apply_progress_interval(self.config)
 
             # Create download manager with progress callbacks
             self.download_manager = DownloadManager(
@@ -157,11 +166,17 @@ class DownloadService:
         )
         self.download_manager.set_max_concurrent_chunks(max_chunks)
 
-    def _create_progress_callbacks(self) -> ProgressCallbacks:
-        """The download manager's progress callbacks: each publishes an event.
+    def _apply_progress_interval(self, config: DownloadConfig) -> None:
+        """Send progress updates at the config's interval from now on."""
+        self.progress_updates.interval = config.progress_interval_ms / 1000
 
-        The download manager runs on the service's event loop, so these run
-        there too, in the order the downloads report.
+    def _create_progress_callbacks(self) -> ProgressCallbacks:
+        """The download manager's progress callbacks.
+
+        A download's or a chunk's bytes or state updates its telemetry and is
+        marked for the next ``progress`` update; the end of a download is
+        published at once. The download manager runs on the service's event
+        loop, so these run there too, in the order the downloads report.
         """
         return ProgressCallbacks(
             on_download_progress=self._on_progress,
@@ -239,11 +254,16 @@ class DownloadService:
         )
 
     def _publish_download(self, event_type: EventType, download_id: int) -> None:
-        """Publish the download's record as it is now in the database."""
+        """Publish the download's record as it is now in the database.
+
+        The record holds the download's changes that wait for its next
+        ``progress`` update, so they are dropped rather than sent after it.
+        """
         if self.database is None:
             return
         download = self.database.get_download(download_id)
         if download is not None:
+            self.progress_updates.discard(download_id)
             self.stream.publish(
                 event_type, DownloadChanged(self._download_state(download))
             )
@@ -251,14 +271,36 @@ class DownloadService:
     def _publish_removed(self, download_ids: list[int]) -> None:
         for download_id in download_ids:
             self._telemetry_collector.remove_download(download_id)
+            self.progress_updates.discard(download_id)
         if download_ids:
             self.stream.publish(EventType.REMOVED, Removed(tuple(download_ids)))
 
+    def _progress_update(
+        self, download_id: int, chunk_ids: frozenset[int], sampled_at: float
+    ) -> Progress | None:
+        """A download's ``progress`` update, built when it is sent: its live
+        numbers and the chunks in ``chunk_ids`` as they are now."""
+        telemetry = self._telemetry_collector
+        live = telemetry.get(download_id)
+        if live is None:
+            return None  # removed since it changed
+        chunks = (telemetry.chunk(download_id, c) for c in sorted(chunk_ids))
+        return Progress(
+            download_id=download_id,
+            downloaded_bytes=live.downloaded_bytes,
+            total_bytes=live.total_bytes,
+            progress=live.progress,
+            speed_bytes_per_sec=live.speed_bytes_per_sec,
+            status=live.status,
+            chunks=tuple(_chunk_state(c) for c in chunks if c is not None),
+            sampled_at=sampled_at,
+        )
+
     # -- progress callbacks ----------------------------------------------------
     def _on_progress(self, progress: DownloadProgress) -> None:
-        """A running download moved: update its telemetry and publish a
-        ``progress`` event built from it."""
-        live = self._telemetry_collector.update_download(
+        """A running download moved: update its telemetry and mark it for its
+        next ``progress`` update."""
+        self._telemetry_collector.update_download(
             download_id=progress.download_id,
             url=progress.url,
             output_path=progress.filename,
@@ -266,21 +308,14 @@ class DownloadService:
             downloaded_bytes=progress.downloaded_bytes,
             total_bytes=progress.total_bytes,
         )
-        self.stream.publish(
-            EventType.PROGRESS,
-            Progress(
-                download_id=live.id,
-                downloaded_bytes=live.downloaded_bytes,
-                total_bytes=live.total_bytes,
-                progress=live.progress,
-                speed_bytes_per_sec=live.speed_bytes_per_sec,
-                status=live.status,
-            ),
-        )
+        self.progress_updates.mark(progress.download_id)
 
     def _on_chunk_progress(self, download_id: int, chunk_progress: ChunkProgress) -> None:
-        """A chunk moved: update its telemetry and publish ``chunk_progress``."""
-        chunk = self._telemetry_collector.update_chunk(
+        """A chunk moved: update its telemetry and mark it for its download's
+        next ``progress`` update."""
+        if self._telemetry_collector.get(download_id) is None:
+            self._track(download_id)
+        self._telemetry_collector.update_chunk(
             download_id=download_id,
             chunk_id=chunk_progress.chunk_id,
             start_byte=chunk_progress.start_byte,
@@ -290,10 +325,26 @@ class DownloadService:
             retries=chunk_progress.retries,
             error=chunk_progress.error,
         )
-        self.stream.publish(
-            EventType.CHUNK_PROGRESS,
-            ChunkProgressEvent(download_id, _chunk_state(chunk)),
-        )
+        self.progress_updates.mark(download_id, chunk_progress.chunk_id)
+
+    def _track(self, download_id: int) -> None:
+        """Give the telemetry a download whose chunks report before it does.
+
+        A download in chunks reports its own bytes when a chunk ends; until
+        then its update carries the numbers of its record.
+        """
+        if self.database is None:
+            return
+        download = self.database.get_download(download_id)
+        if download is not None:
+            self._telemetry_collector.track(
+                download_id=download.id,
+                url=download.url,
+                output_path=str(download.output_path),
+                status=download.status.value,
+                downloaded_bytes=download.total_downloaded_bytes,
+                total_bytes=download.total_bytes,
+            )
 
     def _on_complete(self, download_id: int) -> None:
         """A download finished: record it, then publish ``completed``."""
@@ -707,6 +758,7 @@ class DownloadService:
             "retry_backoff_max": config.retry_backoff_max,
             "max_redirects": config.max_redirects,
             "bandwidth_limit": config.bandwidth_limit,
+            "progress_interval_ms": config.progress_interval_ms,
         }
 
     def set_config(self, params: dict) -> dict:
@@ -737,6 +789,7 @@ class DownloadService:
                 new_config.max_http_requests
             )
 
+        self._apply_progress_interval(new_config)
         self.config = new_config
 
         return {"status": "updated", "config": self._config_to_dict(new_config)}
@@ -808,6 +861,7 @@ class DownloadService:
                 if self.database is not None and self.lifecycle is not None and acquire_ok:
                     self.lifecycle.release_database_lock()
 
+        self.progress_updates.close()
         await self.stream.close()
         return {"status": "shutdown_complete"}
 

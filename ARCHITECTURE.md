@@ -247,6 +247,9 @@ class ProgressEvent:
 - Calculate file progress: `(sum(downloaded_bytes) / total_bytes) * 100`
 - Calculate ETA: `remaining_bytes / average_speed`
 - Emit events via async queue for non-blocking updates
+- On the service's event stream a download's changes, its chunks' with them,
+  go out as one `progress` update per interval, 100 ms by default (9.2,
+  `coalescer.py`)
 
 ## 9. Module Structure
 
@@ -338,9 +341,14 @@ connection that subscribes, the service's event stream.
     gets;
   - `added`, `paused`, `resumed` (a resume or a retry), `completed`, `error`,
     `cancelled`, `verified`: the download's whole record after the change;
-  - `progress`: a running download's bytes, `progress` (a percentage), speed
-    and status;
-  - `chunk_progress`: one chunk of a running download;
+  - `progress`: what changed in a running download in one interval (see
+    `coalescer.py`): its bytes, `progress` (a percentage), speed and status;
+    `chunks`, each chunk that changed since its last update, whole (id, byte
+    range, bytes done, status, retries, error); and `sampled_at`, when the
+    service took these numbers, in seconds on its monotonic clock. A client
+    derives a chunk's speed from two updates that carry it; the service
+    computes none. A chunk's change rides only here (the `chunk_progress`
+    event of #4 is retired);
   - `removed`: the ids of downloads whose records were deleted (`flush`).
 
   `EventDecoder` skips what it cannot read (an unknown type, another version, a
@@ -370,16 +378,38 @@ connection that subscribes, the service's event stream.
   check).
 - **`telemetry.py`** - `TelemetryCollector`, the live numbers of the running
   downloads from the progress callbacks. It feeds the stream: the service builds
-  its `progress` and `chunk_progress` events from it and lays it over the
-  database's records in a snapshot.
+  its `progress` updates from it and lays it over the database's records in a
+  snapshot.
+- **`coalescer.py`** - `ProgressCoalescer`: a running download reports every
+  64 KiB a chunk writes, far more often than a client can use. The progress
+  callbacks mark which downloads and which of their chunks changed; once an
+  interval the coalescer sends one `progress` update per download that changed,
+  built from the telemetry as it is then, with the chunks that changed in it.
+  - The interval is the config's `progress_interval_ms`: 100 ms (10 updates a
+    second) by default, 100 to 200 accepted; another value is refused with a
+    message (by `SET_CONFIG`, and at start in the service log). A change
+    applies at once.
+  - A change after a quiet interval goes out at once; those within the interval
+    after it go out together at its end, so a change reaches a client within
+    one interval. Each download sends at most one update an interval.
+  - Nothing changes, nothing is sent: no timer runs while no change waits.
+  - An event that carries a download's whole record (`completed`, `paused`,
+    `removed` ...) drops its waiting changes, which the record holds, so no
+    update follows it with older numbers.
+  - A download in chunks reports its own bytes when a chunk ends; until it
+    first does, its updates carry the numbers of its database record.
 
 The interactive app (`src/forgedl/interactive/`) is what `forgedl` opens with no
 arguments; the Textual `tui/` package of 9.1 was retired before it. Its
 `ServiceProducer` holds one subscription: it publishes each change to the app's
 state, asks for a fresh snapshot after a gap, and when the service goes it
 shows the app disconnected and reconnects with a backoff that doubles from
-0.25 s up to 5 s, rebuilding the list from the new snapshot. `download --watch`
-(`cli.WatchProgressHandler`) reads the same stream.
+0.25 s up to 5 s, rebuilding the list from the new snapshot. The app redraws
+when its state is published, so on each event (up to 10 progress updates a
+second per running download); it has no timer of its own, and nothing is
+redrawn while nothing changes. It keeps the chunks each update carries but does
+not draw them yet. `download --watch` (`cli.WatchProgressHandler`) reads the
+same stream.
 
 ## 9.3 The client API (`src/forgedl/api.py`)
 

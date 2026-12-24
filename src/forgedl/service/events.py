@@ -9,9 +9,11 @@ A client subscribes with the ``SUBSCRIBE`` request on the IPC socket. The
 service then sends, on that connection:
 
 1. a ``snapshot`` of every download with its chunks;
-2. after it, one event per change: ``added``, ``progress``, ``paused``,
-   ``resumed``, ``completed``, ``error``, ``cancelled``, ``verified``,
-   ``removed`` and ``chunk_progress``.
+2. after it, one event per change: ``added``, ``paused``, ``resumed``,
+   ``completed``, ``error``, ``cancelled``, ``verified`` and ``removed``;
+   and for a running download, ``progress``: at most one an interval (100 ms
+   by default), with the download's numbers and the chunks that changed in it
+   (:mod:`forgedl.service.coalescer`).
 
 Each is one IPC frame of type ``IPC_TYPE_EVENT`` whose JSON payload is::
 
@@ -34,7 +36,7 @@ from __future__ import annotations
 
 import enum
 import logging
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -61,7 +63,6 @@ class EventType(str, enum.Enum):
     CANCELLED = "cancelled"
     VERIFIED = "verified"
     REMOVED = "removed"
-    CHUNK_PROGRESS = "chunk_progress"
 
 
 # The events that carry a download's whole record after its status changed.
@@ -218,7 +219,17 @@ class DownloadChanged:
 
 @dataclass(frozen=True)
 class Progress:
-    """``progress``: a running download's bytes, percentage and speed."""
+    """``progress``: what changed in a running download in one interval.
+
+    The download's bytes, percentage, speed and status as they are now; the
+    chunks that changed since its last update (each whole: id, byte range,
+    bytes done, status, retries, error); and ``sampled_at``, when the service
+    took these numbers. ``sampled_at`` is in seconds on the service's
+    monotonic clock: only the difference between two updates means anything,
+    so a client derives a chunk's speed from two updates that carry it (the
+    difference of its bytes over the difference of their times). The service
+    computes no speed per chunk.
+    """
 
     download_id: int
     downloaded_bytes: int
@@ -226,6 +237,8 @@ class Progress:
     progress: float
     speed_bytes_per_sec: float
     status: str
+    chunks: tuple[ChunkState, ...] = ()
+    sampled_at: float = 0.0
 
     def to_wire(self) -> dict:
         return {
@@ -235,6 +248,8 @@ class Progress:
             "progress": self.progress,
             "speed_bytes_per_sec": self.speed_bytes_per_sec,
             "status": self.status,
+            "chunks": [chunk.to_wire() for chunk in self.chunks],
+            "sampled_at": self.sampled_at,
         }
 
     @classmethod
@@ -246,22 +261,9 @@ class Progress:
             progress=float(data["progress"]),
             speed_bytes_per_sec=float(data.get("speed_bytes_per_sec", 0.0)),
             status=str(data["status"]),
+            chunks=tuple(ChunkState.from_wire(c) for c in data.get("chunks") or ()),
+            sampled_at=float(data.get("sampled_at", 0.0)),
         )
-
-
-@dataclass(frozen=True)
-class ChunkProgress:
-    """``chunk_progress``: one chunk of a running download."""
-
-    download_id: int
-    chunk: ChunkState
-
-    def to_wire(self) -> dict:
-        return {"download_id": self.download_id, "chunk": self.chunk.to_wire()}
-
-    @classmethod
-    def from_wire(cls, data: dict) -> ChunkProgress:
-        return cls(int(data["download_id"]), ChunkState.from_wire(data["chunk"]))
 
 
 @dataclass(frozen=True)
@@ -278,13 +280,12 @@ class Removed:
         return cls(tuple(int(i) for i in data["download_ids"]))
 
 
-EventBody = Snapshot | DownloadChanged | Progress | ChunkProgress | Removed
+EventBody = Snapshot | DownloadChanged | Progress | Removed
 
 # The body class of each event type: the encoder and the decoder both use it.
 BODY_TYPES: dict[EventType, type] = {
     EventType.SNAPSHOT: Snapshot,
     EventType.PROGRESS: Progress,
-    EventType.CHUNK_PROGRESS: ChunkProgress,
     EventType.REMOVED: Removed,
     **{event_type: DownloadChanged for event_type in DOWNLOAD_EVENTS},
 }
@@ -466,12 +467,7 @@ class StreamState:
                     progress=body.progress,
                     speed_bytes_per_sec=body.speed_bytes_per_sec,
                     status=body.status,
-                )
-        elif event.type is EventType.CHUNK_PROGRESS:
-            current = self.downloads.get(body.download_id)
-            if current is not None:
-                self.downloads[body.download_id] = replace(
-                    current, chunks=_with_chunk(current.chunks, body.chunk)
+                    chunks=_with_chunks(current.chunks, body.chunks),
                 )
         elif event.type is EventType.REMOVED:
             for download_id in body.download_ids:
@@ -482,11 +478,15 @@ class StreamState:
         return [self.downloads[i] for i in sorted(self.downloads)]
 
 
-def _with_chunk(
-    chunks: Iterable[ChunkState], chunk: ChunkState
+def _with_chunks(
+    chunks: tuple[ChunkState, ...], changed: tuple[ChunkState, ...]
 ) -> tuple[ChunkState, ...]:
+    """The chunks with the changed ones put in, in id order."""
+    if not changed:
+        return chunks
     by_id = {c.id: c for c in chunks}
-    by_id[chunk.id] = chunk
+    for chunk in changed:
+        by_id[chunk.id] = chunk
     return tuple(by_id[i] for i in sorted(by_id))
 
 
@@ -495,7 +495,6 @@ __all__ = [
     "DOWNLOAD_EVENTS",
     "STREAM_VERSION",
     "SUBSCRIBE",
-    "ChunkProgress",
     "ChunkState",
     "DownloadChanged",
     "DownloadState",
