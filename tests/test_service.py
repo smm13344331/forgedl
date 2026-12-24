@@ -379,6 +379,7 @@ class TestIPCReliability:
 
         finally:
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(5.0)
             try:
                 sock.connect(str(socket_path))
                 payload = json.dumps({"id": "shutdown", "method": "SHUTDOWN", "params": {}}).encode()
@@ -499,6 +500,7 @@ class TestIPCReconnectionSync:
         finally:
             # Cleanup
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(5.0)
             try:
                 sock.connect(str(socket_path))
                 payload = json.dumps({"id": "shutdown", "method": "SHUTDOWN", "params": {}}).encode()
@@ -565,6 +567,7 @@ class TestIPCReconnectionSync:
         finally:
             # Cleanup
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(5.0)
             try:
                 sock.connect(str(socket_path))
                 payload = json.dumps({"id": "shutdown", "method": "SHUTDOWN", "params": {}}).encode()
@@ -745,13 +748,11 @@ class TestLifecycleEventRecovery:
 
         assert hasattr(DownloadService, 'get_snapshot')
 
-    def test_event_log_is_cleared_on_init(self) -> None:
+    def test_event_log_is_cleared_on_init(self, tmp_path: Path) -> None:
         """Verify event log is properly initialized."""
-        from pathlib import Path
-
         from forgedl.service.download_handler import DownloadService, ServiceLifecycle
 
-        lifecycle = ServiceLifecycle(str(Path('/tmp/test_rec')))
+        lifecycle = ServiceLifecycle(str(tmp_path / "rec"))
         service = DownloadService(lifecycle)
 
         # Event log should be empty initially
@@ -792,21 +793,24 @@ class TestELifecycleReconciliation:
 
     # --- 1. Shared locks allow concurrent readers ----------------------
 
-    def test_shared_locks_allow_concurrent_readers(self) -> None:
+    # The raw flock tests below use a lock file of their own under tmp_path: a
+    # fixed path shared by every run on the machine is missing on a clean one
+    # and can be held by another run, which made them fail in a full run.
+
+    def test_shared_locks_allow_concurrent_readers(self, tmp_path: Path) -> None:
         """Two shared locks can be held simultaneously on the same fd."""
         import fcntl
         import os
 
-        fd = os.open("/tmp/opencode/_e2_shared.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        fd = os.open(tmp_path / "e2_shared.lock", os.O_RDWR | os.O_CREAT, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
             fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
             # If we got here without BlockingIOError, two readers coexist.
-            assert True
         except BlockingIOError:
             pytest.fail("Shared locks must be reentrant/concurrent")
         finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            # Closing the only fd drops its lock, even if a flock call failed.
             os.close(fd)
 
     def test_service_shared_locks_are_reentrant(self, tmp_path: Path) -> None:
@@ -819,25 +823,24 @@ class TestELifecycleReconciliation:
 
     # --- 2. Exclusive locks exclude readers and writers ----------------
 
-    def test_exclusive_lock_excludes_reader(self) -> None:
+    def test_exclusive_lock_excludes_reader(self, tmp_path: Path) -> None:
         """Two fds on the same file: exclusive blocks shared."""
         import fcntl
         import os
 
-        path = "/tmp/opencode/_e2_excl.lock"
+        path = tmp_path / "e2_excl.lock"
         fd1 = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
-        fd2 = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
         try:
-            fcntl.flock(fd1, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fd2 = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
             try:
-                fcntl.flock(fd2, fcntl.LOCK_SH | fcntl.LOCK_NB)
-                pytest.fail("Shared lock must not be acquired under exclusive lock")
-            except BlockingIOError:
-                pass  # Expected
+                fcntl.flock(fd1, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(fd2, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            finally:
+                os.close(fd2)
         finally:
-            fcntl.flock(fd1, fcntl.LOCK_UN)
+            # Closing each fd drops any lock it holds, even after a failure.
             os.close(fd1)
-            os.close(fd2)
 
     def test_exclusive_lock_excludes_reader_via_service(self, tmp_path: Path) -> None:
         """A second ServiceLifecycle sharing the runtime dir is blocked by an
@@ -888,11 +891,11 @@ class TestELifecycleReconciliation:
         finally:
             holder.release_database_lock()
 
-    def test_lock_released_after_exception(self) -> None:
+    def test_lock_released_after_exception(self, tmp_path: Path) -> None:
         """If the wrapped op raises, the shared lock is still released."""
         from forgedl.service.lifecycle import ServiceLifecycle
 
-        lifecycle = ServiceLifecycle("/tmp/opencode/_e2_exc_lock")
+        lifecycle = ServiceLifecycle(str(tmp_path / "e2_exc_lock"))
         assert lifecycle.acquire_database_shared_lock() is True
         try:
             with lifecycle.database_shared_lock():
@@ -1016,7 +1019,7 @@ class TestELifecycleReconciliation:
     def test_event_log_is_bounded(self, tmp_path: Path) -> None:
         from forgedl.service.download_handler import DownloadService, ServiceLifecycle
 
-        lifecycle = ServiceLifecycle("/tmp/opencode/_e2_bounded")
+        lifecycle = ServiceLifecycle(str(tmp_path / "e2_bounded"))
         service = DownloadService(lifecycle)
         service.MAX_EVENT_LOG_SIZE = 3
 
@@ -1133,13 +1136,13 @@ class TestELifecycleReconciliation:
         assert DownloadService.LIFECYCLE_QUEUE_MAX_SIZE > 0
         assert DownloadService.LIFECYCLE_QUEUE_MAX_SIZE < DownloadService.EVENT_QUEUE_MAX_SIZE
 
-    def test_notification_queue_can_saturate(self) -> None:
+    def test_notification_queue_can_saturate(self, tmp_path: Path) -> None:
         """Filling the bounded lifecycle queue raises QueueFull."""
         import asyncio
 
         from forgedl.service.download_handler import DownloadService, ServiceLifecycle
 
-        lifecycle = ServiceLifecycle("/tmp/opencode/_e2_queue_sat")
+        lifecycle = ServiceLifecycle(str(tmp_path / "e2_queue_sat"))
         service = DownloadService(lifecycle)
         service._lifecycle_queue = asyncio.Queue(maxsize=service.LIFECYCLE_QUEUE_MAX_SIZE)
 
@@ -1221,11 +1224,11 @@ class TestELifecycleReconciliation:
 
     # --- 12. Startup synchronization consistency -----------------------
 
-    def test_snapshot_shape_consistent(self) -> None:
+    def test_snapshot_shape_consistent(self, tmp_path: Path) -> None:
         """The snapshot dict has the documented keys and types."""
         from forgedl.service.download_handler import DownloadService, ServiceLifecycle
 
-        lifecycle = ServiceLifecycle("/tmp/opencode/_e2_snapshot")
+        lifecycle = ServiceLifecycle(str(tmp_path / "e2_snapshot"))
         service = DownloadService(lifecycle)
 
         snapshot = service.get_snapshot()
@@ -1854,6 +1857,7 @@ class TestRestartDatabasePreservation:
             socket_path = tmp_path / "runtime" / "forgedl.sock"
             if self._wait_socket(socket_path):
                 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sock.settimeout(5.0)
                 sock.connect(str(socket_path))
                 resp = self._request(sock, "HEALTH", {}, "health")
                 sock.close()
@@ -1881,6 +1885,7 @@ class TestRestartDatabasePreservation:
         try:
             assert self._wait_socket(socket_path), "first service socket missing"
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(5.0)
             sock.connect(str(socket_path))
             resp = self._request(sock, "GET_DOWNLOAD", {"download_id": 1}, "get")
             sock.close()
@@ -1897,6 +1902,7 @@ class TestRestartDatabasePreservation:
         try:
             assert self._wait_socket(socket_path), "second service socket missing"
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(5.0)
             sock.connect(str(socket_path))
             resp = self._request(sock, "GET_DOWNLOAD", {"download_id": 1}, "get2")
             sock.close()
@@ -1934,6 +1940,7 @@ class TestRestartDatabasePreservation:
         try:
             assert self._wait_socket(socket_path), "service socket missing"
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(5.0)
             sock.connect(str(socket_path))
             resp = self._request(sock, "GET_DOWNLOAD", {"download_id": 1}, "get")
             sock.close()
@@ -1959,6 +1966,7 @@ class TestRestartDatabasePreservation:
             # is present and seeded, so the record is queryable (no empty DB).
             if self._wait_socket(socket_path):
                 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sock.settimeout(5.0)
                 sock.connect(str(socket_path))
                 resp = self._request(sock, "GET_DOWNLOAD", {"download_id": 1},
                                      "get")

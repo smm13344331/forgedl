@@ -291,7 +291,7 @@ class TestProgressTracker:
         assert len(download_progress) == 2
         assert len(chunk_progress) == 2
 
-    def test_speed_calculation(self) -> None:
+    def test_speed_calculation(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Test speed calculation using time control."""
         callbacks = ProgressCallbacks()
         tracker = ProgressTracker(callbacks)
@@ -304,8 +304,7 @@ class TestProgressTracker:
         callbacks._on_download_progress = capture
 
         # Mock time to control speed calculation
-        original_monotonic = time.monotonic
-        time.monotonic = lambda: 0.0
+        monkeypatch.setattr(time, "monotonic", lambda: 0.0)
 
         tracker.update_download(
             download_id=1,
@@ -317,7 +316,7 @@ class TestProgressTracker:
         )
 
         # Move time forward
-        time.monotonic = lambda: 1.0
+        monkeypatch.setattr(time, "monotonic", lambda: 1.0)
 
         tracker.update_download(
             download_id=1,
@@ -328,12 +327,13 @@ class TestProgressTracker:
             status="downloading",
         )
 
-        time.monotonic = original_monotonic
-
         assert len(received_progress) == 2
-        # First update at t=0 with 100 bytes -> speed = 100/0 = inf or 0
-        # Second update at t=1 with 200 bytes -> speed = 200/1 = 200
-        assert received_progress[1].speed_bytes_per_sec == 200.0
+        # The speed is the rate between two measurements, not an average since
+        # the first one. The first update has nothing to compare with -> 0.
+        assert received_progress[0].speed_bytes_per_sec == 0.0
+        # Between t=0 and t=1 the download grew from 100 to 200 bytes:
+        # (200 - 100) / 1 = 100 bytes/s.
+        assert received_progress[1].speed_bytes_per_sec == 100.0
 
     def test_completion_callback(self) -> None:
         """Test completion callback dispatch."""

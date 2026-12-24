@@ -9,9 +9,7 @@ import asyncio
 import json
 import socket
 import struct
-import tempfile
 import time
-from pathlib import Path
 
 import pytest
 from aiohttp import web
@@ -73,12 +71,15 @@ async def slow_stream_server():
 
     app = web.Application()
     app.router.add_get("/{p:.*}", handler)
-    runner = web.AppRunner(app)
+    # A short shutdown timeout: a transfer still streaming at teardown is cut
+    # off instead of holding the test for aiohttp's default 60 s.
+    runner = web.AppRunner(app, shutdown_timeout=1.0)
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", 0)
     await site.start()
     port = site._server.sockets[0].getsockname()[1]
-    return f"http://127.0.0.1:{port}"
+    yield f"http://127.0.0.1:{port}"
+    await runner.cleanup()
 
 
 @pytest.fixture
@@ -105,10 +106,17 @@ async def isolated_service(tmp_path):
     lifecycle.release_singleton_lock()
 
 
+# Every blocking socket read in these tests is bounded by this many seconds.
+SOCKET_TIMEOUT = 10.0
+
+
 def _read_reply(sock, expected_id):
     """Read IPC frames from ``sock`` until the response for ``expected_id``
     arrives, discarding any ``INITIAL_SYNC`` event the server pushes on
     connect (which is delivered before the request reply).
+
+    The caller sets a timeout on ``sock``, so a silent server raises
+    ``TimeoutError`` instead of blocking forever.
     """
     while True:
         buf = b""
@@ -127,49 +135,49 @@ def _read_reply(sock, expected_id):
             body += chunk
 
         msg = json.loads(body if length else b"{}")
-        if msg.get("id") == expected_id and "result" in msg:
+        if msg.get("id") == expected_id and ("result" in msg or "error" in msg):
             return msg
 
 
-async def _add_download(lifecycle, url):
+def _request_sync(socket_path, request_id, method, params):
+    """Send one IPC request over a fresh blocking socket and return its reply."""
+    payload = json.dumps(
+        {"id": request_id, "method": method, "params": params}
+    ).encode()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(SOCKET_TIMEOUT)
+        sock.connect(str(socket_path))
+        sock.sendall(
+            struct.pack(">I", len(payload))
+            + struct.pack("<I", 1)  # IPC_TYPE_REQUEST
+            + payload
+        )
+        response = _read_reply(sock, request_id)
+    if response is None:
+        raise RuntimeError("IPC server closed the connection before replying")
+    return response
+
+
+async def _request(lifecycle, request_id, method, params):
+    """Send one IPC request from a worker thread.
+
+    The IPC server runs on this test's event loop, so a blocking socket read on
+    the loop itself would starve the server and never get a reply.
+    """
+    return await asyncio.to_thread(
+        _request_sync, lifecycle.get_socket_path(), request_id, method, params
+    )
+
+
+async def _add_download(lifecycle, url, out_dir):
     """Send ADD_DOWNLOAD and return the download_id."""
-    import threading
-
-    loop = asyncio.get_running_loop()
-    reply = loop.create_future()
-
-    out_dir = Path(tempfile.mkdtemp(prefix="fde2e-"))
-    out_file = out_dir / "f.bin"
-    def worker():
-        payload = json.dumps({
-            "id": "s", "method": "ADD_DOWNLOAD",
-            "params": {"url": url, "output_path": str(out_file)},
-        }).encode()
-        try:
-            s = socket.socket(socket.AF_UNIX)
-            s.settimeout(10)
-            s.connect(str(lifecycle.get_socket_path()))
-            s.sendall(
-                struct.pack(">I", len(payload))
-                + struct.pack("<I", 1)
-                + payload
-            )
-            response = _read_reply(s, "s")
-            s.close()
-            if response is None:
-                raise RuntimeError(
-                    "IPC server closed the connection before replying"
-                )
-            download_id = response["result"]["download_id"]
-            if not reply.done():
-                loop.call_soon_threadsafe(reply.set_result, download_id)
-        except BaseException as exc:
-            if not reply.done():
-                loop.call_soon_threadsafe(reply.set_exception, exc)
-
-    thread = threading.Thread(target=worker, daemon=True)
-    thread.start()
-    return await reply
+    response = await _request(
+        lifecycle,
+        "s",
+        "ADD_DOWNLOAD",
+        {"url": url, "output_path": str(out_dir / "f.bin")},
+    )
+    return response["result"]["download_id"]
 
 
 async def _read_one_event(reader, timeout=1.0):
@@ -179,36 +187,18 @@ async def _read_one_event(reader, timeout=1.0):
         return None
     length = struct.unpack(">I", header[:4])[0]
     mtype = struct.unpack("<I", header[4:8])[0]
-    payload = await reader.readexactly(length) if length else b"{}"
+    payload = (
+        await asyncio.wait_for(reader.readexactly(length), timeout=SOCKET_TIMEOUT)
+        if length
+        else b"{}"
+    )
     return mtype, json.loads(payload)
 
 
-def _read_event_dict(sock, timeout=1.0):
-    """Read a single event dictionary from socket."""
-    sock.settimeout(timeout)
-    try:
-        header = sock.recv(8)
-        if len(header) < 8:
-            return None
-        length = struct.unpack(">I", header[:4])[0]
-        mtype = struct.unpack("<I", header[4:8])[0]
-        if mtype != 3:  # IPC_TYPE_EVENT
-            return None
-        payload = b""
-        while len(payload) < length:
-            chunk = sock.recv(length - len(payload))
-            if not chunk:
-                break
-            payload += chunk
-        return json.loads(payload.decode("utf-8")) if payload else None
-    except Exception:
-        return None
-
-
-async def test_cli_watch_flows(isolated_service, slow_stream_server):
+async def test_cli_watch_flows(isolated_service, slow_stream_server, tmp_path):
     """Test that progress events flow to a client connected via raw socket."""
     lifecycle = isolated_service
-    dl_id = await _add_download(lifecycle, f"{slow_stream_server}/f.bin")
+    dl_id = await _add_download(lifecycle, f"{slow_stream_server}/f.bin", tmp_path)
 
     reader, writer = await asyncio.open_unix_connection(str(lifecycle.get_socket_path()))
     await _read_one_event(reader, timeout=1.0)  # INITIAL_SYNC
@@ -228,7 +218,9 @@ async def test_cli_watch_flows(isolated_service, slow_stream_server):
             d = msg["data"]
             seen_bytes.append(d["downloaded_bytes"])
             status = d["status"]
-            if status == "completed":
+            # Stop once the whole file is in: the last progress event need not
+            # carry status "completed" (the service signals DOWNLOAD_COMPLETE).
+            if status == "completed" or seen_bytes[-1] == 6 * 1024 * 1024:
                 break
 
     writer.close()
@@ -245,10 +237,10 @@ async def test_cli_watch_flows(isolated_service, slow_stream_server):
     assert seen_bytes[-1] == 6 * 1024 * 1024, f"final bytes {seen_bytes[-1]} != 6MiB"
 
 
-async def test_chunk_events_flows(isolated_service, slow_stream_server):
+async def test_chunk_events_flows(isolated_service, slow_stream_server, tmp_path):
     """Test that chunk-level events are delivered."""
     lifecycle = isolated_service
-    dl_id = await _add_download(lifecycle, f"{slow_stream_server}/g.bin")
+    dl_id = await _add_download(lifecycle, f"{slow_stream_server}/g.bin", tmp_path)
 
     # Use async socket to connect and read events
     reader, writer = await asyncio.open_unix_connection(str(lifecycle.get_socket_path()))
@@ -290,70 +282,24 @@ async def test_list_downloads_request(isolated_service):
     """Test LIST_DOWNLOADS request-response."""
     lifecycle = isolated_service
 
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.connect(str(lifecycle.get_socket_path()))
-
-    request = {
-        "id": "test-list",
-        "method": "LIST_DOWNLOADS",
-        "params": {}
-    }
-    payload = json.dumps(request).encode()
-    frame = (
-        struct.pack(">I", len(payload))
-        + struct.pack("<I", 1)  # IPC_TYPE_REQUEST
-        + payload
-    )
-    sock.sendall(frame)
-
-    # Read response
-    header = sock.recv(8)
-    length = struct.unpack(">I", header[:4])[0]
-    response_data = b""
-    while len(response_data) < length:
-        chunk = sock.recv(length - len(response_data))
-        response_data += chunk
-    response = json.loads(response_data.decode())
-
-    sock.close()
+    response = await _request(lifecycle, "test-list", "LIST_DOWNLOADS", {})
 
     assert "result" in response
     assert "downloads" in response["result"]
 
 
-async def test_get_download_request(isolated_service, slow_stream_server):
+async def test_get_download_request(isolated_service, slow_stream_server, tmp_path):
     """Test GET_DOWNLOAD request-response."""
     lifecycle = isolated_service
-    dl_id = await _add_download(lifecycle, f"{slow_stream_server}/test.bin")
+    dl_id = await _add_download(
+        lifecycle, f"{slow_stream_server}/test.bin", tmp_path
+    )
 
     await asyncio.sleep(0.5)  # Let some progress happen
 
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.connect(str(lifecycle.get_socket_path()))
-
-    request = {
-        "id": "test-get",
-        "method": "GET_DOWNLOAD",
-        "params": {"download_id": dl_id}
-    }
-    payload = json.dumps(request).encode()
-    frame = (
-        struct.pack(">I", len(payload))
-        + struct.pack("<I", 1)  # IPC_TYPE_REQUEST
-        + payload
+    response = await _request(
+        lifecycle, "test-get", "GET_DOWNLOAD", {"download_id": dl_id}
     )
-    sock.sendall(frame)
-
-    # Read response
-    header = sock.recv(8)
-    length = struct.unpack(">I", header[:4])[0]
-    response_data = b""
-    while len(response_data) < length:
-        chunk = sock.recv(length - len(response_data))
-        response_data += chunk
-    response = json.loads(response_data.decode())
-
-    sock.close()
 
     assert "result" in response
     assert "download" in response["result"]

@@ -23,6 +23,7 @@ dependencies = [
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
+    "pytest-timeout>=2.3",
     "ruff>=0.8",
 ]
 
@@ -37,6 +38,8 @@ testpaths = ["tests"]
 python_files = ["test_*.py"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+# A hung test fails after 60 s instead of stalling the run (pytest-timeout).
+timeout = 60
 
 [tool.ruff]
 line-length = 88
