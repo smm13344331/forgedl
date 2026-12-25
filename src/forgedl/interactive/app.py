@@ -50,15 +50,17 @@ from rich.text import Text
 
 from ..api import (
     AsyncEventStream,
+    DownloadInfo,
     DownloadNotFound,
     ServiceError,
     ServiceRefused,
     UnexpectedReply,
+    Verification,
     get_lifecycle,
 )
 from ..markup import escape
 from ..models import DownloadStatus
-from ..utils import read_url_file
+from ..utils import format_time, read_url_file
 from .app_state import AppSnapshot, AppState, DownloadView
 from .command_interface import CommandExecutorProtocol, CommandInterface, ParsedCommand
 from .producer import ServiceProducer
@@ -105,7 +107,8 @@ def _local_feedback(parsed: ParsedCommand):
     if parsed.command == "help":
         return _help_feedback(parsed)
     if parsed.command == "clear":
-        return _text_rich("[dim]Output cleared.[/]")
+        # Nothing to show: the dashboard empties its output area (_on_enter).
+        return Text()
     if parsed.command in ("exit", "quit"):
         return _text_rich("[yellow]Exiting dashboard...[/]")
     return None
@@ -286,6 +289,7 @@ class CommandExecutor(CommandExecutorProtocol):
             lines.append(f"  Total: {dl.total_bytes:,} bytes")
         if dl.error:
             lines.append(f"  Error: {escape(str(dl.error))}")
+        lines.extend(_verification_lines(dl))
         return _text_rich("\n".join(lines))
 
     # -- mutations -------------------------------------------------------
@@ -314,8 +318,8 @@ class CommandExecutor(CommandExecutorProtocol):
             return _text_rich(f"[red]Error {parsed.command} download #{download_id}:[/] {exc}", "red")
         else:
             if parsed.command == "verify":
-                success = bool(result.verified)
-            elif result.status is None:
+                return _verify_feedback(download_id, result)
+            if result.status is None:
                 return _text_rich(f"[yellow]{parsed.command} #{download_id}: no confirmation[/]", "yellow")
             elif parsed.command in ("pause",):
                 success = result.status == "paused"
@@ -326,14 +330,9 @@ class CommandExecutor(CommandExecutorProtocol):
             elif parsed.command in ("retry",):
                 success = result.status == "scheduled"
         if success:
-            if parsed.command == "verify":
-                sha = escape(str(result.sha256 or ""))
-                return _text_rich(f"[green]Verified download #{download_id}:[/] SHA-256={sha}", "green")
             return _text_rich(f"[green]{parsed.command.capitalize()} download #{download_id}[/]", "green")
-        return _text_rich(
-            f"[red]Error {parsed.command} download #{download_id}:[/] {escape(str(msg)) or 'unknown error'}",
-            "red",
-        )
+        reason = escape(str(msg)) if msg else "unknown error"
+        return _text_rich(f"[red]Error {parsed.command} download #{download_id}:[/] {reason}", "red")
 
     # -- flush / help ----------------------------------------------------
     async def _run_flush(self, parsed: ParsedCommand, interface: CommandInterface):
@@ -354,6 +353,63 @@ class CommandExecutor(CommandExecutorProtocol):
             return _text_rich(f"[yellow]Would delete {len(downloads)} download record(s)[/]", "yellow")
         completed_count = sum(1 for d in downloads if d.status == "completed")
         return _text_rich(f"[yellow]Would delete {completed_count} completed download record(s)[/]", "yellow")
+
+
+def _verify_feedback(download_id: int, result: Verification) -> Text:
+    """A verify's answer, as the CLI's ``verify`` gives it: a file that fails
+    says why, with its size and SHA-256."""
+    if result.verified:
+        sha = escape(str(result.sha256 or ""))
+        return _text_rich(f"[green]Verified download #{download_id}:[/] SHA-256={sha}", "green")
+    if result.verified is None:
+        return _text_rich(f"[yellow]verify #{download_id}: no confirmation[/]", "yellow")
+    reason = escape(str(result.verification_error or "Verification failed"))
+    lines = [f"[red]Download #{download_id} verification failed:[/] {reason}"]
+    if result.actual_size is not None:
+        lines.append(f"  Actual size: {result.actual_size:,} bytes")
+    sha = escape(str(result.sha256 or ""))
+    if sha and result.sha256_changed and result.stored_sha256:
+        lines.append(f"  Calculated SHA-256: {sha}")
+        lines.append(f"  Stored SHA-256:     {escape(result.stored_sha256)}")
+    elif sha and result.expected_sha256:
+        lines.append(f"  Calculated SHA-256: {sha}")
+        lines.append(f"  Expected SHA-256:   {escape(result.expected_sha256)}")
+    elif sha:
+        lines.append(f"  SHA-256: {sha}")
+    return _text_rich("\n".join(lines), "red")
+
+
+def _verification_lines(dl: DownloadInfo) -> list[str]:
+    """A download's verification in ``info``, as the CLI's ``info`` gives it:
+    a verify that failed shows why, never VERIFIED, even when an earlier one
+    passed."""
+    if dl.verification_error:
+        lines = [
+            "  Verification:",
+            "    Status: [red]FAILED[/]",
+            f"    Verification error: {escape(str(dl.verification_error))}",
+        ]
+        if dl.verified_at:
+            lines.append(f"    Last passed: {format_time(dl.verified_at)}")
+        return lines
+    if not dl.verified_at:
+        return ["  Verification: Not performed"]
+    lines = [
+        "  Verification:",
+        "    Status: [green]VERIFIED[/]",
+        f"    Verified at: {format_time(dl.verified_at)}",
+    ]
+    if dl.sha256:
+        lines.append(f"    SHA-256: {escape(dl.sha256)}")
+    if dl.actual_size:
+        lines.append(f"    Actual size: {dl.actual_size:,} bytes")
+    if dl.sha256 and dl.expected_sha256:
+        if dl.sha256 == dl.expected_sha256:
+            lines.append("    Checksum match: [green]YES[/]")
+        else:
+            lines.append("    Checksum match: [red]NO[/]")
+            lines.append(f"    Expected: {escape(dl.expected_sha256)}")
+    return lines
 
 
 def _help_feedback(parsed: ParsedCommand):
@@ -461,7 +517,12 @@ class InteractiveDashboard:
     def _on_enter(self, buf) -> None:
         """Buffer accept-handler: pressing Enter submits the command."""
         text = self.command.text
+        command = self.command.parse(text).command
         result = self.command.submit()
+        if command == "clear":
+            # A typed 'clear' empties the output area, as Ctrl+L does.
+            self._clear_output()
+            return
         if result is not None:
             feedback_text = getattr(result, "plain", getattr(result, "text", "")) or ""
             if feedback_text.strip():
