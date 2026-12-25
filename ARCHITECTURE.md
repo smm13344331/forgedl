@@ -303,7 +303,9 @@ service does not use it.
    `timeout` (5 seconds when it gives none, and on a signal: `SHUTDOWN_TIMEOUT`), then
    cancels the rest, which leaves them paused; closes the event stream; stops
    listening; and removes the socket and pid files (`DownloadService.shutdown`). The
-   first request or signal sets the timeout (`Shutdown`); a later one changes nothing.
+   first request or signal sets the wait's deadline (`Shutdown`, `StopDeadline`); a
+   later one can bring it closer, never put it off, so a `service stop -t 0` sent
+   while a `service stop -t 30` waits stops the service at once.
 
 A start that fails logs its error and traceback, removes the socket and pid files and
 exits 1 (section 11.5).
@@ -860,7 +862,8 @@ These are apart:
   wait for running downloads (section 6.1), and waits for the socket to close: that
   long and 2 seconds more (`STOP_GRACE`), so it never gives up while the service still
   waits. `service restart` does the same with its own `--timeout` (10 s) and 3 seconds
-  more (`RESTART_STOP_GRACE`) before it starts a new service. A download the stop
+  more (`RESTART_STOP_GRACE`) before it starts a new service, whose start waits that
+  long too, and at least `START_TIMEOUT` (10 s, `service start`'s). A download the stop
   paused stays paused until `forgedl resume` (#39).
 
 Only the service removes its runtime files. The pid file is for information only;

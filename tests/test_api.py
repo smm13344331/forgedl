@@ -446,6 +446,14 @@ class TestTheService:
         with pytest.raises(api.ShutdownFailed):
             api.stop_service(lifecycle=lifecycle)
 
+    @pytest.mark.parametrize("timeout", [float("inf"), float("nan"), -1.0])
+    def test_a_timeout_the_service_would_refuse_is_not_sent(self, timeout) -> None:
+        """#69: the stop says why, instead of the service's refusal."""
+        lifecycle = FakeLifecycle()
+        with pytest.raises(ValueError, match="a number of seconds, 0 or more"):
+            api.stop_service(timeout, lifecycle)
+        assert lifecycle.shutdowns == 0 and lifecycle.running
+
     def test_status(self, monkeypatch) -> None:
         stopped = api.service_status(FakeLifecycle(running=False))
         assert not stopped.running and stopped.health is None

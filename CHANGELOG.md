@@ -198,6 +198,17 @@ is made.
   `Actual size: 4,096 bytes`, the folder's own size, where `verify --all` says
   `its destination is not a file`. `verify --all` names a completed download whose
   destination became a folder the same way (#77).
+- A `service stop -t 0` sent while a `service stop -t 30` waits for a download stops
+  the service at once: a later stop can shorten the service's wait, never lengthen
+  it. The service kept the first timeout, so the second command gave up after 2 s
+  with `Service did not stop within timeout.` and exited 1 (#69).
+- `service restart -t 0` while a download runs pauses it and starts the new service:
+  the start waits at least 10 s, as `service start`, whatever the restart's
+  `--timeout`. It stopped the service, then gave the start 0 s, which always fails,
+  so it exited 1 with no service running (#69).
+- `service stop` and `service restart` refuse `--timeout inf` with exit 2 and say
+  why, as they refuse `nan`. It passed their check, the service refused it, and the
+  command printed only `Error: Failed to send shutdown request.` (#69).
 - The interactive app's `q`, and `exit` or `quit` in any case, such as `EXIT` or
   `Quit`, leave the app: they printed `Exiting dashboard...` and the app stayed open,
   as only a lower-case `exit` or `quit` left (#80).
