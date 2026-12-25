@@ -345,6 +345,47 @@ async def test_list_and_info_show_a_paused_download_at_its_chunks_bytes(
     assert progress["result"]["progress"]["downloaded_bytes"] == held
 
 
+async def test_a_resume_counts_the_bytes_its_chunks_kept_from_its_start(
+    service, server, tmp_path
+):
+    """#89: a download in chunks paused with every chunk part-way, then resumed
+    with ``max_concurrent_chunks_per_file`` lowered from 4 to 2. Each unfinished
+    chunk counted 0 bytes until it started again, so its kept bytes arrived as
+    new: a speed many times the real one for about a second, and ``list`` and
+    ``info`` short by the bytes of the chunks that wait for a place. While the
+    resumed transfers send nothing yet, the download shows every kept byte and
+    no speed."""
+    svc, lifecycle = service
+    dl_id = await _add_download(lifecycle, server.url, tmp_path, "held.bin")
+    await server.allow(FIRST_HOLD)
+    await _until(lambda: server.holding_at(FIRST_HOLD), "the hold")
+    reply = await _request(lifecycle, "p", "PAUSE_DOWNLOAD", {"download_id": dl_id})
+    assert reply["result"]["status"] == "paused"
+    await _until(lambda: dl_id not in svc.download_tasks, "the paused task's end")
+
+    await server.allow(0)  # the resumed transfers send nothing until let go
+    svc.config = DownloadConfig(max_concurrent_chunks_per_file=2)
+    reply = await _request(lifecycle, "r", "RESUME_DOWNLOAD", {"download_id": dl_id})
+    assert reply["result"]["status"] == "resumed"
+    telemetry = svc._telemetry_collector
+    await _until(
+        lambda: sum(
+            c.status == "downloading" for c in telemetry.chunks(dl_id).values()
+        ) == 2,
+        "two chunks started again",
+    )
+
+    assert telemetry.get(dl_id).speed_bytes_per_sec == 0
+    held = CHUNKS * FIRST_HOLD
+    listed, record = await _until_shown(lifecycle, dl_id, held)
+    assert listed["status"] == record["status"] == "downloading"
+
+    await server.allow(SIZE)
+    await _until(lambda: dl_id not in svc.download_tasks, "the download's end")
+    assert svc.database.get_download(dl_id).status is DownloadStatus.COMPLETED
+    assert (tmp_path / "held.bin").read_bytes() == PAYLOAD
+
+
 async def test_the_watch_bar_and_speed_move_before_a_chunk_ends(
     service, server, tmp_path
 ):
