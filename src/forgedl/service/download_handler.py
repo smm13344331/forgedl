@@ -1324,9 +1324,10 @@ class DownloadService:
         """Handle BULK_VERIFY_DOWNLOADS request.
 
         Verify the file of every completed, verified, failed or cancelled
-        download. A failed or cancelled one with no file at its destination
-        (a 404, one cancelled before it wrote a file) has nothing to check: it
-        is skipped, not failed, and left as it was.
+        download. A failed or cancelled one with no file of its own at its
+        destination (a 404, one cancelled before it wrote a file, a folder, an
+        empty file) has nothing to check: it is skipped, not failed, and left
+        as it was.
         """
         if not self.database:
             return {"error": {"code": 500, "message": "Database not initialized"}}
@@ -1565,21 +1566,30 @@ class DownloadService:
 def _no_file_reason(download: Download) -> str | None:
     """Why verify --all skips this download, or None when it checks its file.
 
-    A failed or cancelled download with no file at its destination, such as a
-    404 or one cancelled before it wrote a file, has nothing to check. A
-    completed or verified one whose file is gone is checked, and is a missing
-    file.
+    A failed or cancelled download with no file of its own at its destination
+    has nothing to check: nothing there (a 404, one cancelled before it wrote a
+    file), something that is not a file (a folder refused as the destination),
+    or an empty file (a server that closed before the first byte). A completed
+    or verified one whose file is gone is checked, and is a missing file.
     """
     if download.status not in (DownloadStatus.FAILED, DownloadStatus.CANCELLED):
         return None
+    path = Path(download.output_path)
     try:
-        if Path(download.output_path).exists():
-            return None
+        if path.is_file():
+            if path.stat().st_size > 0:
+                return None
+            why = "its file is empty"
+        elif path.exists():
+            why = "its destination is not a file"
+        else:
+            why = "has no file"
     except OSError:
+        # One that cannot be looked at is checked, and reported inaccessible.
         return None
     if download.status == DownloadStatus.FAILED:
-        return "the download failed and has no file"
-    return "the download was cancelled and has no file"
+        return f"the download failed and {why}"
+    return f"the download was cancelled and {why}"
 
 
 def _verification_values(download: Download) -> tuple:

@@ -148,5 +148,10 @@ is made.
   `forgedl` folder above it, when it leaves them empty; both stayed for good. One
   that still holds something, such as another paused download's chunks, is kept
   (#54).
+- `verify --all` skips a failed or cancelled download whose destination is a folder
+  or an empty file, as it skips one with nothing there: a folder refused as the
+  destination was listed as `Error — Cannot read file: [Errno 21] Is a directory`,
+  and the empty file a server that closes before the first byte leaves as
+  `Error — Destination file is empty`, and either made it exit 1 (#77).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

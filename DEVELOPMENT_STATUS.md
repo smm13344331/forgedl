@@ -88,7 +88,8 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
   since its last passing verify; a failure keeps the size and SHA-256 that verify
   recorded, `verify --all` names each failure, and every failed verification exits 1
   (#36). `verify --all` skips a failed or cancelled download with no file, such as a
-  404, and it does not make it exit 1 (#59).
+  404, and it does not make it exit 1 (#59); a folder or an empty file at its
+  destination counts as no file (#77).
 - The CLI and the app share one client API, and the service imports nothing from the
   CLI (#6).
 

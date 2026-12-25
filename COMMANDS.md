@@ -270,11 +270,14 @@ verify compares with the ones the last passing verify recorded. The reasons:
   cancelled, with the same checks. A download that passes is made verified, and one
   that fails a size or SHA-256 check is made failed with the reason, as above. It
   names each download that failed and why, and exits 1 when one or more failed. A
-  failed or cancelled download with no file at its destination, such as a 404 or one
-  cancelled before it wrote a file, has nothing to check: it is listed as
-  `Skipped — the download failed and has no file` (or `was cancelled`), left as it
-  was, and does not make the command exit 1. A completed or verified download whose
-  file is gone is a missing file, and fails. Its summary counts the verified, the
+  failed or cancelled download with no file of its own at its destination has nothing
+  to check: it is listed as `Skipped — the download failed and has no file` (or
+  `was cancelled`), left as it was, and does not make the command exit 1. That is one
+  with nothing there, such as a 404 or one cancelled before it wrote a file, one whose
+  destination is a folder (`... and its destination is not a file`) and one that left
+  an empty file, as when the server closed before the first byte
+  (`... and its file is empty`). A completed or verified download whose file is gone
+  is a missing file, and fails, and one whose file is empty is an error. Its summary counts the verified, the
   checksum mismatches (an expected or a stored SHA-256), the size mismatches, the
   missing files, the files that cannot be read, the ineligible downloads, the
   skipped ones with no file and the errors.

@@ -984,6 +984,65 @@ def test_verify_all_skips_a_failed_or_cancelled_download_with_no_file(svc):
         assert skipped.verified_at is None
 
 
+def test_verify_all_skips_a_failed_download_whose_path_is_a_folder_or_empty(svc):
+    """#77: verify --all still exited 1 over a failed download with no file of
+    its own: a folder at its destination (refused as one) was an error,
+    'Cannot read file: [Errno 21] Is a directory', and the empty file a server
+    that closed before the first byte leaves was 'Destination file is empty'.
+    Both are skipped, say why and are left as they were; a completed download
+    with an empty file is still an error."""
+    folder = svc.database.db_path.parent / "folder.bin"
+    folder.mkdir()
+    _make_download(
+        svc,
+        "folder.bin",
+        b"",
+        error="Destination is a folder, not a file",
+        create_file=False,
+        download_id=1,
+    )
+    _make_download(
+        svc, "empty.bin", b"", error="Connection closed", download_id=2
+    )
+    _make_download(
+        svc, "cut.bin", b"", status=DownloadStatus.CANCELLED, download_id=3
+    )
+    _make_download(
+        svc, "done.bin", b"", status=DownloadStatus.COMPLETED, download_id=4
+    )
+
+    outcome = svc.bulk_verify_downloads({})
+
+    results = {result["download_id"]: result for result in outcome["results"]}
+    assert results[1] == {
+        "download_id": 1,
+        "verified": False,
+        "status": "skipped",
+        "reason": "the download failed and its destination is not a file",
+    }
+    assert results[2] == {
+        "download_id": 2,
+        "verified": False,
+        "status": "skipped",
+        "reason": "the download failed and its file is empty",
+    }
+    assert results[3]["reason"] == "the download was cancelled and its file is empty"
+    assert results[4]["error"] == "Destination file is empty"
+    assert "status" not in results[4]
+    summary = outcome["summary"]
+    assert (summary["skipped"], summary["errors"]) == (3, 1)
+
+    for download_id, status in (
+        (1, DownloadStatus.FAILED),
+        (2, DownloadStatus.FAILED),
+        (3, DownloadStatus.CANCELLED),
+    ):
+        skipped = svc.database.get_download(download_id)
+        assert skipped.status == status
+        assert skipped.verification_error is None
+        assert skipped.verified_at is None
+
+
 @pytest.fixture
 def truncated_download(tmp_path: Path):
     """A completed download of 10,240 bytes whose file was cut to 5,000, and an
