@@ -370,9 +370,11 @@ forgedl service restart [OPTIONS]
 Stop the service if it runs, then start a new one. It never starts a second service
 while the first is still running.
 
-- `-t`, `--timeout FLOAT`: how many seconds to wait for each step (default 10): the
-  stop, as `service stop --timeout` (the command waits 3 seconds more for the service
-  to go), then the new service's start.
+- `-t`, `--timeout FLOAT`: how many seconds to wait for each step (default 10, 0 or
+  more): the stop, as `service stop --timeout` (the command waits 3 seconds more for
+  the service to go), then the new service's start, which waits at least 10 seconds,
+  as `service start`, so `-t 0` pauses running downloads at once and still starts the
+  new service.
 - `--log-level LEVEL`: as for `service start`: `forgedl service restart --log-level
   debug` brings a running service back with a debug log.
 

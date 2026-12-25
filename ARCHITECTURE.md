@@ -828,7 +828,8 @@ These are apart:
   wait for running downloads (section 6.1), and waits for the socket to close: that
   long and 2 seconds more (`STOP_GRACE`), so it never gives up while the service still
   waits. `service restart` does the same with its own `--timeout` (10 s) and 3 seconds
-  more (`RESTART_STOP_GRACE`) before it starts a new service. A download the stop
+  more (`RESTART_STOP_GRACE`) before it starts a new service, whose start waits that
+  long too, and at least `START_TIMEOUT` (10 s, `service start`'s). A download the stop
   paused stays paused until `forgedl resume` (#39).
 
 Only the service removes its runtime files. The pid file is for information only;

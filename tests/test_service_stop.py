@@ -275,6 +275,31 @@ def test_restart_with_its_defaults_pauses_a_running_download(
     _paused_then_resumed(slow_server, download_id, tmp_path)
 
 
+def test_restart_with_no_wait_pauses_the_download_and_starts_a_service(
+    slow_server, service, tmp_path
+):
+    """#69: ``restart -t 0`` stops the service at once and still starts the
+    new one: the start has its own wait."""
+    download_id = _start_download(slow_server, service, tmp_path)
+    old_pid = service.health().pid
+
+    started = time.monotonic()
+    restarted = _run("service", "restart", "-t", "0")
+    took = time.monotonic() - started
+
+    assert restarted.exit_code == 0, restarted.output
+    assert restarted.output.splitlines() == [
+        "Stopping existing service...",
+        "Existing service stopped.",
+        "Starting new service...",
+        "Service restarted successfully.",
+    ]
+    assert took < api.SHUTDOWN_TIMEOUT, took
+    assert api.ServiceAPI().health().pid != old_pid
+
+    _paused_then_resumed(slow_server, download_id, tmp_path)
+
+
 def test_stop_timeout_bounds_the_services_wait(slow_server, service, tmp_path):
     download_id = _start_download(slow_server, service, tmp_path)
 

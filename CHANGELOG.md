@@ -141,5 +141,9 @@ is made.
   the service at once: a later stop can shorten the service's wait, never lengthen
   it. The service kept the first timeout, so the second command gave up after 2 s
   with `Service did not stop within timeout.` and exited 1 (#69).
+- `service restart -t 0` while a download runs pauses it and starts the new service:
+  the start waits at least 10 s, as `service start`, whatever the restart's
+  `--timeout`. It stopped the service, then gave the start 0 s, which always fails,
+  so it exited 1 with no service running (#69).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

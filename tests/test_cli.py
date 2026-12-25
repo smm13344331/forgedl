@@ -915,25 +915,45 @@ class TestServiceRestart:
         assert result.exit_code == 0
         assert "restarted" in result.output.lower()
 
-    @pytest.mark.parametrize(("args", "sent"), [([], 10.0), (["-t", "3"], 3.0)])
+    @pytest.mark.parametrize(
+        ("args", "sent", "start_wait"),
+        [
+            ([], 10.0, 10.0),
+            (["-t", "3"], 3.0, api.START_TIMEOUT),
+            (["-t", "0"], 0.0, api.START_TIMEOUT),
+            (["-t", "30"], 30.0, 30.0),
+        ],
+    )
     def test_service_restart_sends_its_timeout(
-        self, monkeypatch: pytest.MonkeyPatch, args: list[str], sent: float
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        args: list[str],
+        sent: float,
+        start_wait: float,
     ) -> None:
-        """#39: the stop's wait for downloads is the restart's --timeout."""
+        """#39: the stop's wait for downloads is the restart's --timeout. #69:
+        the start waits that long too, and at least service start's default,
+        so a short --timeout never fails a start that would have worked."""
         stops: list[tuple] = []
+        starts: list[float] = []
 
         def stop(timeout, lifecycle=None, *, grace=api.STOP_GRACE):
             stops.append((timeout, grace))
             return True
 
+        def start(timeout, lifecycle=None, *, log_level=None):
+            starts.append(timeout)
+            return True
+
         monkeypatch.setattr(api, "is_running", lambda lifecycle=None: True)
         monkeypatch.setattr(api, "stop_service", stop)
-        monkeypatch.setattr(api, "start_service", lambda *a, **k: True)
+        monkeypatch.setattr(api, "start_service", start)
 
         result = CliRunner().invoke(cli.app, ["service", "restart", *args])
 
         assert result.exit_code == 0, result.output
         assert stops == [(sent, api.RESTART_STOP_GRACE)]
+        assert starts == [start_wait]
 
 
 class TestServiceStatus:

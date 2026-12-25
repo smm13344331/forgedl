@@ -69,6 +69,9 @@ FLUSHABLE_STATUSES = (
 # How long ``download`` gives a service it has just started before its first
 # request.
 START_SETTLE = 0.5
+# How long a start waits for the new service's socket (``service start``'s
+# default ``--timeout``), and at least ``service restart``'s start.
+START_TIMEOUT = 10.0
 # How long a stop lets the running downloads finish before the service pauses
 # the rest and exits, unless it is told otherwise (``service stop --timeout``).
 SHUTDOWN_TIMEOUT = _lifecycle.SHUTDOWN_TIMEOUT
@@ -392,7 +395,7 @@ def ensure_service(
 
 
 def start_service(
-    timeout: float = 10.0,
+    timeout: float = START_TIMEOUT,
     lifecycle: _lifecycle.ServiceLifecycle | None = None,
     *,
     log_level: str | None = None,
