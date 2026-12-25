@@ -1046,9 +1046,13 @@ def verify(
     - File size verification
     - SHA-256 hash calculation and comparison
 
-    Use --expected-sha256 to provide an expected checksum for comparison.
+    Use --expected-sha256 to provide an expected checksum for comparison;
+    without one, the file is compared with the SHA-256 of its last passing
+    verify.
 
     Use --all to verify all eligible downloads.
+
+    Exits 1 when a verification fails.
     """
     # Handle bulk verify with --all
     if all:
@@ -1114,15 +1118,17 @@ def verify(
             console.print(f"[red]✗ Download {download_id} verification failed:[/] {verror}")
             if result.actual_size is not None:
                 console.print(f"  Actual size: {result.actual_size:,} bytes")
-            if result.sha256 and result.expected_sha256:
+            if result.sha256 and result.sha256_changed and result.stored_sha256:
+                console.print(f"  Calculated SHA-256: {_escape(result.sha256)}")
+                console.print(f"  Stored SHA-256:     {_escape(result.stored_sha256)}")
+            elif result.sha256 and result.expected_sha256:
                 console.print(f"  Calculated SHA-256: {_escape(result.sha256)}")
                 console.print(
                     f"  Expected SHA-256:   {_escape(result.expected_sha256)}"
                 )
             elif result.sha256:
                 console.print(f"  SHA-256: {_escape(result.sha256)}")
-            if result.size_mismatch:
-                raise typer.Exit(code=1)
+            raise typer.Exit(code=1)
         return
 
     # 4) Fallback: we never reached a defined outcome. Never imply success just
@@ -1249,21 +1255,35 @@ def _bulk_verify() -> None:
         elif result.inaccessible:
             error = result.error if result.error is not None else "unknown"
             console.print(f"ID {dl_id}: [red]Inaccessible[/] — {_escape(str(error))}")
+        elif result.size_mismatch:
+            console.print(
+                f"ID {dl_id}: [red]Size mismatch[/] — expected "
+                f"{result.expected_size} bytes, the file has {result.size}"
+            )
         elif result.checksum_mismatch:
             console.print(f"ID {dl_id}: [red]Checksum mismatch[/]")
             console.print(f"  Calculated: {_escape(str(result.sha256))}")
             console.print(f"  Expected:   {_escape(str(result.expected_sha256))}")
+        elif result.sha256_changed:
+            console.print(f"ID {dl_id}: [red]SHA-256 changed since the last verify[/]")
+            console.print(f"  Calculated: {_escape(str(result.sha256))}")
+            console.print(f"  Stored:     {_escape(str(result.stored_sha256))}")
         elif result.error:
             console.print(f"ID {dl_id}: [red]Error[/] — {_escape(str(result.error))}")
+        else:
+            console.print(f"ID {dl_id}: [red]Failed[/]")
 
     console.print()
     console.print("Summary:")
     console.print(f"  Verified: {summary.verified}")
     console.print(f"  Checksum mismatch: {summary.invalid_checksums}")
+    console.print(f"  Size mismatch: {summary.size_mismatches}")
     console.print(f"  Missing files: {summary.missing_files}")
     console.print(f"  Inaccessible: {summary.inaccessible}")
     console.print(f"  Ineligible: {summary.ineligible}")
     console.print(f"  Errors: {summary.errors}")
+    if any(not result.verified for result in outcome.items):
+        raise typer.Exit(code=1)
 
 
 # Alias for test compatibility

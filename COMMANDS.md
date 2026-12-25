@@ -42,8 +42,8 @@ the service when it is not running. The others need it running; without it they 
 
 | Code | When |
 |------|------|
-| 0 | The command did what it was asked. A verification that fails also exits 0 (#36), unless the file is larger than its download. |
-| 1 | An error: the service is not running or refused the command, the service's answer could not be read, a download could not be added, a URL file is wrong, the service could not start or stop, `verify` found a file larger than its download. |
+| 0 | The command did what it was asked; `verify` and `verify --all`: every file checked passed. |
+| 1 | An error: the service is not running or refused the command, the service's answer could not be read, a download could not be added, a URL file is wrong, the service could not start or stop, a verification failed (`verify --all`: one or more). |
 | 2 | The command line is wrong: an unknown option, a missing argument, a value of the wrong type, a `--log-level` it does not know. |
 
 ## Downloads
@@ -236,22 +236,32 @@ downloading or verifying. The check:
 
 1. the file exists, can be read and is not empty;
 2. its SHA-256 is computed;
-3. it is not larger than the download's size, when that is known;
-4. with `--expected-sha256`, the SHA-256 must be that one.
+3. its size is the download's size, when that is known, or else the size its last
+   passing verify recorded;
+4. with `--expected-sha256` (or one given to an earlier verify), the SHA-256 must be
+   that one; without, it must be the one its last passing verify recorded, if any.
 
 A file that passes makes the download verified, with its SHA-256, its size and the
 time; `info` and `list` show them. One that fails makes the download failed, with the
-reason in its verification error. A file larger than its download fails with
-`Size mismatch: expected N bytes, the file has M`, prints the file's size and SHA-256,
-leaves the download's bytes as they were, and exits 1. A smaller file is not caught,
-so a truncated or changed file passes, and another failed verification exits 0 (#36).
+reason in its verification error, prints the file's size and SHA-256 when it could
+read them, and exits 1. A failed verify never writes the file's size or SHA-256 into the download: the next
+verify compares with the ones the last passing verify recorded. The reasons:
+
+- `Size mismatch: expected N bytes, the file has M`: the file is smaller or larger
+  than the download;
+- `SHA-256 checksum mismatch`: the SHA-256 is not the expected one, which is printed
+  under the file's;
+- `SHA-256 changed since the last verify`: the file changed since a verify passed;
+  the stored SHA-256 is printed under the file's. To take the new file as the right
+  one, verify it with its `--expected-sha256`.
 
 - `-e`, `--expected-sha256 TEXT`: the SHA-256 the file must have, 64 hexadecimal
   characters. Another value is refused.
 - `-a`, `--all`: verify every download that is completed, verified, failed or
-  cancelled. Its summary counts the verified, the checksum mismatches, the missing
-  files, the files that cannot be read, the ineligible downloads and the errors. It
-  does not compare a file's size with its download's (#36).
+  cancelled, with the same checks. It names each download that failed and why, and
+  exits 1 when one or more failed. Its summary counts the verified, the checksum
+  mismatches (an expected or a stored SHA-256), the size mismatches, the missing
+  files, the files that cannot be read, the ineligible downloads and the errors.
 - `-y`, `--yes`: leave out the notice of `--all`.
 
 ```bash

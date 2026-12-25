@@ -49,6 +49,7 @@ def _make_download(
     expected_sha256: str | None = None,
     create_file: bool = True,
     extra_output: Path | None = None,
+    download_id: int = 1,
 ) -> Download:
     """Create a destination file plus a download record.
 
@@ -63,7 +64,7 @@ def _make_download(
 
     size = len(payload) if create_file else 0
     download = Download(
-        id=1,
+        id=download_id,
         url="https://example.com/test.bin",
         output_path=target,
         total_bytes=size,
@@ -665,3 +666,249 @@ async def test_after_verify_of_a_larger_file_every_command_and_the_app_work(
     flushed = runner.invoke(cli.app, ["flush", "--yes"])
     assert flushed.exit_code == 0, flushed.output
     assert "Deleted 2 download records" in flushed.output
+
+
+# ---------------------------------------------------------------------------
+# 16. A truncated or changed file, and verify --all (#36).
+# ---------------------------------------------------------------------------
+def _stored(service: DownloadService, download_id: int = 1) -> tuple:
+    """The record's bytes downloaded, size and SHA-256, as stored."""
+    row = service.database.connection.execute(
+        "SELECT downloaded_bytes, actual_size, sha256 FROM downloads WHERE id = ?",
+        (download_id,),
+    ).fetchone()
+    return row["downloaded_bytes"], row["actual_size"], row["sha256"]
+
+
+def test_verify_truncated_file(svc):
+    """#36: a file smaller than its download passed, and list then showed it
+    verified. It is a size mismatch, as a larger one is (#35)."""
+    payload = b"x" * 10240
+    download = _make_download(svc, "small.bin", payload, status=DownloadStatus.COMPLETED)
+    download.output_path.write_bytes(payload[:5000])
+
+    result = svc.verify_download({"download_id": 1})
+
+    assert result["verified"] is False
+    assert result["size_mismatch"] is True
+    assert result["verification_error"] == (
+        "Size mismatch: expected 10240 bytes, the file has 5000"
+    )
+    assert result["actual_size"] == 5000
+    reloaded = svc.database.get_download(1)
+    assert reloaded.status == DownloadStatus.FAILED
+    assert reloaded.verified_at is None
+    assert _stored(svc) == (10240, None, None)
+    listed = svc.list_downloads({})["downloads"][0]
+    assert (listed["status"], listed["verified_at"]) == ("failed", None)
+
+
+def test_verify_same_size_changed_file(svc):
+    """#36: with no expected SHA-256, a file changed since its last verify
+    passed, and its SHA-256 replaced the stored one. It fails against the
+    stored one, again after a second change, and passes once restored."""
+    payload = b"original-content-of-the-file"
+    download = _make_download(svc, "text.txt", payload, status=DownloadStatus.COMPLETED)
+    assert svc.verify_download({"download_id": 1})["verified"] is True
+
+    for changed in (b"X" + payload[1:], b"XY" + payload[2:]):
+        download.output_path.write_bytes(changed)
+        result = svc.verify_download({"download_id": 1})
+
+        assert result["verified"] is False
+        assert result["sha256_changed"] is True
+        assert result["verification_error"] == "SHA-256 changed since the last verify"
+        assert result["sha256"] == _sha(changed)
+        assert result["stored_sha256"] == _sha(payload)
+        assert "size_mismatch" not in result
+        assert svc.database.get_download(1).status == DownloadStatus.FAILED
+        assert _stored(svc) == (len(payload), len(payload), _sha(payload))
+
+    download.output_path.write_bytes(payload)
+    assert svc.verify_download({"download_id": 1})["verified"] is True
+    reloaded = svc.database.get_download(1)
+    assert (reloaded.status, reloaded.verification_error) == (
+        DownloadStatus.VERIFIED,
+        None,
+    )
+
+
+@pytest.mark.parametrize(
+    ("change", "params"),
+    [
+        (lambda payload: payload[:-4], {}),
+        (lambda payload: payload + b"more", {}),
+        (lambda payload: b"Z" + payload[1:], {}),
+        (lambda payload: payload, {"expected_sha256": EMPTY_SHA}),
+    ],
+    ids=["truncated", "larger", "changed", "expected-sha256"],
+)
+def test_a_failed_verify_keeps_the_stored_size_and_sha256(svc, change, params):
+    """#36: a failed verify never writes the file on disk into the record."""
+    payload = b"content-that-passed-its-first-verify"
+    download = _make_download(svc, "kept.bin", payload, status=DownloadStatus.COMPLETED)
+    assert svc.verify_download({"download_id": 1})["verified"] is True
+    download.output_path.write_bytes(change(payload))
+
+    result = svc.verify_download({"download_id": 1, **params})
+
+    assert result["verified"] is False
+    assert _stored(svc) == (len(payload), len(payload), _sha(payload))
+
+
+def test_an_unchanged_file_passes_every_verify(svc):
+    """#36: an unchanged file passes its first verify and each one after,
+    against its size and the stored SHA-256, and with the expected one."""
+    payload = b"unchanged-content"
+    _make_download(svc, "same.bin", payload, status=DownloadStatus.COMPLETED)
+
+    for params in ({}, {}, {"expected_sha256": _sha(payload)}):
+        result = svc.verify_download({"download_id": 1, **params})
+        assert result["verified"] is True, result
+        assert result["sha256"] == _sha(payload)
+
+    assert svc.database.get_download(1).status == DownloadStatus.VERIFIED
+    assert _stored(svc) == (len(payload), len(payload), _sha(payload))
+
+
+def test_with_no_known_total_the_verified_size_is_the_reference(svc):
+    """#36: a download whose server gave no size is checked against the size
+    its last passing verify recorded."""
+    payload = b"served-with-no-content-length"
+    download = _make_download(svc, "nolength.bin", payload, status=DownloadStatus.COMPLETED)
+    download.total_bytes = None
+    svc.database.update_download(download)
+    assert svc.verify_download({"download_id": 1})["verified"] is True
+    download.output_path.write_bytes(payload[:10])
+
+    result = svc.verify_download({"download_id": 1})
+
+    assert result["size_mismatch"] is True
+    assert result["verification_error"] == (
+        f"Size mismatch: expected {len(payload)} bytes, the file has 10"
+    )
+
+
+def test_verify_all_applies_the_same_checks(svc):
+    """#36: verify --all passed truncated and changed files too. Each fails
+    as verify fails it, and writes nothing; an unchanged one passes."""
+    payload = b"y" * 100
+    truncated = _make_download(
+        svc, "truncated.bin", payload, status=DownloadStatus.COMPLETED, download_id=1
+    )
+    truncated.output_path.write_bytes(payload[:60])
+    _make_download(
+        svc, "unchanged.bin", payload, status=DownloadStatus.COMPLETED, download_id=2
+    )
+    changed = _make_download(
+        svc, "changed.bin", payload, status=DownloadStatus.COMPLETED, download_id=3
+    )
+    assert svc.verify_download({"download_id": 3})["verified"] is True
+    changed.output_path.write_bytes(b"z" + payload[1:])
+    _make_download(
+        svc,
+        "wrong.bin",
+        payload,
+        status=DownloadStatus.COMPLETED,
+        expected_sha256=EMPTY_SHA,
+        download_id=4,
+    )
+
+    outcome = svc.bulk_verify_downloads({})
+
+    results = {result["download_id"]: result for result in outcome["results"]}
+    assert results[1]["verified"] is False
+    assert results[1]["size_mismatch"] is True
+    assert (results[1]["expected_size"], results[1]["size"]) == (100, 60)
+    assert results[1]["error"] == "Size mismatch: expected 100 bytes, the file has 60"
+    assert results[2]["verified"] is True
+    assert results[3]["verified"] is False
+    assert results[3]["sha256_changed"] is True
+    assert results[3]["stored_sha256"] == _sha(payload)
+    assert results[3]["error"] == "SHA-256 changed since the last verify"
+    assert results[4]["verified"] is False
+    assert results[4]["checksum_mismatch"] is True
+    summary = outcome["summary"]
+    assert (summary["verified"], summary["size_mismatches"]) == (1, 1)
+    assert (summary["invalid_checksums"], summary["errors"]) == (2, 0)
+
+    # A failure writes nothing: no size, no SHA-256, no verified time.
+    first = svc.database.get_download(1)
+    assert (first.status, first.verified_at) == (DownloadStatus.COMPLETED, None)
+    assert _stored(svc, 1) == (100, None, None)
+    assert _stored(svc, 3) == (100, 100, _sha(payload))
+    assert _stored(svc, 4) == (100, None, None)
+
+
+@pytest.fixture
+def truncated_download(tmp_path: Path):
+    """A completed download of 10,240 bytes whose file was cut to 5,000, and an
+    unchanged one of 100, in the service's database before the service starts;
+    the service then runs and is stopped after the test."""
+    from forgedl import api
+    from forgedl.utils import get_database_path
+
+    database = DownloadDatabase(get_database_path())
+    database.connect()
+    small = tmp_path / "small.bin"
+    small.write_bytes(b"x" * 5000)
+    other = tmp_path / "other.bin"
+    other.write_bytes(b"y" * 100)
+    for download_id, path, size in ((1, small, 10240), (2, other, 100)):
+        database.add_download(
+            Download(
+                id=download_id,
+                url=f"http://127.0.0.1:9/{path.name}",
+                output_path=path,
+                total_bytes=size,
+                downloaded_bytes=size,
+                status=DownloadStatus.COMPLETED,
+            )
+        )
+    database.close()
+
+    lifecycle = api.get_lifecycle()
+    api.start_service(timeout=10.0, lifecycle=lifecycle)
+    try:
+        yield lifecycle
+    finally:
+        api.stop_service(lifecycle=lifecycle)
+
+
+def test_cli_verify_of_a_truncated_file_and_verify_all(truncated_download, monkeypatch):
+    """#36, the CLI against a running service: verify of a truncated file
+    names the size mismatch and exits 1, list shows no check mark for it, an
+    unchanged file passes with 0, and verify --all names the failure and
+    exits 1."""
+    from rich.console import Console
+    from typer.testing import CliRunner
+
+    from forgedl import cli
+
+    monkeypatch.setattr(
+        cli, "console", Console(width=300, force_terminal=False, color_system=None)
+    )
+    runner = CliRunner()
+
+    verified = runner.invoke(cli.app, ["verify", "1"])
+    assert verified.exit_code == 1, verified.output
+    assert (
+        "Download 1 verification failed: Size mismatch: expected 10240 bytes, "
+        "the file has 5000"
+    ) in verified.output
+
+    listed = runner.invoke(cli.app, ["list"])
+    assert listed.exit_code == 0, listed.output
+    row = next(line for line in listed.output.splitlines() if "small.bin" in line)
+    assert "failed" in row
+    assert "✓" not in row
+
+    passed = runner.invoke(cli.app, ["verify", "2"])
+    assert passed.exit_code == 0, passed.output
+    assert "Download 2 verified successfully." in passed.output
+
+    every = runner.invoke(cli.app, ["verify", "--all", "--yes"])
+    assert every.exit_code == 1, every.output
+    lines = every.output.splitlines()
+    assert "ID 1: Size mismatch — expected 10240 bytes, the file has 5000" in lines
+    assert any(line.startswith("ID 2: Verified") for line in lines)

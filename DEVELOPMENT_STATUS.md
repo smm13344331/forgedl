@@ -74,6 +74,10 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
   and leaves the record readable; a record with more bytes than its total is read
   capped, with a warning, and blocks no other; `flush` reports a list it could not
   read as an error and exits 1 (#35).
+- `verify` and `verify --all` fail a file smaller than its download, and one changed
+  since its last passing verify; a failure keeps the size and SHA-256 that verify
+  recorded, `verify --all` names each failure, and every failed verification exits 1
+  (#36).
 - The CLI and the app share one client API, and the service imports nothing from the
   CLI (#6).
 
@@ -147,7 +151,6 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
 
 | Issue | What is broken |
 |-------|----------------|
-| #36 | `verify` passes truncated and changed files, and a failed verification exits 0. |
 | #37 | A relative `-o` path and the default file name are saved in the service's folder, not the folder the command runs in. |
 | #38 | Cancelling a running download leaves it paused, and `retry` then refuses it. |
 | #39 | `service stop` and `restart` fail while a download runs: the CLI waits 5 s, the service 30 s. |

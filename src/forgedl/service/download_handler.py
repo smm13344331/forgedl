@@ -1075,41 +1075,24 @@ class DownloadService:
                 "existing_download_error": original_error,
             }
 
-        # A file larger than the download's known size is not the file it
-        # downloaded. Its size is never written as the bytes downloaded: a
-        # record with more than its total cannot be read back.
-        if download.total_bytes is not None and size > download.total_bytes:
-            download.verification_error = (
-                f"Size mismatch: expected {download.total_bytes} bytes, "
-                f"the file has {size}"
-            )
+        # A file that is not the one recorded fails. Its size and SHA-256 are
+        # never written into the record: they stay the reference the next
+        # verify compares with, and a size above the total could not be read
+        # back (#35).
+        failure = _integrity_failure(download, size, checksum_result)
+        if failure is not None:
+            download.verification_error = failure["verification_error"]
             download.status = DownloadStatus.FAILED
             self._persist_verification(download)
             return {
                 "verified": False,
-                "size_mismatch": True,
+                **failure,
                 "download_id": download_id,
                 "actual_size": size,
                 "sha256": checksum_result,
                 "expected_sha256": download.expected_sha256,
-                "verification_error": download.verification_error,
                 "existing_download_error": original_error,
             }
-
-        if download.expected_sha256:
-            if checksum_result != download.expected_sha256:
-                download.verification_error = "SHA-256 checksum mismatch"
-                download.status = DownloadStatus.FAILED
-                self._persist_verification(download)
-                return {
-                    "verified": False,
-                    "download_id": download_id,
-                    "actual_size": size,
-                    "sha256": checksum_result,
-                    "expected_sha256": download.expected_sha256,
-                    "verification_error": download.verification_error,
-                    "existing_download_error": original_error,
-                }
 
         download.actual_size = size
         download.downloaded_bytes = size
@@ -1123,8 +1106,8 @@ class DownloadService:
         note = None
         if not download.expected_sha256:
             note = (
-                "No expected SHA-256: verified against available integrity "
-                "criteria (file readability + size only, no checksum validation)"
+                "No expected SHA-256: checked against the download's size and "
+                "the SHA-256 recorded by its last verify, where known"
             )
 
         self._persist_verification(download)
@@ -1153,10 +1136,14 @@ class DownloadService:
         if not self.database:
             return
 
-        # Avoid redundant writes when re-verifying an already verified file.
+        # Avoid redundant writes when re-verifying an already verified file:
+        # only when no verification value changed, so a pass in the same second
+        # as an earlier one still replaces a failure recorded between them.
         if download.status == DownloadStatus.VERIFIED and download.verified_at is not None:
             current = self.database.get_download(download.id)
-            if current is not None and current.verified_at == download.verified_at:
+            if current is not None and _verification_values(
+                current
+            ) == _verification_values(download):
                 return
 
         self._with_shared_lock(lambda: self.database.update_download(download))
@@ -1414,6 +1401,7 @@ class DownloadService:
         results = []
         verified = 0
         invalid_checksums = 0
+        size_mismatches = 0
         missing_files = 0
         inaccessible = 0
         ineligible = 0
@@ -1452,7 +1440,9 @@ class DownloadService:
                 missing_files += 1
             elif result.get("inaccessible"):
                 inaccessible += 1
-            elif result.get("checksum_mismatch"):
+            elif result.get("size_mismatch"):
+                size_mismatches += 1
+            elif result.get("checksum_mismatch") or result.get("sha256_changed"):
                 invalid_checksums += 1
             elif result.get("error"):
                 errors += 1
@@ -1465,6 +1455,7 @@ class DownloadService:
             "summary": {
                 "verified": verified,
                 "invalid_checksums": invalid_checksums,
+                "size_mismatches": size_mismatches,
                 "missing_files": missing_files,
                 "inaccessible": inaccessible,
                 "ineligible": ineligible,
@@ -1592,16 +1583,18 @@ class DownloadService:
                 "size": size,
             }
 
-        # Compare with expected checksum if available
-        if download.expected_sha256:
-            if sha256 != download.expected_sha256:
-                return {
-                    "verified": False,
-                    "checksum_mismatch": True,
-                    "sha256": sha256,
-                    "expected_sha256": download.expected_sha256,
-                    "size": size,
-                }
+        # The same checks as verify; a failure writes nothing here.
+        failure = _integrity_failure(download, size, sha256)
+        if failure is not None:
+            reason = failure.pop("verification_error")
+            return {
+                "verified": False,
+                **failure,
+                "error": reason,
+                "sha256": sha256,
+                "expected_sha256": download.expected_sha256,
+                "size": size,
+            }
 
         # Update download record with verification results
         download.actual_size = size
@@ -1618,6 +1611,55 @@ class DownloadService:
             "size": size,
         }
 
+
+def _verification_values(download: Download) -> tuple:
+    """The values a verification writes into a download's record."""
+    return (
+        download.status,
+        download.verified_at,
+        download.sha256,
+        download.expected_sha256,
+        download.actual_size,
+        download.downloaded_bytes,
+        download.verification_error,
+    )
+
+
+def _integrity_failure(download: Download, size: int, sha256: str) -> dict | None:
+    """Why a file of ``size`` bytes with this SHA-256 is not the download's,
+    or None when it matches every reference the record holds.
+
+    The size must be the download's ``total_bytes``, or when that is unknown
+    the size its last passing verify recorded. The SHA-256 must be the
+    expected one when one is given, else the one its last passing verify
+    recorded. The answer has ``verification_error``, which says why, and one
+    flag: ``size_mismatch``, ``checksum_mismatch`` (the expected SHA-256) or
+    ``sha256_changed`` (the recorded one, given as ``stored_sha256``).
+    """
+    expected_size = download.total_bytes
+    if expected_size is None:
+        expected_size = download.actual_size
+    if expected_size is not None and size != expected_size:
+        return {
+            "size_mismatch": True,
+            "expected_size": expected_size,
+            "verification_error": (
+                f"Size mismatch: expected {expected_size} bytes, the file has {size}"
+            ),
+        }
+    if download.expected_sha256:
+        if sha256 != download.expected_sha256:
+            return {
+                "checksum_mismatch": True,
+                "verification_error": "SHA-256 checksum mismatch",
+            }
+    elif download.sha256 and sha256 != download.sha256:
+        return {
+            "sha256_changed": True,
+            "stored_sha256": download.sha256,
+            "verification_error": "SHA-256 changed since the last verify",
+        }
+    return None
 
 
 def _chunk_state(chunk: ChunkTelemetry) -> ChunkState:

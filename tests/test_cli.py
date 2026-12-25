@@ -500,6 +500,186 @@ class TestVerifyALargerFile:
         assert f"SHA-256: {'ab' * 32}" in result.output
 
 
+def _verify_reply(**fields) -> dict:
+    """A failed VERIFY_DOWNLOAD answer for download 1, with ``fields``."""
+    return {
+        "verified": False,
+        "download_id": 1,
+        "actual_size": 10240,
+        "sha256": "ab" * 32,
+        "expected_sha256": None,
+        "existing_download_error": None,
+        **fields,
+    }
+
+
+class TestAFailedVerificationExits1:
+    """#36: a failed verification exited 0, unless the file was larger than
+    its download; every one exits 1 now, and a passing one 0."""
+
+    @pytest.fixture(autouse=True)
+    def wide_console(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(
+            cli, "console", Console(width=200, force_terminal=False, color_system=None)
+        )
+
+    def _verify(self, monkeypatch, reply: dict, *args: str):
+        _running_service(monkeypatch, lambda method, params: (True, reply, None))
+        return CliRunner().invoke(cli.app, ["verify", "1", *args])
+
+    def test_an_expected_sha256_mismatch_exits_1(self, monkeypatch) -> None:
+        reply = _verify_reply(
+            checksum_mismatch=True,
+            expected_sha256="cd" * 32,
+            verification_error="SHA-256 checksum mismatch",
+        )
+        result = self._verify(monkeypatch, reply, "--expected-sha256", "cd" * 32)
+
+        assert result.exit_code == 1, result.output
+        assert "Download 1 verification failed: SHA-256 checksum mismatch" in result.output
+        assert f"Calculated SHA-256: {'ab' * 32}" in result.output
+        assert f"Expected SHA-256:   {'cd' * 32}" in result.output
+
+    def test_a_truncated_file_exits_1(self, monkeypatch) -> None:
+        reply = _verify_reply(
+            size_mismatch=True,
+            expected_size=10240,
+            actual_size=5000,
+            verification_error="Size mismatch: expected 10240 bytes, the file has 5000",
+        )
+        result = self._verify(monkeypatch, reply)
+
+        assert result.exit_code == 1, result.output
+        assert (
+            "verification failed: Size mismatch: expected 10240 bytes, the file has 5000"
+        ) in result.output
+        assert "Actual size: 5,000 bytes" in result.output
+
+    def test_a_sha256_changed_since_the_last_verify_exits_1(self, monkeypatch) -> None:
+        reply = _verify_reply(
+            sha256_changed=True,
+            stored_sha256="ef" * 32,
+            verification_error="SHA-256 changed since the last verify",
+        )
+        result = self._verify(monkeypatch, reply)
+
+        assert result.exit_code == 1, result.output
+        assert (
+            "Download 1 verification failed: SHA-256 changed since the last verify"
+        ) in result.output
+        assert f"Calculated SHA-256: {'ab' * 32}" in result.output
+        assert f"Stored SHA-256:     {'ef' * 32}" in result.output
+
+    def test_a_missing_file_exits_1(self, monkeypatch) -> None:
+        reply = {
+            "verified": False,
+            "download_id": 1,
+            "verification_error": "Destination file does not exist: small.bin",
+            "existing_download_error": None,
+        }
+        result = self._verify(monkeypatch, reply)
+
+        assert result.exit_code == 1, result.output
+        assert "verification failed: Destination file does not exist" in result.output
+
+    def test_a_passing_verify_exits_0(self, monkeypatch) -> None:
+        reply = {
+            "verified": True,
+            "download_id": 1,
+            "status": "verified",
+            "sha256": "ab" * 32,
+            "actual_size": 10240,
+            "verified_at": 1798135649,
+        }
+        result = self._verify(monkeypatch, reply)
+
+        assert result.exit_code == 0, result.output
+        assert "Download 1 verified successfully." in result.output
+
+
+class TestVerifyAllNamesEachFailure:
+    """#36: verify --all passed truncated and changed files and exited 0
+    whatever failed. It names each failure and why, and exits 1 when one
+    failed."""
+
+    SUMMARY = {
+        "verified": 1,
+        "invalid_checksums": 2,
+        "size_mismatches": 1,
+        "missing_files": 1,
+        "inaccessible": 0,
+        "ineligible": 0,
+        "errors": 0,
+    }
+
+    def _verify_all(self, monkeypatch, results: list[dict], summary: dict):
+        monkeypatch.setattr(
+            cli, "console", Console(width=200, force_terminal=False, color_system=None)
+        )
+        reply = {"results": results, "summary": summary}
+        _running_service(monkeypatch, lambda method, params: (True, reply, None))
+        return CliRunner().invoke(cli.app, ["verify", "--all", "--yes"])
+
+    def test_one_failing_and_one_passing_exits_1(self, monkeypatch) -> None:
+        results = [
+            {
+                "download_id": 1,
+                "verified": False,
+                "size_mismatch": True,
+                "expected_size": 10240,
+                "size": 5000,
+                "sha256": "ab" * 32,
+                "error": "Size mismatch: expected 10240 bytes, the file has 5000",
+            },
+            {"download_id": 2, "verified": True, "sha256": "cd" * 32, "size": 100},
+            {
+                "download_id": 3,
+                "verified": False,
+                "sha256_changed": True,
+                "sha256": "ab" * 32,
+                "stored_sha256": "ef" * 32,
+                "size": 100,
+                "error": "SHA-256 changed since the last verify",
+            },
+            {
+                "download_id": 4,
+                "verified": False,
+                "checksum_mismatch": True,
+                "sha256": "ab" * 32,
+                "expected_sha256": "cd" * 32,
+                "size": 100,
+                "error": "SHA-256 checksum mismatch",
+            },
+            {"download_id": 5, "verified": False, "missing_file": True, "size": 0},
+        ]
+        result = self._verify_all(monkeypatch, results, self.SUMMARY)
+
+        assert result.exit_code == 1, result.output
+        lines = result.output.splitlines()
+        assert "ID 1: Size mismatch — expected 10240 bytes, the file has 5000" in lines
+        assert f"ID 2: Verified (SHA-256: {'cd' * 32}, Size: 100 bytes)" in lines
+        assert "ID 3: SHA-256 changed since the last verify" in lines
+        assert f"  Calculated: {'ab' * 32}" in lines
+        assert f"  Stored:     {'ef' * 32}" in lines
+        assert "ID 4: Checksum mismatch" in lines
+        assert f"  Expected:   {'cd' * 32}" in lines
+        assert "ID 5: Missing file — destination does not exist" in lines
+        assert "  Size mismatch: 1" in lines
+        assert "  Checksum mismatch: 2" in lines
+
+    def test_all_passing_exits_0(self, monkeypatch) -> None:
+        results = [
+            {"download_id": 1, "verified": True, "sha256": "ab" * 32, "size": 10240},
+            {"download_id": 2, "verified": True, "sha256": "cd" * 32, "size": 100},
+        ]
+        summary = {**self.SUMMARY, "verified": 2, "invalid_checksums": 0}
+        summary.update(size_mismatches=0, missing_files=0)
+        result = self._verify_all(monkeypatch, results, summary)
+
+        assert result.exit_code == 0, result.output
+        assert "  Verified: 2" in result.output.splitlines()
+
+
 
 class TestServiceStart:
     """Tests for forgedl service start command."""
