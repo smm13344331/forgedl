@@ -157,10 +157,13 @@ with aiohttp. The service makes one for its lifetime.
    (`download_parallel`); else in one stream. The service sets it from
    `max_concurrent_chunks_per_file` (4), so its downloads take the chunk path.
 
+Either way, with a database, the download's record is written `downloading` before
+its first request, so `list` and `info` show it running (#89).
+
 `download_parallel` asks for the first byte (`Range: bytes=0-0`, the probe). When the
-answer cannot be used for chunks (a 200 to the range request, a compressed answer, a
-body of the wrong length), the file downloads in one stream from the start. Otherwise
-it:
+answer cannot be used for chunks (a 200 to the range request, a 416 for an empty file,
+a compressed answer, a body of the wrong length), the file downloads in one stream
+from the start. Otherwise it:
 
 1. reads the file's size, ETag and Last-Modified with a HEAD request, or, when HEAD
    is refused (405, 501) or gives no size, a one-byte GET;
@@ -214,7 +217,9 @@ ranges of the compressed stream instead of the file.
 - The probe (`Range: bytes=0-0`) decides between chunks and one stream. A 200, a
   `Content-Encoding` other than identity, or a body of the wrong length means one
   stream; a 206 with no `Content-Range`, or a wrong one, is a protocol error; another
-  status is an error, retried when temporary.
+  status is an error, retried when temporary. A 416 means one stream too: a file with
+  no first byte is empty, and a server that takes ranges answers so for it
+  (`Content-Range: bytes */0`, RFC 9110) (#89).
 - A chunk's answer must be a 206 whose `Content-Range` starts and ends where the
   request asked, and whose body has that length.
 - A one-stream resume sends `Range: bytes=<size on disk>-` with `If-Range`; a 206 must
@@ -256,9 +261,13 @@ chunks only when:
 - a new plan for that size has the same chunks.
 
 Then a completed chunk whose file has its full size is kept; every other chunk is
-downloaded again, after the bytes its file kept (below). When the chunks cannot be
-reused, the plan and its files are dropped and the download starts over, with a new
-probe.
+downloaded again, after the bytes its file kept (below). Such a chunk counts the bytes
+it keeps from then on, in its record and in the download's reports, not only once it
+starts again: the resume's first report holds every kept byte, so none arrives as new
+bytes (a speed many times the real one, section 7.3), and a chunk that waits for a
+place among `max_concurrent_chunks_per_file` is not left out of `list` and `info`
+(#89). When the chunks cannot be reused, the plan and its files are dropped and the
+download starts over, with a new probe.
 
 A chunk's file holds its first bytes, in order. A retry after a dropped connection,
 and a resume after a pause, keep those bytes and ask only for the rest

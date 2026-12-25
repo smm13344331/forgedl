@@ -283,9 +283,14 @@ class DownloadManager:
         download.status = DownloadStatus.DOWNLOADING
         download.error = None
 
+        # The record says downloading from the start, as a download in chunks
+        # does (``download_parallel``): ``list`` and ``info`` read its status
+        # there while the stream runs.
         if self._database:
             if self._database.get_download(download.id) is None:
                 self._database.add_download(download)
+            else:
+                self._database.update_download(download)
 
         try:
             async with http_session(timeout, site) as session:
@@ -820,6 +825,7 @@ class DownloadManager:
                     # Validate each chunk independently
                     valid_chunks = []
                     chunks_needing_download = []
+                    temp_dir = self._get_chunk_temp_dir(download)
 
                     for chunk in existing_chunks:
                         is_valid = False
@@ -855,14 +861,20 @@ class DownloadManager:
                             ):
                                 Path(chunk.temp_path).unlink(missing_ok=True)
                             chunk.status = ChunkStatus.PENDING
-                            chunk.downloaded_bytes = 0
+                            # It holds the bytes it keeps from now on, not
+                            # only once it starts again: the resume's first
+                            # report counts them all, so they never arrive as
+                            # new bytes (a speed many times the real one), and
+                            # a chunk that waits for a place is not left out.
+                            chunk.downloaded_bytes = self._chunk_resume_offset(
+                                download, chunk, temp_dir
+                            )
                             chunk.retries = 0
                             chunk.error = None
                             chunks_needing_download.append(chunk)
 
                     if not chunks_needing_download:
                         # All chunks are valid, just assemble
-                        temp_dir = self._get_chunk_temp_dir(download)
                         # Assign complete ordered chunk list before assembly
                         download.chunks = valid_chunks
                         await self._assemble_chunks(download, download.chunks, temp_dir)
@@ -872,9 +884,7 @@ class DownloadManager:
                     # Keep the FULL ordered chunk list in download.chunks
                     download.chunks = existing_chunks
 
-                    # Download only missing chunks
-                    temp_dir = self._get_chunk_temp_dir(download)
-
+                    # Download only missing chunks.
                     # Ensure temp paths are set for chunks needing download
                     for chunk in chunks_needing_download:
                         if chunk.temp_path is None:
@@ -1021,8 +1031,9 @@ class DownloadManager:
         """Detect byte-range support using a bounded one-byte probe.
 
         Return False when the answer cannot be used for chunks (a 200 to the
-        range request, a compressed answer, a body of the wrong length): the
-        file then downloads in one stream from the start.
+        range request, a 416 for a file with no first byte, a compressed
+        answer, a body of the wrong length): the file then downloads in one
+        stream from the start.
         """
 
         headers = {"Range": "bytes=0-0", **IDENTITY_ENCODING}
@@ -1035,6 +1046,12 @@ class DownloadManager:
             # HTTP 200 means the server ignored Range.
             # This is unsupported Range, not a protocol error.
             if response.status == 200:
+                return False
+
+            # A 416 to the first byte says the file has none: it is empty
+            # (RFC 9110 answers so for 0 bytes, with ``bytes */0``). It has
+            # no chunks to plan, and one stream fetches it whole.
+            if response.status == 416:
                 return False
 
             # Other non-206 statuses are classified explicitly.
