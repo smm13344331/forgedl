@@ -5,6 +5,7 @@ and print what it returns.
 """
 
 import logging
+import math
 from pathlib import Path
 from typing import NoReturn
 
@@ -1353,6 +1354,14 @@ def _log_level(value: str | None) -> str | None:
     return value.strip().lower()
 
 
+def _stop_seconds(value: float) -> float:
+    """Check a stop's ``--timeout``: its ``min`` refuses one below 0 and nan;
+    the service refuses inf too, so it is refused here, before any request."""
+    if not math.isfinite(value):
+        raise typer.BadParameter(f"{value} is not a number of seconds.")
+    return value
+
+
 LOG_LEVEL_HELP = (
     "What the service's log file keeps: debug, info (the default), warning "
     f"or error. The log is {logs.SERVICE_LOG_NAME} in the state folder "
@@ -1363,7 +1372,7 @@ LOG_LEVEL_HELP = (
 @service_app.command("start")
 def service_start(
     timeout: float = typer.Option(
-        10.0,
+        api.START_TIMEOUT,
         "--timeout",
         "-t",
         help="Seconds to wait for service startup.",
@@ -1396,6 +1405,7 @@ def service_stop(
         "--timeout",
         "-t",
         min=0.0,
+        callback=_stop_seconds,
         help=(
             "Seconds to wait for graceful shutdown: the service lets running "
             "downloads finish that long, then pauses the rest."
@@ -1436,9 +1446,11 @@ def service_restart(
         "--timeout",
         "-t",
         min=0.0,
+        callback=_stop_seconds,
         help=(
-            "Seconds to wait for each operation: the stop (as service stop's "
-            "--timeout), then the start."
+            "Seconds the stop lets running downloads finish (as service stop's "
+            "--timeout); the new service's start then waits that long, and at "
+            f"least {api.START_TIMEOUT:g} seconds."
         ),
     ),
     log_level: str | None = typer.Option(
@@ -1470,10 +1482,13 @@ def service_restart(
             raise typer.Exit(code=1) from e
         console.print("[green]Existing service stopped.[/]")
 
-    # Start new service
+    # Start new service. A short --timeout shortens the stop, not the start: a
+    # start needs its time, and the old service is gone by now.
     console.print("[yellow]Starting new service...[/]")
     try:
-        api.start_service(timeout, lifecycle, log_level=log_level)
+        api.start_service(
+            max(timeout, api.START_TIMEOUT), lifecycle, log_level=log_level
+        )
     except api.ServiceStartFailed as exc:
         console.print(
             "[red]Error:[/] Failed to start service: "

@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 from .. import logs
-from .download_handler import DownloadService
+from .download_handler import DownloadService, StopDeadline
 from .ipc import IPCServer
 from .lifecycle import SHUTDOWN_TIMEOUT, ServiceLifecycle
 
@@ -22,20 +22,22 @@ logger = logging.getLogger("forgedl.service")
 class Shutdown:
     """The service's stop, asked for by SIGTERM, SIGINT or a ``SHUTDOWN`` request.
 
-    ``timeout`` is how long the stop waits for the running downloads to finish
-    before it pauses the rest: the request's own, or :data:`SHUTDOWN_TIMEOUT`.
-    The first ask counts; a later one changes nothing.
+    ``deadline`` is when the stop ends its wait for the running downloads and
+    pauses the rest: an ask's ``timeout`` (the request's own, or
+    :data:`SHUTDOWN_TIMEOUT`) from when it came. The first ask sets it; a later
+    one can bring it closer, never put it off (:class:`StopDeadline`).
     """
 
     def __init__(self) -> None:
         self.event = asyncio.Event()
-        self.timeout = SHUTDOWN_TIMEOUT
+        self.deadline: StopDeadline | None = None
 
     def request(self, timeout: float | None = None) -> None:
-        if self.event.is_set():
-            return
-        if timeout is not None:
-            self.timeout = float(timeout)
+        seconds = SHUTDOWN_TIMEOUT if timeout is None else float(timeout)
+        if self.deadline is None:
+            self.deadline = StopDeadline(seconds)
+        else:
+            self.deadline.advance(seconds)
         self.event.set()
 
 
@@ -153,7 +155,7 @@ async def run_service(
     # Shut the downloads down gracefully. A failure there still stops the
     # server and cleans the runtime files up.
     try:
-        await download_service.shutdown(timeout=shutdown.timeout)
+        await download_service.shutdown(deadline=shutdown.deadline)
     except Exception:
         logger.exception("Error during shutdown")
 

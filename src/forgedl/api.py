@@ -27,6 +27,7 @@ module imports no Rich, Typer or prompt_toolkit.
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, fields
@@ -68,6 +69,9 @@ FLUSHABLE_STATUSES = (
 # How long ``download`` gives a service it has just started before its first
 # request.
 START_SETTLE = 0.5
+# How long a start waits for the new service's socket (``service start``'s
+# default ``--timeout``), and at least ``service restart``'s start.
+START_TIMEOUT = 10.0
 # How long a stop lets the running downloads finish before the service pauses
 # the rest and exits, unless it is told otherwise (``service stop --timeout``).
 SHUTDOWN_TIMEOUT = _lifecycle.SHUTDOWN_TIMEOUT
@@ -396,7 +400,7 @@ def ensure_service(
 
 
 def start_service(
-    timeout: float = 10.0,
+    timeout: float = START_TIMEOUT,
     lifecycle: _lifecycle.ServiceLifecycle | None = None,
     *,
     log_level: str | None = None,
@@ -434,9 +438,15 @@ def stop_service(
     to go, so it never gives up while the service still waits. Returns False
     when it was not running.
 
+    :raises ValueError: when ``timeout`` is not a number of seconds, 0 or more,
+        which the service would refuse.
     :raises ShutdownFailed: when the service did not accept the shutdown.
     :raises StopTimeout: when it was still running at the end.
     """
+    if not (math.isfinite(timeout) and timeout >= 0):
+        raise ValueError(
+            f"timeout must be a number of seconds, 0 or more, not {timeout}"
+        )
     if lifecycle is None:
         lifecycle = get_lifecycle()
     if not lifecycle.is_service_running():
