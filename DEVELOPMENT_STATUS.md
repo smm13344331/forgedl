@@ -40,7 +40,8 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
 - A destination that holds a file is not overwritten unless the download can resume
   it.
 - A destination that is a folder that exists gets the file in it, under the URL's
-  file name (#54).
+  file name (#54). Without `-o`, a folder of the URL's file name is refused as in the
+  way, never saved in (#77).
 - The file name taken from a URL is one name in its folder: an encoded slash (`%2F`),
   `..` or an absolute path in the URL never saves a file outside the folder (#84).
 - A connection error names the host, the port and the cause (#43).
@@ -94,7 +95,11 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
   since its last passing verify; a failure keeps the size and SHA-256 that verify
   recorded, `verify --all` names each failure, and every failed verification exits 1
   (#36). `verify --all` skips a failed or cancelled download with no file, such as a
-  404, and it does not make it exit 1 (#59).
+  404, and it does not make it exit 1 (#59); a folder or an empty file at its
+  destination counts as no file (#77). An empty file passes `verify` and
+  `verify --all` when the download has 0 bytes, as a 200 with `Content-Length: 0`
+  (#77). `verify` and `verify --all` name a destination that is a folder
+  `Destination is not a file`, with no size (#77).
 - The CLI and the app share one client API, and the service imports nothing from the
   CLI (#6).
 

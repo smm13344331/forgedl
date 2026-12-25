@@ -40,7 +40,6 @@ from .service.async_client import AsyncIPCClient
 from .service.client import IPCClient
 from .service.ipc import DEFAULT_TIMEOUT
 from .site_request import SiteRequest
-from .utils import filename_from_url
 
 # The requests' method names, as the service's handler knows them.
 ADD_DOWNLOAD = "ADD_DOWNLOAD"
@@ -535,12 +534,6 @@ async def send_ipc_request_async(method: str, params: dict) -> Reply:
     return True, result, None
 
 
-def default_output_path(url: str) -> Path:
-    """Where a download of ``url`` saves when no path is given: the URL's
-    file name in the current folder."""
-    return Path(filename_from_url(url))
-
-
 # -- the requests, defined once -------------------------------------------
 @dataclass(frozen=True)
 class _Call:
@@ -693,11 +686,13 @@ class ServiceAPI:
     ) -> Added:
         """Add a download of ``url``; the service starts it at once.
 
-        With no ``output_path`` the request names none and the service picks
-        (the CLI passes :func:`default_output_path`). ``site`` is what a
-        browser hands over with it (its cookies, referer and user agent),
-        which the service sends with the download's requests and keeps in
-        memory only.
+        An ``output_path`` that is an existing folder saves the file in it,
+        under the URL's file name. With no ``output_path`` the request names
+        none and the service saves under the URL's file name, never reading
+        it as a folder (the CLI and the app send none without ``-o``).
+        ``site`` is what a browser hands over with it (its cookies, referer
+        and user agent), which the service sends with the download's requests
+        and keeps in memory only.
 
         :raises RequestFailed: when no reply came.
         :raises UnexpectedReply: when the reply was empty.
@@ -1119,7 +1114,6 @@ __all__ = [
     "UnexpectedReply",
     "Verification",
     "client_version",
-    "default_output_path",
     "ensure_service",
     "get_lifecycle",
     "is_running",

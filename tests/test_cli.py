@@ -53,7 +53,6 @@ class TestDownloadIPC:
 
         # Patch the send_ipc_request in the CLI module
         monkeypatch.setattr(api, "send_ipc_request", mock_send_ipc_request)
-        monkeypatch.setattr(api, "filename_from_url", lambda url: "file.bin")
 
         # Also need to patch how ServiceLifecycle is called inside functions
         import forgedl.service.lifecycle as lifecycle_module
@@ -120,7 +119,6 @@ class TestDownloadIPC:
 
         monkeypatch.setattr(lifecycle_module, "ServiceLifecycle", lambda: MockLifecycle())
         monkeypatch.setattr(api, "send_ipc_request", mock_send_ipc)
-        monkeypatch.setattr(api, "filename_from_url", lambda url: "file.bin")
 
         runner = CliRunner()
         result = runner.invoke(
@@ -1089,7 +1087,6 @@ class TestDownloadWatch:
 
         monkeypatch.setattr(api, "send_ipc_request", mock_send_ipc_request)
         monkeypatch.setattr(lifecycle_module, "ServiceLifecycle", lambda: MockLifecycle())
-        monkeypatch.setattr(api, "filename_from_url", lambda url: "file.bin")
 
         runner = CliRunner()
         result = runner.invoke(cli.app, ["download", "https://example.com/file.bin"])
@@ -1189,6 +1186,30 @@ class TestWatchProgressHandler:
         assert handler.error_downloads == {2}
         task = handler.progress.tasks[handler.download_tasks[2]]
         assert "Connection failed" in task.description
+
+    def test_watch_handler_ends_a_cancelled_download_as_cancelled(self) -> None:
+        """#77: ``cancelled`` ends the bar as cancelled, in the grey of a
+        cancelled download, not as a red failure."""
+        from pathlib import Path
+
+        from forgedl.cli import WatchProgressHandler
+        from forgedl.service.events import (
+            DownloadChanged,
+            DownloadState,
+            EventType,
+        )
+
+        handler = WatchProgressHandler(Console(quiet=True), Path("/tmp/test.socket"))
+        cancelled = DownloadState(1, "http://127.0.0.1:9/a", "/d/a.bin", "cancelled",
+                                  error="Cancelled by user")
+        for message in self._stream((EventType.CANCELLED, DownloadChanged(cancelled))):
+            handler.handle_message(message, {1})
+
+        assert handler.cancelled_downloads == {1}
+        assert handler.error_downloads == set()
+        assert handler.finished_downloads == {1}
+        task = handler.progress.tasks[handler.download_tasks[1]]
+        assert task.description == "ID 1: [grey70]CANCELLED"
 
     def test_watch_handler_removed_download_ends(self) -> None:
         """A watched download whose record is removed is not waited for."""
@@ -1707,6 +1728,25 @@ class TestPrintedAsWritten:
             assert f"\x1b[36mforgedl {command}\x1b[0m" in result.output
         for line in hint:
             assert set(STYLE_CODE.findall(line)) == {"\x1b[36m", "\x1b[0m"}, repr(line)
+
+    def test_the_submitting_line_styles_only_its_count(self, service, monkeypatch) -> None:
+        # #77: in colour, Rich's highlighter read 'download(s)' as a call and
+        # showed 'download' in bold magenta and its '(' and ')' in bold.
+        monkeypatch.setattr(
+            cli,
+            "console",
+            Console(width=200, force_terminal=True, color_system="standard", no_color=False),
+        )
+
+        result = CliRunner().invoke(cli.app, ["download", "https://example.com/a.bin"])
+
+        assert result.exit_code == 0, result.output
+        line = next(
+            line for line in result.output.splitlines() if line.startswith("Submitting ")
+        )
+        assert line == (
+            "Submitting \x1b[36m1\x1b[0m download(s) to background service."
+        ), repr(line)
 
     def test_a_tagged_url_and_file_print_as_written(self, wide, service) -> None:
         result = CliRunner().invoke(cli.app, ["download", TAGGED_URL, "-o", TAGGED_FILE])

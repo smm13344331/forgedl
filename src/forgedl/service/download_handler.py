@@ -18,6 +18,7 @@ import asyncio
 import hashlib
 import logging
 import os
+import stat
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -1049,8 +1050,9 @@ class DownloadService:
         expected = params.get("expected_sha256")
 
         # Reject malformed expected checksums early - a SHA-256 must be exactly
-        # 64 lowercase hex characters. Anything else is a caller error and must
-        # not overwrite the download's stored failure reason.
+        # 64 hexadecimal characters, in either case; it is kept in lower case.
+        # Anything else is a caller error and must not overwrite the download's
+        # stored failure reason.
         if expected is not None:
             expected_stripped = expected.strip().lower()
             if (
@@ -1060,7 +1062,10 @@ class DownloadService:
                 return {
                     "error": {
                         "code": 400,
-                        "message": "Invalid expected_sha256: must be 64 lowercase hex characters",
+                        "message": (
+                            "Invalid expected SHA-256: must be 64 hexadecimal "
+                            "characters"
+                        ),
                     }
                 }
             download.expected_sha256 = expected_stripped
@@ -1113,7 +1118,24 @@ class DownloadService:
                 "download_id": download_id,
             }
 
-        if size == 0:
+        # A folder (one refused as the destination) or anything else that is
+        # not a file has no file to check: reading it failed with 'Is a
+        # directory' and gave the folder's own size as the file's (#77).
+        if not stat.S_ISREG(stat_result.st_mode):
+            download.verification_error = f"Destination is not a file: {destination}"
+            download.status = DownloadStatus.FAILED
+            self._persist_verification(download)
+            return {
+                "verified": False,
+                "verification_error": download.verification_error,
+                "existing_download_error": original_error,
+                "download_id": download_id,
+            }
+
+        # An empty file is the download's own when its record says the file
+        # has 0 bytes (a 200 with Content-Length 0), and is checked as any
+        # other; else it is what a server that closed at once leaves (#77).
+        if size == 0 and _expected_size(download) != 0:
             download.verification_error = "Destination file is empty"
             download.status = DownloadStatus.FAILED
             self._persist_verification(download)
@@ -1400,9 +1422,10 @@ class DownloadService:
         """Handle BULK_VERIFY_DOWNLOADS request.
 
         Verify the file of every completed, verified, failed or cancelled
-        download. A failed or cancelled one with no file at its destination
-        (a 404, one cancelled before it wrote a file) has nothing to check: it
-        is skipped, not failed, and left as it was.
+        download. A failed or cancelled one with no file of its own at its
+        destination (a 404, one cancelled before it wrote a file, a folder, an
+        empty file) has nothing to check: it is skipped, not failed, and left
+        as it was.
         """
         if not self.database:
             return {"error": {"code": 500, "message": "Database not initialized"}}
@@ -1587,8 +1610,14 @@ class DownloadService:
                 "error": str(e),
             }
 
-        # Check if file is empty
-        if size == 0:
+        # Something that is not a file, and an empty file unless the download's
+        # file has 0 bytes, fail as verify fails them.
+        if not stat.S_ISREG(stat_result.st_mode):
+            return {
+                "verified": False,
+                "error": f"Destination is not a file: {destination}",
+            }
+        if size == 0 and _expected_size(download) != 0:
             return {
                 "verified": False,
                 "error": "Destination file is empty",
@@ -1641,21 +1670,31 @@ class DownloadService:
 def _no_file_reason(download: Download) -> str | None:
     """Why verify --all skips this download, or None when it checks its file.
 
-    A failed or cancelled download with no file at its destination, such as a
-    404 or one cancelled before it wrote a file, has nothing to check. A
-    completed or verified one whose file is gone is checked, and is a missing
-    file.
+    A failed or cancelled download with no file of its own at its destination
+    has nothing to check: nothing there (a 404, one cancelled before it wrote a
+    file), something that is not a file (a folder refused as the destination),
+    or an empty file (a server that closed before the first byte) when the
+    download's file has more than 0 bytes or an unknown size. A completed or
+    verified one whose file is gone is checked, and is a missing file.
     """
     if download.status not in (DownloadStatus.FAILED, DownloadStatus.CANCELLED):
         return None
+    path = Path(download.output_path)
     try:
-        if Path(download.output_path).exists():
-            return None
+        if path.is_file():
+            if path.stat().st_size > 0 or _expected_size(download) == 0:
+                return None
+            why = "its file is empty"
+        elif path.exists():
+            why = "its destination is not a file"
+        else:
+            why = "has no file"
     except OSError:
+        # One that cannot be looked at is checked, and reported inaccessible.
         return None
     if download.status == DownloadStatus.FAILED:
-        return "the download failed and has no file"
-    return "the download was cancelled and has no file"
+        return f"the download failed and {why}"
+    return f"the download was cancelled and {why}"
 
 
 def _verification_values(download: Download) -> tuple:
@@ -1671,6 +1710,14 @@ def _verification_values(download: Download) -> tuple:
     )
 
 
+def _expected_size(download: Download) -> int | None:
+    """The size the download's file must have: its ``total_bytes``, else the
+    size its last passing verify recorded, else None (unknown)."""
+    if download.total_bytes is not None:
+        return download.total_bytes
+    return download.actual_size
+
+
 def _integrity_failure(download: Download, size: int, sha256: str) -> dict | None:
     """Why a file of ``size`` bytes with this SHA-256 is not the download's,
     or None when it matches every reference the record holds.
@@ -1682,9 +1729,7 @@ def _integrity_failure(download: Download, size: int, sha256: str) -> dict | Non
     flag: ``size_mismatch``, ``checksum_mismatch`` (the expected SHA-256) or
     ``sha256_changed`` (the recorded one, given as ``stored_sha256``).
     """
-    expected_size = download.total_bytes
-    if expected_size is None:
-        expected_size = download.actual_size
+    expected_size = _expected_size(download)
     if expected_size is not None and size != expected_size:
         return {
             "size_mismatch": True,

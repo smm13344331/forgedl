@@ -164,6 +164,40 @@ is made.
   dropped, a leading `~` becomes `_`, and a URL that leaves no name saves as
   `download.bin`. A request with no destination saves under the URL's name in the
   service's folder even when a folder there has that name (#84).
+- `verify --all` skips a failed or cancelled download whose destination is a folder
+  or an empty file, as it skips one with nothing there: a folder refused as the
+  destination was listed as `Error — Cannot read file: [Errno 21] Is a directory`,
+  and the empty file a server that closes before the first byte leaves as
+  `Error — Destination file is empty`, and either made it exit 1 (#77).
+- In a colour terminal, `download`'s `Submitting 1 download(s) to background
+  service.` shows only its count in cyan: Rich's highlighter read `download(s)` as a
+  call and showed `download` in bold magenta and its brackets in bold (#77).
+- `info`, in the CLI and the interactive app, shows the expected SHA-256 a download
+  keeps after a failed verify: after `verify 1 -e 000...0` failed it showed only
+  `SHA-256 checksum mismatch`, so a mistyped one was seen only by running `verify`
+  again. A bad `--expected-sha256` is refused as
+  `must be 64 hexadecimal characters`, not `64 lowercase hex characters`: upper case
+  is accepted, as the help says (#77).
+- `download --watch` ends a download cancelled, from this terminal or another, as
+  `ID 1: CANCELLED` in grey, not as a red `ID 1: FAILED: Cancelled by user`: the watch
+  counted a cancel as a failure. COMMANDS says how the watch shows each end (#77).
+- `download URL` without `-o` no longer saves into a folder named as the URL's file:
+  with `./same` a folder, `download http://host/same` saved `same/same`, where the
+  interactive app's `download` refuses it (`Destination is a folder, not a file`). The
+  CLI sent the URL's file name as the destination, which the service read as a folder
+  to save in; it now sends none, as the app does (#77).
+- `verify` and `verify --all` pass the empty file of a download of 0 bytes: a 200
+  with `Content-Length: 0` completed with a 0-byte file, but `verify --all` listed it
+  as `Error — Destination file is empty` and exited 1, and `verify 1` said the same,
+  exited 1 and marked it failed. An empty file still fails when the download has more
+  bytes or an unknown size. A verified size of 0 is read back as 0, not as unknown
+  (#77).
+- `verify` of a download refused as a folder says
+  `Destination is not a file: PATH` and gives no size: it printed
+  `Cannot read destination file for verification: [Errno 21] Is a directory: ...` and
+  `Actual size: 4,096 bytes`, the folder's own size, where `verify --all` says
+  `its destination is not a file`. `verify --all` names a completed download whose
+  destination became a folder the same way (#77).
 - A `service stop -t 0` sent while a `service stop -t 30` waits for a download stops
   the service at once: a later stop can shorten the service's wait, never lengthen
   it. The service kept the first timeout, so the second command gave up after 2 s

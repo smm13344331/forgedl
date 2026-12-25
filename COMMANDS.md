@@ -77,10 +77,11 @@ forgedl download https://example.com/file.zip --watch
 - A URL that is not HTTP or HTTPS is refused. In a URL file, one such line refuses the
   whole file before anything is added: `Error: Invalid URL on line(s): 3`.
 - Without `--output`, the file is named after the URL's last path segment
-  (`file.zip`), or `download.bin` when the URL has none. The path goes to the service
-  as written, and the service resolves a relative path against its own working
-  folder, the folder it was started from, not the one the command runs in (#37). An
-  absolute `--output` path avoids that.
+  (`file.zip`), or `download.bin` when the URL has none. A folder of that name in the
+  way is refused (`Destination is a folder, not a file`), as in the interactive app;
+  the file is never saved inside it (#77). The service saves that name, and a relative
+  `--output` path, in its own working folder, the folder it was started from, not the
+  one the command runs in (#37). An absolute `--output` path avoids that.
 - The command prints one line per URL: `Submitted ID 3: URL → PATH`, or `Failed` with
   the reason. If any URL failed, it exits 1, and `--watch` does not start.
 - A destination that already holds a non-empty file is not overwritten: unless the
@@ -99,7 +100,11 @@ download's bar follows its progress, sent up to 10 times a second (the
 download completes, fails, is cancelled or is removed. A download in one stream (a
 server without byte ranges, a compressed or a chunked answer) moves the bar as it
 arrives too, with no total until it completes when the server gave no size; a
-completed download's bar ends on its file's size.
+completed download's bar ends on its file's size. A download that fails, or whose
+record is removed, ends as `ID 1: FAILED:` and the reason, in red. One cancelled, from
+this terminal or another (`forgedl cancel 1`), ends as `ID 1: CANCELLED`, in grey, as a
+cancel is no failure. The watch stops once every download's bar has ended, and exits
+0 however they ended.
 
 ## Queries
 
@@ -129,7 +134,9 @@ completed; a completed download's total is its file's size), its error (`None` w
 it has none), and when it was created and last updated. A verified download also
 shows when it was verified, its SHA-256 and size, and whether it matched an expected
 checksum. One whose last verify failed shows `Status: FAILED` under `Verification:`,
-the verification error, and when a verify last passed, if one did. Another shows
+the verification error, the expected SHA-256 the download keeps, if it has one
+(`Expected SHA-256: ...`, the one the next verify compares with, so a mistyped one
+shows here), and when a verify last passed, if one did. Another shows
 `Verification: Not performed`. The times are the local date and time, as
 `2026-12-24 18:05:29`, and `Unknown` when the service has none.
 
@@ -249,7 +256,11 @@ forgedl verify [OPTIONS] [DOWNLOAD_ID]
 Check a download's file and record the result. The download must not be pending,
 downloading or verifying. The check:
 
-1. the file exists, can be read and is not empty;
+1. the file exists, is a file (a folder, such as one refused as the destination, is
+   `Destination is not a file: PATH`, with no size), can be read and is not empty,
+   unless the download's file has 0 bytes (a server's 200 with `Content-Length: 0`):
+   such an empty file is the download's, and is checked as any other
+   (`Destination file is empty` otherwise);
 2. its SHA-256 is computed;
 3. its size is the download's size, when that is known, or else the size its last
    passing verify recorded;
@@ -271,17 +282,24 @@ verify compares with the ones the last passing verify recorded. The reasons:
   one, verify it with its `--expected-sha256`.
 
 - `-e`, `--expected-sha256 TEXT`: the SHA-256 the file must have, 64 hexadecimal
-  characters. Another value is refused. The download keeps it, even when the verify
-  fails, and a later verify without one compares with it until another is given.
+  characters in upper or lower case. Another value is refused with
+  `Invalid expected SHA-256: must be 64 hexadecimal characters`. The download keeps
+  it, in lower case, even when the verify fails, and a later verify without one
+  compares with it until another is given; `info` shows it after a failed verify.
 - `-a`, `--all`: verify every download that is completed, verified, failed or
   cancelled, with the same checks. A download that passes is made verified, and one
   that fails a size or SHA-256 check is made failed with the reason, as above. It
   names each download that failed and why, and exits 1 when one or more failed. A
-  failed or cancelled download with no file at its destination, such as a 404 or one
-  cancelled before it wrote a file, has nothing to check: it is listed as
-  `Skipped — the download failed and has no file` (or `was cancelled`), left as it
-  was, and does not make the command exit 1. A completed or verified download whose
-  file is gone is a missing file, and fails. Its summary counts the verified, the
+  failed or cancelled download with no file of its own at its destination has nothing
+  to check: it is listed as `Skipped — the download failed and has no file` (or
+  `was cancelled`), left as it was, and does not make the command exit 1. That is one
+  with nothing there, such as a 404 or one cancelled before it wrote a file, one whose
+  destination is a folder (`... and its destination is not a file`) and one that left
+  an empty file, as when the server closed before the first byte
+  (`... and its file is empty`); a download of 0 bytes is checked, and its empty file
+  passes. A completed or verified download whose file is gone is a missing file, and
+  fails, and one whose file is empty (when the download has more than 0 bytes) is an
+  error. Its summary counts the verified, the
   checksum mismatches (an expected or a stored SHA-256), the size mismatches, the
   missing files, the files that cannot be read, the ineligible downloads, the
   skipped ones with no file and the errors.

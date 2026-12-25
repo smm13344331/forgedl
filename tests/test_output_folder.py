@@ -174,6 +174,127 @@ async def test_the_cli_names_the_file_and_info_shows_it_saved(
     assert (folder / "a.bin").read_bytes() == PAYLOAD
 
 
+async def test_verify_all_skips_a_download_refused_as_a_folder(
+    service, server, tmp_path, monkeypatch
+) -> None:
+    # #77: mkdir d; forgedl download URL -o d; forgedl verify --all --yes. With
+    # the URL's file name a folder in d, the download is refused as a folder,
+    # and verify --all listed it as 'Error — Cannot read file: [Errno 21] Is a
+    # directory' and exited 1. It has no file of its own, so it is skipped.
+    folder = tmp_path / "d"
+    (folder / "a.bin").mkdir(parents=True)
+    url = server.url("/files/a.bin")
+
+    def send(method: str, params: dict):
+        return True, getattr(service, method.lower())(params), None
+
+    monkeypatch.setattr(cli, "console", Console(width=400, color_system=None))
+    monkeypatch.setattr(cli, "client", api.ServiceAPI(send))
+    monkeypatch.setattr(api, "get_lifecycle", lambda: None)
+    monkeypatch.setattr(api, "ensure_service", lambda *args, **kwargs: True)
+    monkeypatch.setattr(api, "is_running", lambda *args: True)
+
+    added = CliRunner().invoke(cli.app, ["download", url, "-o", str(folder)])
+    record = await _finished(service, 1)
+    checked = CliRunner().invoke(cli.app, ["verify", "--all", "--yes"])
+
+    assert added.exit_code == 0, added.output
+    assert record.status == DownloadStatus.FAILED
+    assert "Destination is a folder, not a file" in record.error
+    assert checked.exit_code == 0, checked.output
+    assert (
+        "ID 1: Skipped — the download failed and its destination is not a file"
+    ) in checked.output.splitlines()
+    assert "Errno 21" not in checked.output
+
+
+async def test_verify_names_a_download_refused_as_a_folder_as_not_a_file(
+    service, server, tmp_path, monkeypatch
+) -> None:
+    # #77: mkdir -p d/a.bin; forgedl download URL/a.bin -o d; forgedl verify 1.
+    # verify printed 'Cannot read destination file for verification: [Errno 21]
+    # Is a directory: ...' and 'Actual size: 4,096 bytes', the folder's own
+    # size, while verify --all says 'its destination is not a file'. verify
+    # says so too, gives no size and exits 1; verify --all still skips it.
+    folder = tmp_path / "d"
+    (folder / "a.bin").mkdir(parents=True)
+    url = server.url("/files/a.bin")
+
+    def send(method: str, params: dict):
+        return True, getattr(service, method.lower())(params), None
+
+    monkeypatch.setattr(cli, "console", Console(width=400, color_system=None))
+    monkeypatch.setattr(cli, "client", api.ServiceAPI(send))
+    monkeypatch.setattr(api, "get_lifecycle", lambda: None)
+    monkeypatch.setattr(api, "ensure_service", lambda *args, **kwargs: True)
+    monkeypatch.setattr(api, "is_running", lambda *args: True)
+
+    added = CliRunner().invoke(cli.app, ["download", url, "-o", str(folder)])
+    record = await _finished(service, 1)
+    verified = CliRunner().invoke(cli.app, ["verify", "1"])
+    checked = CliRunner().invoke(cli.app, ["verify", "--all", "--yes"])
+
+    assert added.exit_code == 0, added.output
+    assert record.status == DownloadStatus.FAILED
+    assert verified.exit_code == 1, verified.output
+    assert verified.output.splitlines() == [
+        "✗ Download 1 verification failed: Destination is not a file: "
+        f"{folder / 'a.bin'}"
+    ]
+    assert service.database.get_download(1).verification_error == (
+        f"Destination is not a file: {folder / 'a.bin'}"
+    )
+    assert checked.exit_code == 0, checked.output
+    assert (
+        "ID 1: Skipped — the download failed and its destination is not a file"
+    ) in checked.output.splitlines()
+
+
+@pytest.mark.parametrize("from_file", [False, True], ids=["url", "input-file"])
+async def test_the_cli_without_o_never_saves_in_a_folder_of_the_urls_name(
+    service, tmp_path, monkeypatch, from_file
+) -> None:
+    # #77: forgedl download http://host/same, with ./same a folder, saved the
+    # file as same/same: the CLI sent the URL's name as the destination, which
+    # the service read as a folder to save in. The app's download sends none,
+    # and the service refuses the folder in the way. The CLI now sends none.
+    work = tmp_path / "work"
+    (work / "same").mkdir(parents=True)
+    server = FileServer({"/same": PAYLOAD}).start()
+    url = server.url("/same")
+    sent: list[dict] = []
+
+    def send(method: str, params: dict):
+        sent.append(params)
+        return True, getattr(service, method.lower())(params), None
+
+    monkeypatch.chdir(work)
+    monkeypatch.setattr(cli, "console", Console(width=400, color_system=None))
+    monkeypatch.setattr(cli, "client", api.ServiceAPI(send))
+    monkeypatch.setattr(api, "get_lifecycle", lambda: None)
+    monkeypatch.setattr(api, "ensure_service", lambda *args, **kwargs: True)
+    monkeypatch.setattr(api, "is_running", lambda *args: True)
+    if from_file:
+        (tmp_path / "urls.txt").write_text(f"{url}\n", encoding="utf-8")
+        args = ["download", "-i", str(tmp_path / "urls.txt")]
+    else:
+        args = ["download", url]
+
+    try:
+        added = CliRunner().invoke(cli.app, args)
+        record = await _finished(service, 1)
+    finally:
+        server.stop()
+
+    assert added.exit_code == 0, added.output
+    assert list((work / "same").iterdir()) == []
+    assert record.status == DownloadStatus.FAILED
+    assert record.error == "Destination is a folder, not a file: same"
+    assert record.output_path == Path("same")
+    assert f"ID 1: {url}  →  same\n" in added.output
+    assert sent == [{"url": url}]
+
+
 @pytest.mark.parametrize("chunks", [1, 4], ids=["serial", "parallel"])
 async def test_the_downloader_names_a_folder_as_a_folder(
     server, tmp_path, monkeypatch, chunks

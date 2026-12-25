@@ -375,7 +375,11 @@ against its own working folder, the folder it was started from (#37).
 and an expected SHA-256 that is not 64 hexadecimal characters. Otherwise it checks the
 destination file at once, on the service's loop:
 
-1. the file exists, can be read and is not empty;
+1. the file exists and is a regular file (anything else, as a folder refused as the
+   destination, fails as `Destination is not a file: PATH`, before any read, with no
+   `actual_size` in the answer), can be read and is not empty, unless the size the
+   file must have (step 3's) is 0, as a 200 with `Content-Length: 0` records: that
+   empty file is the download's and goes through the steps below (#77);
 2. its SHA-256 (read 8 KiB at a time);
 3. that its size is the download's `total_bytes`, or when that is unknown the
    `actual_size` its last passing verify recorded: another fails with
@@ -399,9 +403,11 @@ CLI exits 1 on any failed verification.
 download's file the same way and reports one result for each, its flag and `error`
 saying why one failed, and a summary (`size_mismatches` among its counts). A pass and
 a failed size or SHA-256 check are written as verify writes them; a missing, empty or
-unreadable file is only reported. A failed or cancelled download with no file at its
-destination (a 404, one cancelled before it wrote a file) has nothing to check: it is
-reported `status: skipped` with a `reason`, counted in `skipped` and left as it was.
+unreadable file, and a destination that is not a file, are only reported. A failed or cancelled download with no file of its
+own at its destination (nothing there, as for a 404 or one cancelled before it wrote a
+file; a folder; an empty file, as a server that closes before the first byte leaves,
+when the download's size is not 0) has nothing to check: it is reported `status: skipped` with a `reason`, counted in
+`skipped` and left as it was.
 The CLI exits 1 when any failed; a skipped one is no failure.
 
 `verified_at` stays the time of the last pass after a failure, so the CLI's `list` and
@@ -589,17 +595,21 @@ prints once (#17, #44, #58). The hint after `download` prints with Rich's highli
 off: it reads the text from the first `<` to the last `>` as one tag, and bolded
 parts of each `<ID>` (#59).
 
-`download` without `--output` sends the URL's file name (`default_output_path`), a
-relative path; the service resolves it against its own working folder (section 6.3).
+`download` without `--output` sends no destination, as the app's `download` does: the
+service saves under the URL's file name in its own working folder, and never reads
+that name as a folder to save in (section 6.3). The CLI sent the name as the
+destination, so with a folder of that name there the file was saved inside it (#77).
 
 ### `download --watch`
 
 `cli.WatchProgressHandler` opens its own connection with the synchronous client,
 subscribes, and draws a Rich progress bar for each download the command added, from
 the snapshot and then each `added`, `progress` and record event. A download's bar ends
-when it completes, fails, is cancelled or is removed; the watch ends when every one
-has, when the service closes the connection, or on Ctrl+C. It subscribes again after a
-gap.
+when it completes, fails, is cancelled or is removed: a failed or removed one as
+`FAILED` and the reason, in red, and a cancelled one as `CANCELLED`, in the grey of a
+cancelled download, since a cancel is no failure. The watch ends when every one has,
+when the service closes the connection, or on Ctrl+C, and exits 0. It subscribes again
+after a gap.
 
 ### The browser extension
 
