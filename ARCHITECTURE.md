@@ -373,9 +373,11 @@ against its own working folder, the folder it was started from (#37).
 and an expected SHA-256 that is not 64 hexadecimal characters. Otherwise it checks the
 destination file at once, on the service's loop:
 
-1. the file exists, can be read and is not empty, unless the size the file must have
-   (step 3's) is 0, as a 200 with `Content-Length: 0` records: that empty file is
-   the download's and goes through the steps below (#77);
+1. the file exists and is a regular file (anything else, as a folder refused as the
+   destination, fails as `Destination is not a file: PATH`, before any read, with no
+   `actual_size` in the answer), can be read and is not empty, unless the size the
+   file must have (step 3's) is 0, as a 200 with `Content-Length: 0` records: that
+   empty file is the download's and goes through the steps below (#77);
 2. its SHA-256 (read 8 KiB at a time);
 3. that its size is the download's `total_bytes`, or when that is unknown the
    `actual_size` its last passing verify recorded: another fails with
@@ -399,7 +401,7 @@ CLI exits 1 on any failed verification.
 download's file the same way and reports one result for each, its flag and `error`
 saying why one failed, and a summary (`size_mismatches` among its counts). A pass and
 a failed size or SHA-256 check are written as verify writes them; a missing, empty or
-unreadable file is only reported. A failed or cancelled download with no file of its
+unreadable file, and a destination that is not a file, are only reported. A failed or cancelled download with no file of its
 own at its destination (nothing there, as for a 404 or one cancelled before it wrote a
 file; a folder; an empty file, as a server that closes before the first byte leaves,
 when the download's size is not 0) has nothing to check: it is reported `status: skipped` with a `reason`, counted in

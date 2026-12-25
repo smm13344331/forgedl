@@ -214,6 +214,58 @@ def test_an_empty_file_of_0_bytes_with_another_expected_sha256_fails(svc):
     assert svc.database.get_download(1).status == DownloadStatus.FAILED
 
 
+def test_verify_a_destination_that_is_a_folder(svc):
+    """#77: verify of a download refused as a folder said 'Cannot read
+    destination file for verification: [Errno 21] Is a directory' and gave
+    the folder's own size, 4,096 bytes, as the file's, where verify --all says
+    'its destination is not a file'. It says so too, with no size."""
+    folder = svc.database.db_path.parent / "a.bin"
+    folder.mkdir()
+    _make_download(
+        svc,
+        "a.bin",
+        b"",
+        error=f"Destination is a folder, not a file: {folder}",
+        create_file=False,
+        total_bytes=None,
+    )
+
+    result = svc.verify_download({"download_id": 1})
+
+    assert result == {
+        "verified": False,
+        "verification_error": f"Destination is not a file: {folder}",
+        "existing_download_error": f"Destination is a folder, not a file: {folder}",
+        "download_id": 1,
+    }
+    reloaded = svc.database.get_download(1)
+    assert reloaded.status == DownloadStatus.FAILED
+    assert reloaded.verification_error == f"Destination is not a file: {folder}"
+    assert reloaded.error == f"Destination is a folder, not a file: {folder}"
+    assert reloaded.actual_size is None
+    assert folder.is_dir()
+
+
+def test_verify_all_names_a_completed_download_s_folder_as_not_a_file(svc):
+    """A completed download whose destination became a folder is an error in
+    verify --all, named as verify names it, never 'Is a directory'."""
+    _make_download(svc, "a.bin", b"x" * 100, status=DownloadStatus.COMPLETED)
+    folder = svc.database.db_path.parent / "a.bin"
+    folder.unlink()
+    folder.mkdir()
+
+    outcome = svc.bulk_verify_downloads({})
+
+    assert outcome["results"] == [
+        {
+            "download_id": 1,
+            "verified": False,
+            "error": f"Destination is not a file: {folder}",
+        }
+    ]
+    assert outcome["summary"]["errors"] == 1
+
+
 # ---------------------------------------------------------------------------
 # 4. Verification with a known expected SHA-256 (match).
 # ---------------------------------------------------------------------------

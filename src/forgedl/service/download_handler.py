@@ -18,6 +18,7 @@ import asyncio
 import hashlib
 import logging
 import os
+import stat
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -1070,6 +1071,20 @@ class DownloadService:
                 "download_id": download_id,
             }
 
+        # A folder (one refused as the destination) or anything else that is
+        # not a file has no file to check: reading it failed with 'Is a
+        # directory' and gave the folder's own size as the file's (#77).
+        if not stat.S_ISREG(stat_result.st_mode):
+            download.verification_error = f"Destination is not a file: {destination}"
+            download.status = DownloadStatus.FAILED
+            self._persist_verification(download)
+            return {
+                "verified": False,
+                "verification_error": download.verification_error,
+                "existing_download_error": original_error,
+                "download_id": download_id,
+            }
+
         # An empty file is the download's own when its record says the file
         # has 0 bytes (a 200 with Content-Length 0), and is checked as any
         # other; else it is what a server that closed at once leaves (#77).
@@ -1548,7 +1563,13 @@ class DownloadService:
                 "error": str(e),
             }
 
-        # An empty file fails unless the download's file has 0 bytes, as verify
+        # Something that is not a file, and an empty file unless the download's
+        # file has 0 bytes, fail as verify fails them.
+        if not stat.S_ISREG(stat_result.st_mode):
+            return {
+                "verified": False,
+                "error": f"Destination is not a file: {destination}",
+            }
         if size == 0 and _expected_size(download) != 0:
             return {
                 "verified": False,

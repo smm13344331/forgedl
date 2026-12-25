@@ -256,9 +256,11 @@ forgedl verify [OPTIONS] [DOWNLOAD_ID]
 Check a download's file and record the result. The download must not be pending,
 downloading or verifying. The check:
 
-1. the file exists, can be read and is not empty, unless the download's file has 0
-   bytes (a server's 200 with `Content-Length: 0`): such an empty file is the
-   download's, and is checked as any other (`Destination file is empty` otherwise);
+1. the file exists, is a file (a folder, such as one refused as the destination, is
+   `Destination is not a file: PATH`, with no size), can be read and is not empty,
+   unless the download's file has 0 bytes (a server's 200 with `Content-Length: 0`):
+   such an empty file is the download's, and is checked as any other
+   (`Destination file is empty` otherwise);
 2. its SHA-256 is computed;
 3. its size is the download's size, when that is known, or else the size its last
    passing verify recorded;
