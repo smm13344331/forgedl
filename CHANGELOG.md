@@ -222,5 +222,10 @@ is made.
   still showed `completed ✗` and `info` `Verification: FAILED` for a file that is
   there; after one that passed, a stale `✓` and `VERIFIED`. The retried file shows as
   not verified until a verify of it (#69).
+- `verify` after a retry downloaded a file the server changed checks the new file: it
+  compared it with the size and SHA-256 of the old file's last passing verify, so it
+  failed with `SHA-256 changed since the last verify`, or, with no known total, with
+  `Size mismatch` even given the new file's `--expected-sha256`, and only `flush` and
+  a new download cleared it (#69).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

@@ -1704,4 +1704,88 @@ async def test_retry_and_retry_all_drop_the_verify_s_result(svc, method, params)
     assert record.verification_error is None
     assert record.verified_at is None
     assert record.sha256 is None
+    assert record.actual_size is None
     assert record.expected_sha256 == wanted
+
+
+async def test_verify_after_a_retry_of_a_changed_file_checks_the_new_file(
+    downloading, cli_on, tmp_path
+):
+    """#69: verify, damage, verify, change the served file, retry, verify. The
+    retry downloaded the new file, but verify compared it with the old pass's
+    SHA-256 and failed it ('SHA-256 changed since the last verify'). It now
+    passes, and records the new file's SHA-256."""
+    from .browser_server import FileServer
+
+    changed = bytes(i % 241 for i in range(80 * 1024))
+    server = FileServer({"/c.bin": RETRIED}).start()
+    target = tmp_path / "c.bin"
+    try:
+        code, added = cli_on("download", server.url("/c.bin"), "-o", str(target))
+        assert code == 0, added
+        assert (await _finished(downloading, 1)).status == DownloadStatus.COMPLETED
+        code, passed = cli_on("verify", "1")
+        assert code == 0, passed
+        target.write_bytes(b"d" * len(RETRIED))
+        code, failed = cli_on("verify", "1")
+        assert code == 1, failed
+        assert failed[0].endswith("SHA-256 changed since the last verify")
+
+        server.files["/c.bin"] = changed
+        code, retried = cli_on("retry", "1")
+        assert code == 0, retried
+        record = await _finished(downloading, 1)
+    finally:
+        server.stop()
+    assert record.status == DownloadStatus.COMPLETED, record.error
+    assert target.read_bytes() == changed
+
+    code, again = cli_on("verify", "1")
+    assert code == 0, again
+    assert again[1:3] == [f"  SHA-256: {_sha(changed)}", f"  Size: {len(changed):,} bytes"]
+    assert downloading.database.get_download(1).sha256 == _sha(changed)
+
+
+class _Writes:
+    """Stands in for the downloader: writes ``payload`` as the download's file
+    and records it completed, its size not known, as a download recorded
+    before #40 kept it."""
+
+    def __init__(self, database: DownloadDatabase, payload: bytes) -> None:
+        self.database = database
+        self.payload = payload
+
+    async def download(self, download, config, site=None) -> None:
+        download.output_path.write_bytes(self.payload)
+        download.downloaded_bytes = len(self.payload)
+        download.status = DownloadStatus.COMPLETED
+        self.database.update_download(download)
+
+
+async def test_with_no_known_total_a_retry_drops_the_verified_size(svc):
+    """#69: with no known total, verify compares the file's size with the one
+    its last passing verify recorded. After a retry downloaded a file the
+    server changed, verify failed it ('Size mismatch: expected 10240 bytes,
+    the file has 20000') even with the new file's -e, so only flush and a new
+    download cleared it. It now passes, with -e and without."""
+    _make_download(
+        svc, "n.bin", b"o" * 10240, status=DownloadStatus.COMPLETED, total_bytes=None
+    )
+    assert svc.verify_download({"download_id": 1})["actual_size"] == 10240
+    (svc.database.db_path.parent / "n.bin").write_bytes(b"d" * 10240)
+    assert svc.verify_download({"download_id": 1})["verified"] is False
+    # The server's validator, which lets the retry go on from the file there.
+    record = svc.database.get_download(1)
+    record.etag = '"v1"'
+    svc.database.update_download(record)
+
+    changed = b"n" * 20000
+    svc.download_manager = _Writes(svc.database, changed)
+    assert svc.retry_download({"download_id": 1}) == {"status": "scheduled"}
+    record = await _finished(svc, 1)
+    assert (record.status, record.total_bytes) == (DownloadStatus.COMPLETED, None)
+
+    with_e = svc.verify_download({"download_id": 1, "expected_sha256": _sha(changed)})
+    assert with_e["verified"] is True, with_e
+    assert with_e["actual_size"] == 20000
+    assert svc.verify_download({"download_id": 1})["verified"] is True

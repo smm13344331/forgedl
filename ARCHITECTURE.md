@@ -398,9 +398,9 @@ the file into the record: `actual_size` and `sha256` stay the last pass's, the
 reference of the next verify, and `downloaded_bytes` never exceeds `total_bytes`
 (#35). A verify that passes is written unless it changes no verification value. The
 CLI exits 1 on any failed verification. A retry, which downloads the file again,
-clears `verification_error`, `verified_at` and `sha256` (`_clear_verification`), so
-the new file shows as not verified and is not compared with the old one's SHA-256; it
-keeps `expected_sha256` (#69).
+clears `verification_error`, `verified_at`, `sha256` and `actual_size`
+(`_clear_verification`), so the new file shows as not verified and is not compared
+with the old one's SHA-256 or size; it keeps `expected_sha256` (#69).
 
 `BULK_VERIFY_DOWNLOADS` checks every completed, verified, failed and cancelled
 download's file the same way and reports one result for each, its flag and `error`

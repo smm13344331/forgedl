@@ -1701,14 +1701,16 @@ def _no_file_reason(download: Download) -> str | None:
 
 def _clear_verification(download: Download) -> None:
     """Drop what verifies recorded of ``download``'s file, as a retry
-    downloads it again: a failed verify's error, and the time and SHA-256 of
-    the last passing one, which would have shown the new file as failed or
-    verified before any verify of it, and been the SHA-256 the next verify
-    compares it with (#69). The expected SHA-256 given to verify stays: it is
-    what the file must be."""
+    downloads it again: a failed verify's error, and the time, SHA-256 and
+    size of the last passing one, which would have shown the new file as
+    failed or verified before any verify of it, and been the SHA-256 and the
+    size (with no known total) the next verify compares it with, failing a
+    file the server changed (#69). The expected SHA-256 given to verify
+    stays: it is what the file must be."""
     download.verification_error = None
     download.verified_at = None
     download.sha256 = None
+    download.actual_size = None
 
 
 def _verification_values(download: Download) -> tuple:
