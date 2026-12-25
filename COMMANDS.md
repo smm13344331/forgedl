@@ -77,10 +77,11 @@ forgedl download https://example.com/file.zip --watch
 - A URL that is not HTTP or HTTPS is refused. In a URL file, one such line refuses the
   whole file before anything is added: `Error: Invalid URL on line(s): 3`.
 - Without `--output`, the file is named after the URL's last path segment
-  (`file.zip`), or `download.bin` when the URL has none. The path goes to the service
-  as written, and the service resolves a relative path against its own working
-  folder, the folder it was started from, not the one the command runs in (#37). An
-  absolute `--output` path avoids that.
+  (`file.zip`), or `download.bin` when the URL has none. A folder of that name in the
+  way is refused (`Destination is a folder, not a file`), as in the interactive app;
+  the file is never saved inside it (#77). The service saves that name, and a relative
+  `--output` path, in its own working folder, the folder it was started from, not the
+  one the command runs in (#37). An absolute `--output` path avoids that.
 - The command prints one line per URL: `Submitted ID 3: URL → PATH`, or `Failed` with
   the reason. If any URL failed, it exits 1, and `--watch` does not start.
 - A destination that already holds a non-empty file is not overwritten: unless the

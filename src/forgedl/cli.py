@@ -26,7 +26,7 @@ from .downloader import DownloadManager  # noqa: F401  (tests patch cli.Download
 from .markup import escape as _escape
 from .models import ChunkStatus
 from .progress import DownloadProgress
-from .utils import format_time, is_http_url, read_url_file
+from .utils import filename_from_url, format_time, is_http_url, read_url_file
 
 
 def _hide_flag_types() -> None:
@@ -536,11 +536,13 @@ def download(
     failed = 0
 
     for url in urls:
-        # --output names a single URL's file; otherwise each gets its URL's name.
-        output_path = output if output is not None else api.default_output_path(url)
-
+        # --output names a single URL's file, or a folder to save it in.
+        # Without it the request names no destination and the service saves
+        # under the URL's name, as the app's download does: sent as a
+        # destination, the name was read as a folder when one of that name
+        # was there, and the file was saved inside it.
         try:
-            added = client.add(url, output_path)
+            added = client.add(url, output)
         except api.ServiceError as exc:
             failed += 1
             console.print(
@@ -550,10 +552,11 @@ def download(
             continue
 
         submitted_ids.append(added.download_id)
+        saved_to = added.output_path or filename_from_url(url)
         console.print(
             f"[green]Submitted[/]  "
             f"ID {added.download_id}: {_escape(url)}  →  "
-            f"{_escape(str(added.output_path))}"
+            f"{_escape(str(saved_to))}"
         )
 
     console.print()

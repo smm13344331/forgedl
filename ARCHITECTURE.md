@@ -589,8 +589,10 @@ prints once (#17, #44, #58). The hint after `download` prints with Rich's highli
 off: it reads the text from the first `<` to the last `>` as one tag, and bolded
 parts of each `<ID>` (#59).
 
-`download` without `--output` sends the URL's file name (`default_output_path`), a
-relative path; the service resolves it against its own working folder (section 6.3).
+`download` without `--output` sends no destination, as the app's `download` does: the
+service saves under the URL's file name in its own working folder, and never reads
+that name as a folder to save in (section 6.3). The CLI sent the name as the
+destination, so with a folder of that name there the file was saved inside it (#77).
 
 ### `download --watch`
 

@@ -40,7 +40,8 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
 - A destination that holds a file is not overwritten unless the download can resume
   it.
 - A destination that is a folder that exists gets the file in it, under the URL's
-  file name (#54).
+  file name (#54). Without `-o`, a folder of the URL's file name is refused as in the
+  way, never saved in (#77).
 - The file name taken from a URL is one name in its folder: an encoded slash (`%2F`),
   `..` or an absolute path in the URL never saves a file outside the folder (#84).
 - A connection error names the host, the port and the cause (#43).

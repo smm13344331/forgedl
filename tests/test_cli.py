@@ -53,7 +53,6 @@ class TestDownloadIPC:
 
         # Patch the send_ipc_request in the CLI module
         monkeypatch.setattr(api, "send_ipc_request", mock_send_ipc_request)
-        monkeypatch.setattr(api, "filename_from_url", lambda url: "file.bin")
 
         # Also need to patch how ServiceLifecycle is called inside functions
         import forgedl.service.lifecycle as lifecycle_module
@@ -120,7 +119,6 @@ class TestDownloadIPC:
 
         monkeypatch.setattr(lifecycle_module, "ServiceLifecycle", lambda: MockLifecycle())
         monkeypatch.setattr(api, "send_ipc_request", mock_send_ipc)
-        monkeypatch.setattr(api, "filename_from_url", lambda url: "file.bin")
 
         runner = CliRunner()
         result = runner.invoke(
@@ -1048,7 +1046,6 @@ class TestDownloadWatch:
 
         monkeypatch.setattr(api, "send_ipc_request", mock_send_ipc_request)
         monkeypatch.setattr(lifecycle_module, "ServiceLifecycle", lambda: MockLifecycle())
-        monkeypatch.setattr(api, "filename_from_url", lambda url: "file.bin")
 
         runner = CliRunner()
         result = runner.invoke(cli.app, ["download", "https://example.com/file.bin"])
