@@ -1667,6 +1667,25 @@ class TestPrintedAsWritten:
         for line in hint:
             assert set(STYLE_CODE.findall(line)) == {"\x1b[36m", "\x1b[0m"}, repr(line)
 
+    def test_the_submitting_line_styles_only_its_count(self, service, monkeypatch) -> None:
+        # #77: in colour, Rich's highlighter read 'download(s)' as a call and
+        # showed 'download' in bold magenta and its '(' and ')' in bold.
+        monkeypatch.setattr(
+            cli,
+            "console",
+            Console(width=200, force_terminal=True, color_system="standard", no_color=False),
+        )
+
+        result = CliRunner().invoke(cli.app, ["download", "https://example.com/a.bin"])
+
+        assert result.exit_code == 0, result.output
+        line = next(
+            line for line in result.output.splitlines() if line.startswith("Submitting ")
+        )
+        assert line == (
+            "Submitting \x1b[36m1\x1b[0m download(s) to background service."
+        ), repr(line)
+
     def test_a_tagged_url_and_file_print_as_written(self, wide, service) -> None:
         result = CliRunner().invoke(cli.app, ["download", TAGGED_URL, "-o", TAGGED_FILE])
 

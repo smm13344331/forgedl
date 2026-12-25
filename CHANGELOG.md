@@ -153,5 +153,8 @@ is made.
   destination was listed as `Error — Cannot read file: [Errno 21] Is a directory`,
   and the empty file a server that closes before the first byte leaves as
   `Error — Destination file is empty`, and either made it exit 1 (#77).
+- In a colour terminal, `download`'s `Submitting 1 download(s) to background
+  service.` shows only its count in cyan: Rich's highlighter read `download(s)` as a
+  call and showed `download` in bold magenta and its brackets in bold (#77).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

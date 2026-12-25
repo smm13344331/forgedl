@@ -503,8 +503,11 @@ def download(
         console.print("[red]Error:[/] Service is not running. Start the background service first.")
         raise typer.Exit(code=1)
 
+    # No highlighter: Rich's default one reads 'download(s)' as a call and
+    # shows 'download' in bold magenta and its brackets in bold.
     console.print(
-        f"Submitting [cyan]{len(urls)}[/] download(s) to background service."
+        f"Submitting [cyan]{len(urls)}[/] download(s) to background service.",
+        highlight=False,
     )
     console.print()
 
