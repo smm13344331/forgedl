@@ -36,13 +36,15 @@ class Seen:
 @dataclass
 class FileServer:
     """Serves ``files`` (path -> bytes) on 127.0.0.1; ``rate`` bytes a second
-    (None: as fast as it can)."""
+    (None: as fast as it can). With ``refuse_empty_range`` a range request for
+    an empty file gets 416 (``bytes */0``), as RFC 9110 has it."""
 
     files: dict[str, bytes]
     rate: int | None = None
     cookie: str = "session=s3cret-cookie-value"
     seen: list[Seen] = field(default_factory=list)
     served_once: set[str] = field(default_factory=set)
+    refuse_empty_range: bool = False
 
     def __post_init__(self) -> None:
         self._lock = threading.Lock()
@@ -154,8 +156,15 @@ def _handler(server: FileServer):
             start, end = 0, len(data) - 1
             ranged = self.headers.get("Range", "")
             status = 200
-            # An empty file has no byte a range could name: as servers do, the
-            # Range is ignored and the answer is a 200 of 0 bytes.
+            # An empty file has no byte a range could name: as many servers
+            # do, the Range is ignored and the answer is a 200 of 0 bytes, or,
+            # as RFC 9110 has it, a 416 that gives its size, 0.
+            if ranged.startswith("bytes=") and not data and server.refuse_empty_range:
+                self.send_response(416)
+                self.send_header("Content-Range", "bytes */0")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             if ranged.startswith("bytes=") and data:
                 first, _, last = ranged[len("bytes="):].partition("-")
                 start = int(first) if first else 0

@@ -338,6 +338,20 @@ is made.
   and a file name, URL, path, error text or typed argument keeps its `[..]` parts,
   as `[hd] clip.mp4` in a download's row. A download's row shows a file name that
   ends in a backslash as written, where it showed `back\` as `back[/]` (#48).
+- An empty file downloads from a server that takes byte ranges: such a server
+  answers the range probe (`Range: bytes=0-0`) with 416 and `Content-Range:
+  bytes */0`, as RFC 9110 has it for 0 bytes, and the download failed with
+  `Unexpected HTTP response: 416` and `Total: Unknown`. A 416 to the probe now means
+  one stream, which completes with the file's size, 0 (#89).
+- With `max_concurrent_chunks_per_file = 1`, `list` and `info` show a running
+  download as `downloading`: the one-stream download never wrote its status to the
+  database, as a download in chunks does, so it showed `pending`, its bytes growing,
+  until it completed (#89).
+- A resumed download in chunks counts the bytes its unfinished chunks kept from the
+  start: each counted 0 until it started again, so its kept bytes arrived as new and
+  the speed read up to 30 times the real one for about a second, and a resume with a
+  lower `max_concurrent_chunks_per_file` showed `list` and `info` short by the bytes
+  of the chunks that waited (#89).
 - `flush` and the `--all` forms of `pause`, `resume`, `retry` and `verify` ask before
   they act, and only a yes acts; `--yes` acts without asking, and without it and a
   terminal to ask in they change nothing and exit 1. They printed

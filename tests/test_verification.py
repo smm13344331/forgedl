@@ -1681,6 +1681,43 @@ async def test_cli_verify_of_a_download_of_an_empty_file(
     assert "  Skipped (no file): 0" in again
 
 
+async def test_cli_download_of_an_empty_file_whose_server_answers_its_range_416(
+    downloading, cli_on, tmp_path
+):
+    """#89: serve a 0-byte file whose Range answer is 416 (``bytes */0``);
+    forgedl download URL; forgedl info 1. The range probe's 416 failed the
+    download, 'Unexpected HTTP response: 416', Total Unknown. It completes,
+    with a total of 0, and verifies."""
+    from .browser_server import FileServer
+
+    server = FileServer({"/empty.bin": b""}, refuse_empty_range=True).start()
+    target = tmp_path / "empty.bin"
+    try:
+        code, added = cli_on("download", server.url("/empty.bin"), "-o", str(target))
+        record = await _finished(downloading, 1)
+        ranges = [
+            seen.headers.get("Range")
+            for seen in server.requests_for("/empty.bin")
+            if seen.method == "GET"
+        ]
+    finally:
+        server.stop()
+    assert code == 0, added
+    assert ranges == ["bytes=0-0", None]  # the probe's 416, then one stream
+    assert record.status == DownloadStatus.COMPLETED, record.error
+    assert target.read_bytes() == b""
+
+    code, info = cli_on("info", "1")
+    assert code == 0, info
+    assert "Status: completed" in info
+    assert "Total: 0 bytes" in info
+    assert "Error: None" in info
+
+    code, one = cli_on("verify", "1")
+    assert code == 0, one
+    assert one[0] == "✓ Download 1 verified successfully."
+
+
 # ---------------------------------------------------------------------------
 # 20. A retry downloads the file again, with no verify's result (#69).
 # ---------------------------------------------------------------------------
