@@ -1789,3 +1789,68 @@ async def test_with_no_known_total_a_retry_drops_the_verified_size(svc):
     assert with_e["verified"] is True, with_e
     assert with_e["actual_size"] == 20000
     assert svc.verify_download({"download_id": 1})["verified"] is True
+
+
+# ---------------------------------------------------------------------------
+# 21. A paused download is not verified (#69).
+# ---------------------------------------------------------------------------
+PAUSED_REFUSAL = (
+    "Cannot verify download in paused state; verify the on-disk file once the "
+    "download is finished or failed"
+)
+
+
+def test_verify_refuses_a_paused_download(svc):
+    """#69: verify of a paused download failed it ('Destination file does not
+    exist': its bytes are in its chunk files), and resume then refused it. It
+    is refused, as a pending or downloading one, and left as it was."""
+    _make_download(svc, "p.bin", b"", status=DownloadStatus.PAUSED, create_file=False)
+    before = svc.database.get_download(1)
+
+    result = svc.verify_download({"download_id": 1})
+
+    assert result == {"error": {"code": 400, "message": PAUSED_REFUSAL}}
+    assert svc.database.get_download(1) == before
+    assert before.refusal("resume") is None
+
+
+async def test_cli_verify_of_a_paused_download_then_resume(
+    downloading, cli_on, tmp_path
+):
+    """#69, the line's steps: download a slow file, pause it, verify it,
+    resume it. verify exits 1 and changes nothing; resume goes on from the
+    kept bytes and completes the file."""
+    from .browser_server import FileServer
+
+    payload = bytes(i % 239 for i in range(256 * 1024))
+    server = FileServer({"/slow.bin": payload}, rate=64 * 1024).start()
+    target = tmp_path / "slow.bin"
+    try:
+        code, added = cli_on("download", server.url("/slow.bin"), "-o", str(target))
+        assert code == 0, added
+        for _ in range(500):
+            if any(
+                r.method == "GET" and r.headers.get("Range") != "bytes=0-0"
+                for r in server.requests_for("/slow.bin")
+            ):
+                break
+            await asyncio.sleep(0.02)
+        task = downloading.download_tasks[1]
+        code, paused = cli_on("pause", "1")
+        assert code == 0, paused
+        await asyncio.gather(task, return_exceptions=True)
+
+        code, verified = cli_on("verify", "1")
+        assert code == 1, verified
+        assert verified == [f"Verification Error: {PAUSED_REFUSAL}"]
+        record = downloading.database.get_download(1)
+        assert record.status == DownloadStatus.PAUSED
+        assert record.verification_error is None
+
+        code, resumed = cli_on("resume", "1")
+        assert code == 0, resumed
+        record = await _finished(downloading, 1)
+    finally:
+        server.stop()
+    assert record.status == DownloadStatus.COMPLETED, record.error
+    assert target.read_bytes() == payload

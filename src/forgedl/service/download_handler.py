@@ -1073,13 +1073,16 @@ class DownloadService:
 
         # Do not verify a download that is still in an active state. Verifying a
         # file that is mid-transfer would validate a partial and could mask a
-        # real failure. FAILED downloads are explicitly allowed: the destination
-        # file the user still holds on disk may be complete and verifiable even
-        # though the download itself failed.
+        # real failure. A paused one is not finished either: its bytes are in
+        # its chunk files, not at its destination, and failing it would leave
+        # it failed, which resume refuses (#69). FAILED downloads are explicitly
+        # allowed: the destination file the user still holds on disk may be
+        # complete and verifiable even though the download itself failed.
         if download.status in (
             DownloadStatus.PENDING,
             DownloadStatus.DOWNLOADING,
             DownloadStatus.VERIFYING,
+            DownloadStatus.PAUSED,
         ):
             return {
                 "error": {

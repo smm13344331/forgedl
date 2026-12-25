@@ -227,5 +227,8 @@ is made.
   failed with `SHA-256 changed since the last verify`, or, with no known total, with
   `Size mismatch` even given the new file's `--expected-sha256`, and only `flush` and
   a new download cleared it (#69).
+- `verify` refuses a paused download, as a pending or downloading one, and leaves it
+  paused: it failed it with `Destination file does not exist`, since its bytes are in
+  its chunk files, and `resume` then refused it as failed (#69).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

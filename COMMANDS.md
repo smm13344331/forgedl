@@ -259,7 +259,9 @@ forgedl verify [OPTIONS] [DOWNLOAD_ID]
 ```
 
 Check a download's file and record the result. The download must not be pending,
-downloading or verifying. The check:
+downloading, paused or verifying: such a one is refused with `Cannot verify download
+in paused state; ...` (naming its state), left as it was, and the command exits 1. The
+check:
 
 1. the file exists, is a file (a folder, such as one refused as the destination, is
    `Destination is not a file: PATH`, with no size), can be read and is not empty,

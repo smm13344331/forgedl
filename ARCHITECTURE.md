@@ -371,8 +371,10 @@ against its own working folder, the folder it was started from (#37).
 
 ### 6.4 Verification
 
-`VERIFY_DOWNLOAD` refuses a download that is pending, downloading or verifying (400),
-and an expected SHA-256 that is not 64 hexadecimal characters. Otherwise it checks the
+`VERIFY_DOWNLOAD` refuses a download that is pending, downloading, paused or verifying
+(400), and an expected SHA-256 that is not 64 hexadecimal characters. A paused one's
+bytes are in its chunk files, not at its destination: it was failed as `Destination
+file does not exist`, and resume then refused it (#69). Otherwise it checks the
 destination file at once, on the service's loop:
 
 1. the file exists and is a regular file (anything else, as a folder refused as the

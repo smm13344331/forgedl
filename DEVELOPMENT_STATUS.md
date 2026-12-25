@@ -101,7 +101,8 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
   (#77). `verify` and `verify --all` name a destination that is a folder
   `Destination is not a file`, with no size (#77). A retry drops a verify's result,
   so `list` and `info` show the file it downloads again as not verified, and the next
-  verify does not compare it with the old file's size and SHA-256 (#69).
+  verify does not compare it with the old file's size and SHA-256 (#69). `verify`
+  refuses a paused download and leaves it paused, to resume (#69).
 - The CLI and the app share one client API, and the service imports nothing from the
   CLI (#6).
 
