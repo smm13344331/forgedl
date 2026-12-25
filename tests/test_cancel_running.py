@@ -3,14 +3,17 @@
 The real service runs as its own process, with the real downloader, against a
 local server that sends the file slowly. The CLI's commands reach it as a
 user's do: ``cancel`` while the download runs, ``info`` once its task has
-ended, then ``retry``, which finishes the file.
+ended, then ``retry``, which finishes the file; and ``download --watch`` of a
+download cancelled from another terminal (#77).
 """
 
 from __future__ import annotations
 
+import threading
 import time
 
 import pytest
+from rich.console import Console
 from typer.testing import CliRunner
 
 import forgedl.cli as cli
@@ -81,3 +84,32 @@ def test_cancel_of_a_running_download_ends_cancelled_and_retry_finishes_it(
         timeout=40,
     )
     assert destination.read_bytes() == DATA
+
+
+def test_watch_ends_a_download_cancelled_elsewhere_as_cancelled(
+    slow_server, service, tmp_path, monkeypatch
+):
+    # #77: forgedl download -w URL, then forgedl cancel 1 in another terminal.
+    # The watch ended the download as a red 'ID 1: FAILED: Cancelled by user'
+    # though it was cancelled, not failed.
+    monkeypatch.setattr(cli, "console", Console(width=200, color_system=None))
+    cancels = []
+
+    def cancel_from_another_terminal() -> None:
+        _until(lambda: _transferring(slow_server), "downloading")
+        (download,) = service.list_downloads()
+        cancels.append(CliRunner().invoke(cli.app, ["cancel", str(download.id)]))
+
+    other = threading.Thread(target=cancel_from_another_terminal, daemon=True)
+    other.start()
+    watched = CliRunner().invoke(
+        cli.app,
+        ["download", "-w", slow_server.url("/slow.bin"), "-o", str(tmp_path / "w.bin")],
+    )
+    other.join(timeout=30)
+
+    assert cancels and cancels[0].exit_code == 0, cancels
+    assert watched.exit_code == 0, watched.output
+    assert "ID 1: CANCELLED" in watched.output
+    assert "FAILED" not in watched.output
+    assert service.info(1).status == "cancelled"

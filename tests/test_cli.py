@@ -1149,6 +1149,30 @@ class TestWatchProgressHandler:
         task = handler.progress.tasks[handler.download_tasks[2]]
         assert "Connection failed" in task.description
 
+    def test_watch_handler_ends_a_cancelled_download_as_cancelled(self) -> None:
+        """#77: ``cancelled`` ends the bar as cancelled, in the grey of a
+        cancelled download, not as a red failure."""
+        from pathlib import Path
+
+        from forgedl.cli import WatchProgressHandler
+        from forgedl.service.events import (
+            DownloadChanged,
+            DownloadState,
+            EventType,
+        )
+
+        handler = WatchProgressHandler(Console(quiet=True), Path("/tmp/test.socket"))
+        cancelled = DownloadState(1, "http://127.0.0.1:9/a", "/d/a.bin", "cancelled",
+                                  error="Cancelled by user")
+        for message in self._stream((EventType.CANCELLED, DownloadChanged(cancelled))):
+            handler.handle_message(message, {1})
+
+        assert handler.cancelled_downloads == {1}
+        assert handler.error_downloads == set()
+        assert handler.finished_downloads == {1}
+        task = handler.progress.tasks[handler.download_tasks[1]]
+        assert task.description == "ID 1: [grey70]CANCELLED"
+
     def test_watch_handler_removed_download_ends(self) -> None:
         """A watched download whose record is removed is not waited for."""
         from pathlib import Path

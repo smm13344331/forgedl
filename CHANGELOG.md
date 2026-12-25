@@ -162,5 +162,8 @@ is made.
   again. A bad `--expected-sha256` is refused as
   `must be 64 hexadecimal characters`, not `64 lowercase hex characters`: upper case
   is accepted, as the help says (#77).
+- `download --watch` ends a download cancelled, from this terminal or another, as
+  `ID 1: CANCELLED` in grey, not as a red `ID 1: FAILED: Cancelled by user`: the watch
+  counted a cancel as a failure. COMMANDS says how the watch shows each end (#77).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

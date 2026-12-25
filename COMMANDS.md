@@ -96,7 +96,11 @@ background. If the service closes the connection, the watch stops and says so. T
 watch reads the service's event stream, the same one the interactive app reads: a
 download's bar follows its progress, sent up to 10 times a second (the
 `progress_interval_ms` setting, 100 to 200 ms, in `config.toml`), and it ends when the
-download completes, fails, is cancelled or is removed.
+download completes, fails, is cancelled or is removed. A download that fails, or whose
+record is removed, ends as `ID 1: FAILED:` and the reason, in red. One cancelled, from
+this terminal or another (`forgedl cancel 1`), ends as `ID 1: CANCELLED`, in grey, as a
+cancel is no failure. The watch stops once every download's bar has ended, and exits
+0 however they ended.
 
 ## Queries
 

@@ -580,9 +580,11 @@ relative path; the service resolves it against its own working folder (section 6
 `cli.WatchProgressHandler` opens its own connection with the synchronous client,
 subscribes, and draws a Rich progress bar for each download the command added, from
 the snapshot and then each `added`, `progress` and record event. A download's bar ends
-when it completes, fails, is cancelled or is removed; the watch ends when every one
-has, when the service closes the connection, or on Ctrl+C. It subscribes again after a
-gap.
+when it completes, fails, is cancelled or is removed: a failed or removed one as
+`FAILED` and the reason, in red, and a cancelled one as `CANCELLED`, in the grey of a
+cancelled download, since a cancel is no failure. The watch ends when every one has,
+when the service closes the connection, or on Ctrl+C, and exits 0. It subscribes again
+after a gap.
 
 ### The browser extension
 
