@@ -91,14 +91,21 @@ def _refusal(command: DownloadCommand, status: DownloadStatus, download_id=1) ->
 
 
 class _Downloader:
-    """Stands in for the DownloadManager: a download runs until it is cancelled."""
+    """Stands in for the DownloadManager: a download runs until it is cancelled,
+    and its copy of the record says paused then, as the real one's does."""
 
     def __init__(self) -> None:
         self.started: list[int] = []
 
     async def download(self, download: Download, config, site=None) -> None:
         self.started.append(download.id)
-        await asyncio.Event().wait()
+        download.status = DownloadStatus.DOWNLOADING
+        download.error = None
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            download.status = DownloadStatus.PAUSED
+            raise
 
 
 class _Service:
@@ -137,6 +144,20 @@ class _Service:
         self.tasks.append(task)
         self.service.download_tasks[download_id] = task
         return task
+
+    async def start(self) -> asyncio.Task:
+        """Add a download through the service and let its task start: its
+        own task, as ``forgedl download`` gives it."""
+        reply = self.service.add_download(
+            {
+                "url": "http://127.0.0.1:9/file1",
+                "output_path": str(self.tmp_path / "file1"),
+            }
+        )
+        assert reply["download_id"] == 1
+        await asyncio.sleep(0)
+        assert self.downloader.started == [1]
+        return self.service.download_tasks[1]
 
     def record(self, download_id: int = 1) -> Download:
         return self.database.get_download(download_id)
@@ -242,6 +263,149 @@ async def test_a_command_without_an_id_is_refused(service, command) -> None:
     reply = getattr(service.service, HANDLER[command])({})
 
     assert reply == {"error": {"code": 400, "message": "Missing download_id"}}
+
+
+# -- a running download's own task (#38) -------------------------------------
+
+# A running download's task ends after the command that stopped it, and leaves
+# the record as the command gave it. Each way a task starts besides ``forgedl
+# download``: the download's state, the service's method and its params.
+STARTED_BY = {
+    "resume": (S.PAUSED, "resume_download", {"download_id": 1}),
+    "resume-all": (S.PAUSED, "bulk_resume_downloads", {}),
+    "retry": (S.FAILED, "retry_download", {"download_id": 1}),
+    "retry-all": (S.CANCELLED, "bulk_retry_downloads", {}),
+}
+STARTS = ["download", *STARTED_BY]
+
+
+async def _running(service, started_by: str) -> asyncio.Task:
+    """Download 1 running in its own task, started as ``started_by`` says."""
+    if started_by == "download":
+        return await service.start()
+    status, method, params = STARTED_BY[started_by]
+    service.add(status)
+    getattr(service.service, method)(params)
+    await asyncio.sleep(0)
+    assert service.downloader.started == [1]
+    return service.service.download_tasks[1]
+
+
+@pytest.mark.parametrize("started_by", STARTS)
+async def test_cancel_of_a_running_download_ends_cancelled(
+    service, started_by
+) -> None:
+    task = await _running(service, started_by)
+
+    reply = service.service.cancel_download({"download_id": 1})
+    await asyncio.gather(task, return_exceptions=True)
+
+    assert reply == {"status": "cancelled"}
+    assert task.done()
+    assert service.service.download_tasks == {}
+    assert service.record().status == S.CANCELLED
+    assert service.record().error == "Cancelled by user"
+    assert service.published[-2:] == [EventType.CANCELLED, EventType.CANCELLED]
+    assert EventType.PAUSED not in service.published
+
+
+@pytest.mark.parametrize("started_by", STARTS)
+async def test_pause_of_a_running_download_ends_paused(service, started_by) -> None:
+    task = await _running(service, started_by)
+
+    reply = service.service.pause_download({"download_id": 1})
+    await asyncio.gather(task, return_exceptions=True)
+
+    assert reply == {"status": "paused"}
+    assert task.done()
+    assert service.service.download_tasks == {}
+    assert service.record().status == S.PAUSED
+    assert service.published[-2:] == [EventType.PAUSED, EventType.PAUSED]
+    assert EventType.CANCELLED not in service.published
+
+
+async def test_retry_starts_a_cancelled_running_download_again(service) -> None:
+    task = await service.start()
+    service.service.cancel_download({"download_id": 1})
+    await asyncio.gather(task, return_exceptions=True)
+
+    reply = service.service.retry_download({"download_id": 1})
+    await asyncio.sleep(0)
+
+    assert reply == {"status": "scheduled"}
+    assert service.record().status == S.PENDING
+    assert service.record().error is None
+    assert not service.service.download_tasks[1].done()
+    assert service.downloader.started == [1, 1]
+
+
+async def test_resume_starts_a_paused_running_download_again(service) -> None:
+    task = await service.start()
+    service.service.pause_download({"download_id": 1})
+    await asyncio.gather(task, return_exceptions=True)
+
+    reply = service.service.resume_download({"download_id": 1})
+    await asyncio.sleep(0)
+
+    assert reply == {"status": "resumed"}
+    assert service.record().status == S.DOWNLOADING
+    assert not service.service.download_tasks[1].done()
+    assert service.downloader.started == [1, 1]
+
+
+async def test_a_task_stopped_by_no_command_leaves_the_download_paused(
+    service,
+) -> None:
+    # As the service's shutdown stops a download it waited for too long.
+    task = await service.start()
+
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+    assert service.service.download_tasks == {}
+    assert service.record().status == S.PAUSED
+    assert service.published[-1] == EventType.PAUSED
+
+
+async def test_a_retry_started_while_the_cancelled_task_ends_keeps_running(
+    service,
+) -> None:
+    task = await service.start()
+    service.service.cancel_download({"download_id": 1})
+
+    reply = service.service.retry_download({"download_id": 1})
+    await asyncio.gather(task, return_exceptions=True)
+
+    assert reply == {"status": "scheduled"}
+    retried = service.service.download_tasks[1]
+    assert retried is not task
+    assert not retried.done()
+    assert service.record().status == S.PENDING
+    assert service.record().error is None
+
+
+async def test_the_cli_cancels_a_running_download_and_retries_it(
+    service, monkeypatch
+) -> None:
+    # The issue's steps: cancel while it downloads, info, then retry.
+    monkeypatch.setattr(cli, "client", api.ServiceAPI(service.send))
+    monkeypatch.setattr(api, "is_running", lambda: True)
+    task = await service.start()
+
+    cancelled = CliRunner().invoke(cli.app, ["cancel", "1"])
+    await asyncio.gather(task, return_exceptions=True)
+    shown = CliRunner().invoke(cli.app, ["info", "1"])
+    retried = CliRunner().invoke(cli.app, ["retry", "1"])
+
+    assert cancelled.exit_code == 0, cancelled.output
+    assert "Cancelled download 1" in cancelled.output
+    assert shown.exit_code == 0, shown.output
+    assert "Status: cancelled" in shown.output
+    assert "Error: Cancelled by user" in shown.output
+    assert retried.exit_code == 0, retried.output
+    assert "Scheduled retry for download 1" in retried.output
+    await asyncio.sleep(0)
+    assert service.downloader.started == [1, 1]
 
 
 # -- every download (--all) --------------------------------------------------

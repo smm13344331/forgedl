@@ -527,6 +527,67 @@ class DownloadService:
         except ValueError as e:
             return None, {"error": {"code": 400, "message": str(e)}}
 
+    # -- a download's task -------------------------------------------------------
+    def _start_task(self, download: Download, config: DownloadConfig) -> asyncio.Task:
+        """Run ``download`` in a task of its own, held in :attr:`download_tasks`
+        until it ends."""
+        task = asyncio.create_task(self._run_download(download, config))
+        self.download_tasks[download.id] = task
+        return task
+
+    def _holds_current_task(self, download_id: int) -> bool:
+        """Whether the running task is the one :attr:`download_tasks` holds for
+        the download. A task another has replaced (a retry started while it
+        ended) records nothing more."""
+        return self.download_tasks.get(download_id) is asyncio.current_task()
+
+    async def _run_download(self, download: Download, config: DownloadConfig) -> None:
+        """Download ``download`` in its task, and record how the task ended:
+        stopped (:meth:`_record_stopped`) or failed."""
+        try:
+            await self.download_manager.download(
+                download, config, self._sites.get(download.id)
+            )
+        except asyncio.CancelledError:
+            if self.database and self._holds_current_task(download.id):
+                self._record_stopped(download)
+        except Exception as e:
+            logger.warning(
+                "Download %s failed: %s",
+                download.id,
+                e,
+                exc_info=unexpected_failure(e),
+            )
+            if self.database and self._holds_current_task(download.id):
+                download.status = DownloadStatus.FAILED
+                download.error = str(e)
+                self.database.update_download(download)
+                self._publish_download(EventType.ERROR, download.id)
+        finally:
+            if self._holds_current_task(download.id):
+                del self.download_tasks[download.id]
+
+    def _record_stopped(self, download: Download) -> None:
+        """Record a download whose task was stopped, with the bytes it holds.
+
+        ``cancel`` writes the record cancelled, with its error, before the
+        task ends, and the download stays so. Any other stop (``pause``, the
+        service shutting down) leaves it paused, to resume. A download deleted
+        meanwhile has nothing to record.
+        """
+        recorded = self.database.get_download(download.id)
+        if recorded is None:
+            return
+        if recorded.status == DownloadStatus.CANCELLED:
+            download.status = DownloadStatus.CANCELLED
+            download.error = recorded.error
+            event = EventType.CANCELLED
+        else:
+            download.status = DownloadStatus.PAUSED
+            event = EventType.PAUSED
+        self.database.update_download(download)
+        self._publish_download(event, download.id)
+
     def add_download(self, params: dict) -> dict:
         """Handle ADD_DOWNLOAD request.
 
@@ -565,36 +626,7 @@ class DownloadService:
         if site is not None:
             self._sites[download.id] = site
 
-        config = self.config or DownloadConfig()
-
-        async def run_download():
-            try:
-                await self.download_manager.download(
-                    download, config, self._sites.get(download.id)
-                )
-            except asyncio.CancelledError:
-                if self.database and download.id in self.download_tasks:
-                    download.status = DownloadStatus.PAUSED
-                    self.database.update_download(download)
-                    self._publish_download(EventType.PAUSED, download.id)
-            except Exception as e:
-                logger.warning(
-                    "Download %s failed: %s",
-                    download.id,
-                    e,
-                    exc_info=unexpected_failure(e),
-                )
-                if self.database and download.id in self.download_tasks:
-                    download.status = DownloadStatus.FAILED
-                    download.error = str(e)
-                    self.database.update_download(download)
-                    self._publish_download(EventType.ERROR, download.id)
-            finally:
-                if download.id in self.download_tasks:
-                    del self.download_tasks[download.id]
-
-        task = asyncio.create_task(run_download())
-        self.download_tasks[download.id] = task
+        self._start_task(download, self.config or DownloadConfig())
         self._publish_download(EventType.ADDED, download.id)
 
         return {
@@ -666,36 +698,7 @@ class DownloadService:
         if site is not None:
             self._sites[download.id] = site
 
-        config = self.config or DownloadConfig()
-
-        async def run_download():
-            try:
-                await self.download_manager.download(
-                    download, config, self._sites.get(download.id)
-                )
-            except asyncio.CancelledError:
-                if self.database:
-                    download.status = DownloadStatus.PAUSED
-                    self.database.update_download(download)
-                    self._publish_download(EventType.PAUSED, download.id)
-            except Exception as e:
-                logger.warning(
-                    "Download %s failed: %s",
-                    download.id,
-                    e,
-                    exc_info=unexpected_failure(e),
-                )
-                if self.database:
-                    download.status = DownloadStatus.FAILED
-                    download.error = str(e)
-                    self.database.update_download(download)
-                    self._publish_download(EventType.ERROR, download.id)
-            finally:
-                if download.id in self.download_tasks:
-                    del self.download_tasks[download.id]
-
-        task = asyncio.create_task(run_download())
-        self.download_tasks[download.id] = task
+        self._start_task(download, self.config or DownloadConfig())
 
         download.status = DOWNLOAD_COMMANDS[DownloadCommand.RESUME].target
         self.database.update_download(download)
@@ -756,36 +759,7 @@ class DownloadService:
         if site is not None:
             self._sites[download.id] = site
 
-        config = self.config or DownloadConfig()
-
-        async def run_download():
-            try:
-                await self.download_manager.download(
-                    download, config, self._sites.get(download.id)
-                )
-            except asyncio.CancelledError:
-                if self.database:
-                    download.status = DownloadStatus.PAUSED
-                    self.database.update_download(download)
-                    self._publish_download(EventType.PAUSED, download.id)
-            except Exception as e:
-                logger.warning(
-                    "Download %s failed: %s",
-                    download.id,
-                    e,
-                    exc_info=unexpected_failure(e),
-                )
-                if self.database:
-                    download.status = DownloadStatus.FAILED
-                    download.error = str(e)
-                    self.database.update_download(download)
-                    self._publish_download(EventType.ERROR, download.id)
-            finally:
-                if download.id in self.download_tasks:
-                    del self.download_tasks[download.id]
-
-        task = asyncio.create_task(run_download())
-        self.download_tasks[download.id] = task
+        self._start_task(download, self.config or DownloadConfig())
         self._telemetry_collector.remove_download(download.id)
         self._publish_download(EventType.RESUMED, download.id)
 
@@ -1221,36 +1195,7 @@ class DownloadService:
                 download.error = None
                 self.database.update_download(download)
 
-                config = self.config or DownloadConfig()
-
-                async def run_retry(download=download, config=config):
-                    try:
-                        await self.download_manager.download(
-                            download, config, self._sites.get(download.id)
-                        )
-                    except asyncio.CancelledError:
-                        if self.database:
-                            download.status = DownloadStatus.PAUSED
-                            self.database.update_download(download)
-                            self._publish_download(EventType.PAUSED, download.id)
-                    except Exception as e:
-                        logger.warning(
-                            "Download %s failed: %s",
-                            download.id,
-                            e,
-                            exc_info=unexpected_failure(e),
-                        )
-                        if self.database:
-                            download.status = DownloadStatus.FAILED
-                            download.error = str(e)
-                            self.database.update_download(download)
-                            self._publish_download(EventType.ERROR, download.id)
-                    finally:
-                        if download.id in self.download_tasks:
-                            del self.download_tasks[download.id]
-
-                task = asyncio.create_task(run_retry())
-                self.download_tasks[download.id] = task
+                self._start_task(download, self.config or DownloadConfig())
                 self._telemetry_collector.remove_download(download.id)
                 self._publish_download(EventType.RESUMED, download.id)
 
@@ -1328,36 +1273,7 @@ class DownloadService:
 
             # Try to schedule resume
             try:
-                config = self.config or DownloadConfig()
-
-                async def run_resume(download=download, config=config):
-                    try:
-                        await self.download_manager.download(
-                            download, config, self._sites.get(download.id)
-                        )
-                    except asyncio.CancelledError:
-                        if self.database:
-                            download.status = DownloadStatus.PAUSED
-                            self.database.update_download(download)
-                            self._publish_download(EventType.PAUSED, download.id)
-                    except Exception as e:
-                        logger.warning(
-                            "Download %s failed: %s",
-                            download.id,
-                            e,
-                            exc_info=unexpected_failure(e),
-                        )
-                        if self.database:
-                            download.status = DownloadStatus.FAILED
-                            download.error = str(e)
-                            self.database.update_download(download)
-                            self._publish_download(EventType.ERROR, download.id)
-                    finally:
-                        if download.id in self.download_tasks:
-                            del self.download_tasks[download.id]
-
-                task = asyncio.create_task(run_resume())
-                self.download_tasks[download.id] = task
+                self._start_task(download, self.config or DownloadConfig())
 
                 download.status = DOWNLOAD_COMMANDS[DownloadCommand.RESUME].target
                 self.database.update_download(download)

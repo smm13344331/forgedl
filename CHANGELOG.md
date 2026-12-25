@@ -121,5 +121,8 @@ is made.
   whose verify failed, and that a later verify without one compares the file with
   it; it said such a verify compares with the SHA-256 of the last passing verify, so
   a mistyped one that kept failing an unchanged file looked like a bug (#59).
+- `cancel` of a running download leaves it cancelled, with `Cancelled by user`, and
+  `retry` starts it again; its task ended by writing it paused, over the cancel, and
+  `retry` then refused it (#38).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

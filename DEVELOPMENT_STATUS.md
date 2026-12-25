@@ -51,6 +51,8 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
   resume.
 - `pause`, `resume`, `cancel` and `retry` refuse a download in a state that does not
   allow them, and change nothing (#15).
+- `cancel` of a running download leaves it cancelled, with `Cancelled by user`, and
+  `retry` starts it again; `pause` of one leaves it paused, to resume (#38).
 
 ### The event stream
 
@@ -154,7 +156,6 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
 | Issue | What is broken |
 |-------|----------------|
 | #37 | A relative `-o` path and the default file name are saved in the service's folder, not the folder the command runs in. |
-| #38 | Cancelling a running download leaves it paused, and `retry` then refuses it. |
 | #39 | `service stop` and `restart` fail while a download runs: the CLI waits 5 s, the service 30 s. |
 | #40 | Downloads from servers without byte ranges show no progress and are recorded as 0 bytes. |
 | #41 | Two downloads to the same destination at once both report completed; one file replaces the other. |
