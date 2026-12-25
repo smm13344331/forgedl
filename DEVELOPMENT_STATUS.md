@@ -137,7 +137,9 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
   refuses a paused download and leaves it paused, to resume (#69). A failure of
   `verify` or `verify --all`, of any kind, replaces an earlier pass: `list` shows
   `✗` and `info` `Status: FAILED` with the reason, never `VERIFIED` or the old
-  SHA-256 and size (#65).
+  SHA-256 and size (#65). A download that failed with `File already exists`
+  wrote no file: `verify` refuses it and `verify --all` skips it, neither records
+  anything, and it stays failed, to retry once the other file is moved (#76).
 - The CLI and the app share one client API, and the service imports nothing from the
   CLI (#6).
 
