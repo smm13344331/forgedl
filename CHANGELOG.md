@@ -359,5 +359,11 @@ is made.
   The service now sends a download that had a speed one more update once it has
   reported nothing for a second, with no speed, so the app stops showing its speed
   too (#90).
+- `download --watch` ended by a `service stop` says that the stop paused the download,
+  as `Paused, not running: ID 1`, and that `forgedl resume` continues it once a
+  service runs again: it said `Lost the connection to the service. Downloads continue
+  running in background.`, though nothing ran. The service now sends each subscriber
+  what is queued for it, the `paused` records among it, before it closes the stream,
+  for up to half a second (#90).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

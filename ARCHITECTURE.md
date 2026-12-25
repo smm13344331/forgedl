@@ -316,7 +316,9 @@ service does not use it.
 6. listens on the socket (`IPCServer`) until SIGTERM, SIGINT or a `SHUTDOWN` request;
 7. stops: waits for the running downloads to finish, up to the `SHUTDOWN` request's
    `timeout` (5 seconds when it gives none, and on a signal: `SHUTDOWN_TIMEOUT`), then
-   cancels the rest, which leaves them paused; closes the event stream; stops
+   cancels the rest, which leaves them paused; closes the event stream, once each
+   subscriber's writer has sent what is queued for it, the `paused` records among
+   it, or after 0.5 s (`EventStream.CLOSE_WAIT`, #90); stops
    listening; and removes the socket and pid files (`DownloadService.shutdown`). To
    stop listening (`IPCServer.close`) it removes the socket's file first, so no client
    connects from then on, takes the connections already waiting, then closes the
@@ -716,7 +718,9 @@ when it completes, fails, is cancelled or is removed: a failed or removed one as
 `FAILED` and the reason, in red, and a cancelled one as `CANCELLED`, in the grey of a
 cancelled download, since a cancel is no failure. The watch ends when every one has,
 when the service closes the connection, or on Ctrl+C, and exits 0. It subscribes again
-after a gap.
+after a gap. When the connection closes it names the downloads the stream last showed
+paused, as a stop leaves those it stops, and says that `forgedl resume` continues
+them; only the others are said to run on in the background (#90).
 
 ### The browser extension
 

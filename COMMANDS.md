@@ -110,8 +110,10 @@ forgedl download https://example.com/file.zip --watch
   in the folder is treated as above (#54).
 
 With `--watch` (`-w`), Ctrl+C stops watching and the downloads go on in the
-background. If the service closes the connection, the watch stops and says so. The
-watch reads the service's event stream, the same one the interactive app reads: a
+background. If the service closes the connection, the watch stops and says so; when a
+`service stop` closed it, it names the downloads the stop paused, as
+`Paused, not running: ID 1`, which `forgedl resume` continues once a service runs
+again (#90). The watch reads the service's event stream, the same one the interactive app reads: a
 download's bar follows its progress, sent up to 10 times a second (the
 `progress_interval_ms` setting, 100 to 200 ms, in `config.toml`), and it ends when the
 download completes, fails, is cancelled or is removed. A download in chunks moves the

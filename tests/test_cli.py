@@ -1320,6 +1320,41 @@ class TestWatchProgressHandler:
         assert handler.completed_downloads == {1}
         assert speed_column.render(task).plain not in ("?", "0 bytes/s")
 
+    def test_a_lost_connection_says_which_downloads_are_paused(
+        self, monkeypatch
+    ) -> None:
+        """#90: a service stop pauses the downloads it stops, and the stream's
+        last word on them is ``paused``, before it closes the connection. The
+        watch said they continue running in background; it names those paused
+        and how to go on, and says the others run on."""
+        from pathlib import Path
+
+        import forgedl.cli as cli
+        from forgedl.cli import WatchProgressHandler
+        from forgedl.service.events import DownloadChanged, DownloadState, EventType
+
+        handler = WatchProgressHandler(Console(quiet=True), Path("/tmp/test.socket"))
+        paused = DownloadState(2, "http://127.0.0.1:9/b", "/d/b.bin", "paused",
+                               total_bytes=100)
+        for message in self._stream((EventType.PAUSED, DownloadChanged(paused))):
+            handler.handle_message(message, None)
+        assert handler.paused({1, 2}) == {2}
+        assert handler.finished_downloads == set()
+
+        console = Console(width=200, color_system=None, record=True)
+        monkeypatch.setattr(cli, "console", console)
+        cli._say_connection_lost({1, 2}, {1, 2})
+        cli._say_connection_lost({2}, {1, 2})
+        cli._say_connection_lost(set(), {1})
+        resume = "forgedl resume <ID> continues one once a service runs again."
+        assert console.export_text().splitlines() == [
+            f"Lost the connection to the service. Paused, not running: ID 1, ID 2. {resume}",
+            f"Lost the connection to the service. Paused, not running: ID 2. {resume} "
+            "Still running in background: ID 1.",
+            "Lost the connection to the service. Downloads continue running in "
+            "background.",
+        ]
+
     def test_watch_handler_error_tracking(self) -> None:
         """``error`` ends the bar as failed, with the error's text."""
         from pathlib import Path

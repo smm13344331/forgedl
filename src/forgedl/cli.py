@@ -449,6 +449,16 @@ class WatchProgressHandler:
         """The watched downloads whose bars have ended, however they ended."""
         return self.completed_downloads | self.error_downloads | self.cancelled_downloads
 
+    def paused(self, download_ids: set[int]) -> set[int]:
+        """Those of ``download_ids`` the stream last showed paused, as a
+        service stop leaves the downloads it stops."""
+        downloads = self._stream.downloads
+        return {
+            download_id
+            for download_id in download_ids
+            if download_id in downloads and downloads[download_id].status == "paused"
+        }
+
     def _finish_failed(self, download_id: int, reason: str) -> None:
         """End a watched download's bar as failed."""
         self._end(download_id, f"ID {download_id}: [red]FAILED: {_escape(reason[:30])}")
@@ -470,6 +480,29 @@ class WatchProgressHandler:
             )
         else:
             self.progress.update(task_id, description=description)
+
+
+def _say_connection_lost(paused: set[int], unfinished: set[int]) -> None:
+    """Say that the watch lost the service, and what became of the watched
+    downloads that had not ended: a stop pauses those it stops before it
+    closes the connection, so the stream's last word on them is ``paused``;
+    the others were running when it went quiet."""
+    message = "[yellow]Lost the connection to the service."
+    if paused:
+        message += (
+            f" Paused, not running: {_ids(paused)}. [cyan]forgedl resume <ID>[/]"
+            " continues one once a service runs again."
+        )
+    running = unfinished - paused
+    if running and paused:
+        message += f" Still running in background: {_ids(running)}."
+    elif running:
+        message += " Downloads continue running in background."
+    console.print(message + "[/]", highlight=False)
+
+
+def _ids(download_ids: set[int]) -> str:
+    return ", ".join(f"ID {download_id}" for download_id in sorted(download_ids))
 
 
 @app.command(name="download")
@@ -679,9 +712,9 @@ def download(
 
                     if not connected and finished_ids != watch_ids:
                         # The service closed the connection: no more events.
-                        console.print(
-                            "[yellow]Lost the connection to the service. "
-                            "Downloads continue running in background.[/]"
+                        _say_connection_lost(
+                            watch_handler.paused(watch_ids - finished_ids),
+                            watch_ids - finished_ids,
                         )
                         break
 

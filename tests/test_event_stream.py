@@ -481,6 +481,38 @@ class TestEventStream:
         assert [m["type"] for m in _messages(sent)] == ["snapshot", "removed"]
         await stream.close()
 
+    async def test_close_sends_what_is_queued_first(self) -> None:
+        """#90: a stop publishes the record of each download it paused, then
+        closes the stream. Those frames go out before the writers stop, so a
+        client sees the downloads paused, not lost while they ran."""
+        sent: list[bytes] = []
+
+        async def send(frame: bytes) -> None:
+            sent.append(frame)  # written; the client reads it in its time
+            await asyncio.sleep(0.01)
+
+        stream = EventStream(Snapshot)
+        stream.subscribe("a", send)
+        for download_id in range(5):
+            stream.publish(EventType.REMOVED, Removed((download_id,)))
+        await stream.close()
+        assert [m["type"] for m in _messages(sent)] == ["snapshot"] + ["removed"] * 5
+
+    async def test_close_waits_no_longer_than_its_bound(self) -> None:
+        """A subscriber that reads nothing holds a close up for
+        ``CLOSE_WAIT`` at most."""
+
+        async def send(frame: bytes) -> None:
+            await asyncio.Event().wait()
+
+        stream = EventStream(Snapshot)
+        stream.subscribe("a", send)
+        stream.publish(EventType.REMOVED, Removed((1,)))
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        await stream.close()
+        assert loop.time() - started < stream.CLOSE_WAIT + 0.2
+
     async def test_a_subscriber_whose_connection_went_is_dropped(self) -> None:
         async def send(frame: bytes) -> None:
             raise ConnectionResetError("gone")
