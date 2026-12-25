@@ -371,5 +371,9 @@ is made.
   service: it crashed with a Python traceback (`FileNotFoundError` from
   `os.getcwd`). The interactive app's `download` says the same, where it showed
   `Executor error: [Errno 2] No such file or directory` (#90).
+- `list` wraps a destination too long for its column after a `/`, so its file name
+  stays whole on a line of its own when it fits: it cut each at the column's end, and
+  since every destination is an absolute path (#37), at 80 columns the rows read
+  `/home/me/Downloads/ubun…` and the file names were hidden (#90).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

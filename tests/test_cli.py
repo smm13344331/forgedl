@@ -160,6 +160,59 @@ class TestListIPC:
         assert result.exit_code == 0, f"Output: {result.output}"
         assert "No downloads found" in result.output
 
+    def test_list_at_80_columns_keeps_each_file_name_whole(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#90: two downloads without -o, then ``COLUMNS=80 forgedl list``.
+        Every destination is an absolute path (#37), and the column cut each
+        at its end, as ``/home/me/Downloads/ubun…``, so the file names were
+        hidden. A destination too long for the column wraps after a ``/``:
+        its file name is whole on its own line, and its lines give the whole
+        path. A part longer than the column wraps too, and is cut nowhere."""
+        import forgedl.service.lifecycle as lifecycle_module
+
+        paths = [
+            "/home/me/Downloads/ubuntu-24.04.iso",
+            "/home/me/Downloads/archlinux-2026.12.01-x86_64.iso",
+            "/home/me/a-folder-name-longer-than-the-column-is-wide/x.bin",
+        ]
+        records = [
+            {"id": n, "url": f"https://example.com/{n}", "output_path": path,
+             "status": "completed", "downloaded_bytes": 1_048_576,
+             "total_bytes": 1_048_576}
+            for n, path in enumerate(paths, start=1)
+        ]
+
+        class MockLifecycle:
+            def is_service_running(self):
+                return True
+
+        monkeypatch.setattr(
+            api, "send_ipc_request", lambda method, params: (True, {"downloads": records}, None)
+        )
+        monkeypatch.setattr(lifecycle_module, "ServiceLifecycle", lambda: MockLifecycle())
+        monkeypatch.setattr(cli, "console", Console(width=80, color_system=None))
+
+        result = CliRunner().invoke(cli.app, ["list"])
+
+        assert result.exit_code == 0, result.output
+        assert "…" not in result.output
+        rows: list[list[str]] = []  # each row's destination, line by line
+        for line in result.output.splitlines():
+            cells = line.split("│")
+            if len(cells) != 8:
+                continue
+            if cells[1].strip():
+                rows.append([])
+            rows[-1].append(cells[6].strip())
+        assert ["".join(lines) for lines in rows] == paths
+        assert max(len(line) for line in result.output.splitlines()) <= 80
+        for lines in rows:
+            assert len(lines) > 1  # too long for the column
+            assert all(line.endswith("/") for line in lines[:-1] if "/" in line)
+        assert rows[0][-1] == "ubuntu-24.04.iso"
+        assert rows[2][-1] == "x.bin"
+
     def test_list_service_unavailable(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

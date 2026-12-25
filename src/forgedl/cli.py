@@ -6,12 +6,15 @@ and print what it returns.
 
 import logging
 import math
+import re
 from pathlib import Path
 from typing import NoReturn
 
 import typer
 from rich import filesize
+from rich.cells import cell_len
 from rich.console import Console
+from rich.measure import Measurement
 from rich.progress import (
     BarColumn,
     DownloadColumn,
@@ -749,6 +752,36 @@ def download(
     return
 
 
+class _PathCell:
+    """A path in a table cell, wrapped after a ``/`` where the column is too
+    narrow for it, so its file name stays whole on a line of its own when it
+    fits; a part longer than the column wraps as any text does.
+
+    Rich cuts a long word at the column's end, and a path has no space to
+    wrap at: at 80 columns ``list`` showed every destination, an absolute
+    path since #37, as ``/home/me/Downloads/ubun…``, the file names hidden.
+    """
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        # Each folder with its '/', then the name.
+        self.parts = re.findall(r"[^/]*/|[^/]+", path) or [path]
+
+    def __rich_measure__(self, console, options) -> Measurement:
+        # As a text's: its longest part at least, all of it at most.
+        return Measurement(
+            max(cell_len(part) for part in self.parts), cell_len(self.path)
+        ).clamp(max_width=options.max_width)
+
+    def __rich_console__(self, console, options):
+        lines = [""]
+        for part in self.parts:
+            if lines[-1] and cell_len(lines[-1] + part) > options.max_width:
+                lines.append("")
+            lines[-1] += part
+        yield Text("\n".join(lines), overflow="fold")
+
+
 @app.command(name="list")
 def list_downloads() -> None:
     """Display download history."""
@@ -797,7 +830,7 @@ def list_downloads() -> None:
             integrity,
             f"{item.downloaded_bytes:,}",
             total,
-            _escape(item.output_path),
+            _PathCell(item.output_path),
         )
 
     console.print(table)

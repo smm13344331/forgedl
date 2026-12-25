@@ -144,7 +144,9 @@ forgedl list
 
 Show every download record as a table: its ID, its status, its integrity (`✗` its
 last verify failed, `✓` verified, `?` completed but not verified, `-` otherwise), the
-bytes downloaded, the total, and the destination. With no records it prints
+bytes downloaded, the total, and the destination. A destination, an absolute path,
+too long for its column wraps after a `/`, so its file name is whole on its own line
+when it fits, and no part of it is cut (#90). With no records it prints
 `No downloads found.` A verify, or `verify --all`, that fails replaces an earlier
 pass: the download shows `failed` and `✗`, never `✓`, until a verify passes again.
 
