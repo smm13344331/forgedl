@@ -679,6 +679,48 @@ class TestVerifyAllNamesEachFailure:
         assert result.exit_code == 0, result.output
         assert "  Verified: 2" in result.output.splitlines()
 
+    def test_a_download_skipped_with_no_file_exits_0(self, monkeypatch) -> None:
+        """#59: a failed or cancelled download with no file (a 404) made verify
+        --all exit 1 as a missing file. It is named skipped, and no failure."""
+        results = [
+            {"download_id": 1, "verified": True, "sha256": "ab" * 32, "size": 10240},
+            {
+                "download_id": 2,
+                "verified": False,
+                "status": "skipped",
+                "reason": "the download failed and has no file",
+            },
+        ]
+        summary = {**self.SUMMARY, "invalid_checksums": 0, "skipped": 1}
+        summary.update(size_mismatches=0, missing_files=0)
+        result = self._verify_all(monkeypatch, results, summary)
+
+        assert result.exit_code == 0, result.output
+        lines = result.output.splitlines()
+        assert "ID 2: Skipped — the download failed and has no file" in lines
+        assert "Missing file —" not in result.output
+        assert "  Missing files: 0" in lines
+        assert "  Skipped (no file): 1" in lines
+
+    def test_a_skipped_download_does_not_hide_a_failure(self, monkeypatch) -> None:
+        results = [
+            {
+                "download_id": 1,
+                "verified": False,
+                "status": "skipped",
+                "reason": "the download was cancelled and has no file",
+            },
+            {"download_id": 2, "verified": False, "missing_file": True, "size": 0},
+        ]
+        summary = {**self.SUMMARY, "verified": 0, "invalid_checksums": 0, "skipped": 1}
+        summary.update(size_mismatches=0)
+        result = self._verify_all(monkeypatch, results, summary)
+
+        assert result.exit_code == 1, result.output
+        lines = result.output.splitlines()
+        assert "ID 1: Skipped — the download was cancelled and has no file" in lines
+        assert "ID 2: Missing file — destination does not exist" in lines
+
 
 
 class TestServiceStart:

@@ -1031,7 +1031,10 @@ def verify(
         False,
         "--all",
         "-a",
-        help="Verify all eligible downloads with existing destination files.",
+        help=(
+            "Verify every completed, verified, failed or cancelled download; "
+            "a failed or cancelled one with no file is skipped."
+        ),
     ),
     expected_sha256: str | None = typer.Option(
         None,
@@ -1064,7 +1067,11 @@ def verify(
     # Handle bulk verify with --all
     if all:
         if not yes:
-            console.print("[yellow]This will verify all eligible downloads with existing destination files.[/]")
+            console.print(
+                "[yellow]This will verify every completed, verified, failed or "
+                "cancelled download; a failed or cancelled one with no file is "
+                "skipped.[/]"
+            )
             console.print("[yellow]Use --yes to skip confirmation.[/]")
         _bulk_verify()
         return
@@ -1257,6 +1264,8 @@ def _bulk_verify() -> None:
                 f"ID {dl_id}: [green]Verified[/] "
                 f"(SHA-256: {_escape(str(sha256))}, Size: {size} bytes)"
             )
+        elif result.status == "skipped":
+            console.print(f"ID {dl_id}: [yellow]Skipped[/] — {_escape(str(result.reason))}")
         elif result.missing_file:
             console.print(f"ID {dl_id}: [red]Missing file[/] — destination does not exist")
         elif result.inaccessible:
@@ -1288,8 +1297,12 @@ def _bulk_verify() -> None:
     console.print(f"  Missing files: {summary.missing_files}")
     console.print(f"  Inaccessible: {summary.inaccessible}")
     console.print(f"  Ineligible: {summary.ineligible}")
+    console.print(f"  Skipped (no file): {summary.skipped}")
     console.print(f"  Errors: {summary.errors}")
-    if any(not result.verified for result in outcome.items):
+    # A skipped download had no file to check, so it is not a failure.
+    if any(
+        not result.verified and result.status != "skipped" for result in outcome.items
+    ):
         raise typer.Exit(code=1)
 
 

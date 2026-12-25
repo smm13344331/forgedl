@@ -7,6 +7,7 @@ existing test files.
 """
 
 import hashlib
+import time
 from pathlib import Path
 
 import pytest
@@ -885,6 +886,77 @@ def test_verify_all_marks_a_verified_download_that_fails(svc, change, error):
     )
 
 
+def test_verify_all_skips_a_failed_or_cancelled_download_with_no_file(svc):
+    """#59: verify --all reported a download that never had a file (a 404, a
+    cancelled one) as a missing file, a failure. A failed or cancelled one with
+    no file at its destination is skipped, says why and is left as it was; a
+    completed one whose file is gone is still a missing file."""
+    payload = b"k" * 100
+    _make_download(
+        svc, "kept.bin", payload, status=DownloadStatus.COMPLETED, download_id=1
+    )
+    _make_download(
+        svc,
+        "not-found.bin",
+        b"",
+        status=DownloadStatus.FAILED,
+        error="HTTP 404",
+        create_file=False,
+        download_id=2,
+    )
+    _make_download(
+        svc,
+        "cancelled.bin",
+        b"",
+        status=DownloadStatus.CANCELLED,
+        create_file=False,
+        download_id=3,
+    )
+    _make_download(
+        svc,
+        "gone.bin",
+        b"",
+        status=DownloadStatus.COMPLETED,
+        create_file=False,
+        download_id=4,
+    )
+
+    outcome = svc.bulk_verify_downloads({})
+
+    results = {result["download_id"]: result for result in outcome["results"]}
+    assert results[1]["verified"] is True
+    assert results[2] == {
+        "download_id": 2,
+        "verified": False,
+        "status": "skipped",
+        "reason": "the download failed and has no file",
+    }
+    assert results[3] == {
+        "download_id": 3,
+        "verified": False,
+        "status": "skipped",
+        "reason": "the download was cancelled and has no file",
+    }
+    assert results[4]["missing_file"] is True
+    assert "status" not in results[4]
+    summary = outcome["summary"]
+    assert (summary["verified"], summary["skipped"], summary["missing_files"]) == (
+        1,
+        2,
+        1,
+    )
+    assert summary["errors"] == 0
+
+    for download_id, status, error in (
+        (2, DownloadStatus.FAILED, "HTTP 404"),
+        (3, DownloadStatus.CANCELLED, None),
+    ):
+        skipped = svc.database.get_download(download_id)
+        assert (skipped.status, skipped.error) == (status, error)
+        assert skipped.verification_error is None
+        assert skipped.verified_at is None
+
+
 @pytest.fixture
 def truncated_download(tmp_path: Path):
     """A completed download of 10,240 bytes whose file was cut to 5,000, and an
@@ -987,3 +1059,60 @@ def test_cli_verify_of_a_truncated_file_and_verify_all(
         assert f"  Verification error: {error}" in shown.output
         assert "VERIFIED" not in shown.output
         assert ("Last passed:" in shown.output) is (download_id == 2)
+
+
+def test_cli_verify_all_with_a_download_that_got_404(tmp_path, monkeypatch):
+    """#59, the CLI against a running service and a local server: after a
+    download that got 404 and one that completed, verify --all skips the 404
+    one, which has no file, and exits 0, since every file it checked passed.
+    Once the completed one's file is gone, it names that missing file and
+    exits 1."""
+    from rich.console import Console
+    from typer.testing import CliRunner
+
+    from forgedl import api, cli
+
+    from .browser_server import FileServer
+
+    payload = b"g" * 4096
+    server = FileServer({"/good.bin": payload}).start()
+    try:
+        api.start_service(timeout=15)
+        monkeypatch.setattr(
+            cli, "console", Console(width=300, force_terminal=False, color_system=None)
+        )
+        runner = CliRunner()
+        service = api.ServiceAPI()
+        good = tmp_path / "good.bin"
+        missing = tmp_path / "missing.bin"
+        for path, target in (("/good.bin", good), ("/missing.bin", missing)):
+            added = runner.invoke(
+                cli.app, ["download", server.url(path), "-o", str(target)]
+            )
+            assert added.exit_code == 0, added.output
+        for download_id, status in ((1, "completed"), (2, "failed")):
+            deadline = time.monotonic() + 20
+            while service.info(download_id).status != status:
+                assert time.monotonic() < deadline, service.info(download_id)
+                time.sleep(0.05)
+        assert not missing.exists()
+
+        every = runner.invoke(cli.app, ["verify", "--all", "--yes"])
+        assert every.exit_code == 0, every.output
+        lines = every.output.splitlines()
+        assert any(line.startswith("ID 1: Verified") for line in lines)
+        assert "ID 2: Skipped — the download failed and has no file" in lines
+        assert "Missing file —" not in every.output
+        assert "  Missing files: 0" in lines
+        assert "  Skipped (no file): 1" in lines
+        assert service.info(2).status == "failed"
+
+        good.unlink()
+        gone = runner.invoke(cli.app, ["verify", "--all", "--yes"])
+        assert gone.exit_code == 1, gone.output
+        lines = gone.output.splitlines()
+        assert "ID 1: Missing file — destination does not exist" in lines
+        assert "ID 2: Skipped — the download failed and has no file" in lines
+    finally:
+        api.stop_service()
+        server.stop()
