@@ -791,7 +791,8 @@ def test_with_no_known_total_the_verified_size_is_the_reference(svc):
 
 def test_verify_all_applies_the_same_checks(svc):
     """#36: verify --all passed truncated and changed files too. Each fails
-    as verify fails it, and writes nothing; an unchanged one passes."""
+    as verify fails it, marked failed with why, and writes no size or SHA-256
+    of the file; an unchanged one passes."""
     payload = b"y" * 100
     truncated = _make_download(
         svc, "truncated.bin", payload, status=DownloadStatus.COMPLETED, download_id=1
@@ -832,12 +833,56 @@ def test_verify_all_applies_the_same_checks(svc):
     assert (summary["verified"], summary["size_mismatches"]) == (1, 1)
     assert (summary["invalid_checksums"], summary["errors"]) == (2, 0)
 
-    # A failure writes nothing: no size, no SHA-256, no verified time.
-    first = svc.database.get_download(1)
-    assert (first.status, first.verified_at) == (DownloadStatus.COMPLETED, None)
+    # A failure marks the download failed with why, as verify does, and writes
+    # no size, SHA-256 or verified time of the file.
+    for download_id in (1, 3, 4):
+        failed = svc.database.get_download(download_id)
+        assert failed.status == DownloadStatus.FAILED
+        assert failed.verification_error == results[download_id]["error"]
+    assert svc.database.get_download(1).verified_at is None
     assert _stored(svc, 1) == (100, None, None)
     assert _stored(svc, 3) == (100, 100, _sha(payload))
     assert _stored(svc, 4) == (100, None, None)
+    passed = svc.database.get_download(2)
+    assert (passed.status, passed.verification_error) == (DownloadStatus.VERIFIED, None)
+
+
+@pytest.mark.parametrize(
+    ("change", "error"),
+    [
+        (lambda payload: payload[:40], "Size mismatch: expected 100 bytes, the file has 40"),
+        (lambda payload: b"z" + payload[1:], "SHA-256 changed since the last verify"),
+    ],
+    ids=["truncated", "changed"],
+)
+def test_verify_all_marks_a_verified_download_that_fails(svc, change, error):
+    """#36: a verified download whose file was then truncated or changed stayed
+    verified after verify --all failed it, so list and info showed it verified.
+    It is marked failed with why, as verify marks it, and passes again once the
+    file is restored."""
+    payload = b"v" * 100
+    download = _make_download(svc, "kept.bin", payload, status=DownloadStatus.COMPLETED)
+    assert svc.verify_download({"download_id": 1})["verified"] is True
+    verified_at = svc.database.get_download(1).verified_at
+    download.output_path.write_bytes(change(payload))
+
+    outcome = svc.bulk_verify_downloads({})
+
+    assert outcome["results"][0]["verified"] is False
+    failed = svc.database.get_download(1)
+    assert (failed.status, failed.verification_error) == (DownloadStatus.FAILED, error)
+    assert failed.verified_at == verified_at
+    assert _stored(svc) == (100, 100, _sha(payload))
+    listed = svc.list_downloads({})["downloads"][0]
+    assert (listed["status"], listed["verification_error"]) == ("failed", error)
+
+    download.output_path.write_bytes(payload)
+    assert svc.bulk_verify_downloads({})["results"][0]["verified"] is True
+    restored = svc.database.get_download(1)
+    assert (restored.status, restored.verification_error) == (
+        DownloadStatus.VERIFIED,
+        None,
+    )
 
 
 @pytest.fixture
@@ -875,11 +920,14 @@ def truncated_download(tmp_path: Path):
         api.stop_service(lifecycle=lifecycle)
 
 
-def test_cli_verify_of_a_truncated_file_and_verify_all(truncated_download, monkeypatch):
+def test_cli_verify_of_a_truncated_file_and_verify_all(
+    truncated_download, tmp_path, monkeypatch
+):
     """#36, the CLI against a running service: verify of a truncated file
     names the size mismatch and exits 1, list shows no check mark for it, an
     unchanged file passes with 0, and verify --all names the failure and
-    exits 1."""
+    exits 1. A verified file changed after is failed by verify --all, and list
+    and info then show it failed."""
     from rich.console import Console
     from typer.testing import CliRunner
 
@@ -912,3 +960,30 @@ def test_cli_verify_of_a_truncated_file_and_verify_all(truncated_download, monke
     lines = every.output.splitlines()
     assert "ID 1: Size mismatch — expected 10240 bytes, the file has 5000" in lines
     assert any(line.startswith("ID 2: Verified") for line in lines)
+
+    # A verified download whose file then changed: verify --all fails it, and
+    # list and info show it failed, never verified.
+    other = tmp_path / "other.bin"
+    other.write_bytes(b"z" + b"y" * 99)
+    again = runner.invoke(cli.app, ["verify", "--all", "--yes"])
+    assert again.exit_code == 1, again.output
+    assert "ID 2: SHA-256 changed since the last verify" in again.output.splitlines()
+
+    listed = runner.invoke(cli.app, ["list"])
+    for name in ("small.bin", "other.bin"):
+        row = next(line for line in listed.output.splitlines() if name in line)
+        assert "failed" in row
+        assert "✗" in row
+        assert "✓" not in row
+
+    for download_id, error in (
+        (1, "Size mismatch: expected 10240 bytes, the file has 5000"),
+        (2, "SHA-256 changed since the last verify"),
+    ):
+        shown = runner.invoke(cli.app, ["info", str(download_id)])
+        assert shown.exit_code == 0, shown.output
+        assert "Status: failed" in shown.output
+        assert "  Status: FAILED" in shown.output
+        assert f"  Verification error: {error}" in shown.output
+        assert "VERIFIED" not in shown.output
+        assert ("Last passed:" in shown.output) is (download_id == 2)

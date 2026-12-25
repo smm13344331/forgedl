@@ -101,9 +101,10 @@ download completes, fails, is cancelled or is removed.
 forgedl list
 ```
 
-Show every download record as a table: its ID, its status, its integrity (`✓`
-verified, `?` completed but not verified, `-` otherwise), the bytes downloaded, the
-total, and the destination. With no records it prints `No downloads found.`
+Show every download record as a table: its ID, its status, its integrity (`✗` its
+last verify failed, `✓` verified, `?` completed but not verified, `-` otherwise), the
+bytes downloaded, the total, and the destination. With no records it prints
+`No downloads found.`
 
 ### `forgedl info`
 
@@ -114,7 +115,9 @@ forgedl info DOWNLOAD_ID
 Show one download: its ID, URL, destination, status, bytes downloaded, total
 (`Unknown` when the server did not say), its error (`None` when it has none), and when
 it was created and last updated. A verified download also shows when it was verified,
-its SHA-256 and size, and whether it matched an expected checksum; another shows
+its SHA-256 and size, and whether it matched an expected checksum. One whose last
+verify failed shows `Status: FAILED` under `Verification:`, the verification error,
+and when a verify last passed, if one did. Another shows
 `Verification: Not performed`. The times are the local date and time, as
 `2026-12-24 18:05:29`, and `Unknown` when the service has none.
 
@@ -258,8 +261,10 @@ verify compares with the ones the last passing verify recorded. The reasons:
 - `-e`, `--expected-sha256 TEXT`: the SHA-256 the file must have, 64 hexadecimal
   characters. Another value is refused.
 - `-a`, `--all`: verify every download that is completed, verified, failed or
-  cancelled, with the same checks. It names each download that failed and why, and
-  exits 1 when one or more failed. Its summary counts the verified, the checksum
+  cancelled, with the same checks. A download that passes is made verified, and one
+  that fails a size or SHA-256 check is made failed with the reason, as above. It
+  names each download that failed and why, and exits 1 when one or more failed.
+  Its summary counts the verified, the checksum
   mismatches (an expected or a stored SHA-256), the size mismatches, the missing
   files, the files that cannot be read, the ineligible downloads and the errors.
 - `-y`, `--yes`: leave out the notice of `--all`.

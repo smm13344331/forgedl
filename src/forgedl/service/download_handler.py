@@ -1583,10 +1583,15 @@ class DownloadService:
                 "size": size,
             }
 
-        # The same checks as verify; a failure writes nothing here.
+        # The same checks as verify, recorded as verify records them: a failure
+        # marks the download failed and says why, and never writes the file's
+        # size or SHA-256 into the record.
         failure = _integrity_failure(download, size, sha256)
         if failure is not None:
             reason = failure.pop("verification_error")
+            download.verification_error = reason
+            download.status = DownloadStatus.FAILED
+            self._persist_verification(download)
             return {
                 "verified": False,
                 **failure,
@@ -1596,14 +1601,13 @@ class DownloadService:
                 "size": size,
             }
 
-        # Update download record with verification results
         download.actual_size = size
+        download.downloaded_bytes = size
         download.sha256 = sha256
         download.verified_at = int(time.time())
         download.status = DownloadStatus.VERIFIED
-
-        self.database.update_download(download)
-        self._publish_download(EventType.VERIFIED, download.id)
+        download.verification_error = None
+        self._persist_verification(download)
 
         return {
             "verified": True,

@@ -372,8 +372,13 @@ CLI exits 1 on any failed verification.
 
 `BULK_VERIFY_DOWNLOADS` checks every completed, verified, failed and cancelled
 download's file the same way and reports one result for each, its flag and `error`
-saying why one failed, and a summary (`size_mismatches` among its counts). It writes
-only a pass. The CLI exits 1 when any failed.
+saying why one failed, and a summary (`size_mismatches` among its counts). A pass and
+a failed size or SHA-256 check are written as verify writes them; a missing, empty or
+unreadable file is only reported. The CLI exits 1 when any failed.
+
+`verified_at` stays the time of the last pass after a failure, so the CLI's `list` and
+`info` show a download with a `verification_error` as failed (`✗`, `FAILED`), never
+as verified.
 
 ### 6.5 The database's locks
 

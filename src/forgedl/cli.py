@@ -674,8 +674,11 @@ def list_downloads() -> None:
     table.add_column("Destination")
 
     for item in downloads:
-        # Determine integrity status
-        if item.verified_at:
+        # Determine integrity status: a verify that failed is never shown
+        # verified, even when an earlier one passed.
+        if item.verification_error:
+            integrity = "[red]✗[/]"
+        elif item.verified_at:
             integrity = "[green]✓[/]"
         elif item.status in ('completed', 'completed'):
             integrity = "[yellow]?[/]"
@@ -739,8 +742,15 @@ def info(
     console.print(f"[bold]Created:[/] {_when(item.created_at)}")
     console.print(f"[bold]Updated:[/] {_when(item.updated_at)}")
 
-    # Verification info
-    if item.verified_at:
+    # Verification info: a verify that failed shows why, never VERIFIED, even
+    # when an earlier one passed.
+    if item.verification_error:
+        console.print("\n[bold]Verification:[/]")
+        console.print("  Status: [red]FAILED[/]")
+        console.print(f"  Verification error: {_escape(str(item.verification_error))}")
+        if item.verified_at:
+            console.print(f"  Last passed: {_when(item.verified_at)}")
+    elif item.verified_at:
         console.print("\n[bold]Verification:[/]")
         console.print("  Status: [green]VERIFIED[/]")
         console.print(f"  Verified at: {_when(item.verified_at)}")
@@ -757,9 +767,6 @@ def info(
             else:
                 console.print("  Checksum match: [red]NO[/]")
                 console.print(f"  Expected: {_escape(item.expected_sha256)}")
-
-        if item.verification_error:
-            console.print(f"  Verification error: {_escape(str(item.verification_error))}")
     else:
         console.print("\n[dim]Verification: Not performed[/]")
 

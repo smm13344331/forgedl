@@ -101,6 +101,8 @@ is made.
   mismatch, and, with no expected SHA-256, a file whose SHA-256 changed since its last
   passing verify; both passed, and wrote the file's size and SHA-256 into the record.
   A failed verification no longer writes them, `verify --all` names each failure and
-  why, and every failed verification exits 1: a checksum mismatch exited 0 (#36).
+  why and marks the download failed as `verify` does, and every failed verification
+  exits 1: a checksum mismatch exited 0. `list` and `info` show a download whose last
+  verify failed as failed (`✗`), not verified (#36).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD
