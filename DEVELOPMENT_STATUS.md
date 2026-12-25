@@ -70,6 +70,10 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
 - A URL, a file name or an error text prints as written: a `[hd]` in it is kept
   (#17), and a backslash at its end is printed once, not twice (#44).
 - `info` and `verify` show their times as the local date and time (#44).
+- `verify` of a file larger than its download reports a size mismatch and exits 1,
+  and leaves the record readable; a record with more bytes than its total is read
+  capped, with a warning, and blocks no other; `flush` reports a list it could not
+  read as an error and exits 1 (#35).
 - The CLI and the app share one client API, and the service imports nothing from the
   CLI (#6).
 
@@ -143,7 +147,6 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
 
 | Issue | What is broken |
 |-------|----------------|
-| #35 | `verify` of a file larger than its record makes every download record unreadable: `list`, `info`, `flush` and the app fail. |
 | #36 | `verify` passes truncated and changed files, and a failed verification exits 0. |
 | #37 | A relative `-o` path and the default file name are saved in the service's folder, not the folder the command runs in. |
 | #38 | Cancelling a running download leaves it paused, and `retry` then refuses it. |

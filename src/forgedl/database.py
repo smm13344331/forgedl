@@ -1,9 +1,12 @@
 """Database operations for Forge-DL."""
 
+import logging
 import sqlite3
 from pathlib import Path
 
 from .models import Chunk, ChunkStatus, Download, DownloadStatus
+
+logger = logging.getLogger(__name__)
 
 
 class DownloadDatabase:
@@ -14,6 +17,9 @@ class DownloadDatabase:
     def __init__(self, db_path: Path) -> None:
         self.db_path = Path(db_path)
         self.connection: sqlite3.Connection | None = None
+        # The over-full rows already logged, as (id, downloaded, total): each
+        # is logged once, not on every read that meets it.
+        self._capped: set[tuple[int, int, int]] = set()
 
     def connect(self) -> None:
         """Connect to the database and create tables."""
@@ -170,15 +176,38 @@ class DownloadDatabase:
             chunk.last_modified,
         )
 
-    @staticmethod
-    def _row_to_download(row: sqlite3.Row, chunks: list[Chunk] | None = None) -> Download:
-        """Convert a database row into a Download object."""
+    def _row_to_download(
+        self, row: sqlite3.Row, chunks: list[Chunk] | None = None
+    ) -> Download:
+        """Convert a database row into a Download object.
+
+        A row with more downloaded bytes than its total breaks the model's
+        rule, and loading it as it is fails every read that meets it: the
+        list, the stream's snapshot, flush. It is read with its downloaded
+        bytes capped at its total, with a warning logged once for it; the row
+        is put right the next time the download is written.
+        """
+        downloaded_bytes = row["downloaded_bytes"]
+        total_bytes = row["total_bytes"]
+        if total_bytes is not None and downloaded_bytes > total_bytes:
+            key = (row["id"], downloaded_bytes, total_bytes)
+            if key not in self._capped:
+                self._capped.add(key)
+                logger.warning(
+                    "Download %s: its record holds %s downloaded bytes, more "
+                    "than its total of %s; it is read with %s",
+                    row["id"],
+                    downloaded_bytes,
+                    total_bytes,
+                    total_bytes,
+                )
+            downloaded_bytes = total_bytes
         return Download(
             id=row["id"],
             url=row["url"],
             output_path=Path(row["output_path"]),
-            total_bytes=row["total_bytes"],
-            downloaded_bytes=row["downloaded_bytes"],
+            total_bytes=total_bytes,
+            downloaded_bytes=downloaded_bytes,
             status=DownloadStatus(row["status"]),
             error=row["error"],
             etag=row["etag"],

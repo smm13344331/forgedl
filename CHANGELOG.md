@@ -91,5 +91,11 @@ is made.
 - The test that progress reaches the client within 250 ms judges the 95th percentile
   of the changes it measures, with a ceiling of 1 s for the slowest, so one slow
   sample on a busy shared CI runner no longer fails it (#52).
+- `verify` of a file larger than its download reports a size mismatch and exits 1; it
+  wrote the file's size into the record, above its total, and from then on `list`,
+  `info`, `flush` and the app failed for every download. A record with more bytes
+  than its total is read capped at its total, with a warning, so it blocks no other,
+  and `flush` reports a list it could not read as an error, not as
+  `No downloads to delete.` (#35).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

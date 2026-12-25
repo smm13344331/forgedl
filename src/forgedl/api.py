@@ -190,13 +190,15 @@ class Verification:
     """The answer to a verify of one download.
 
     ``verified`` is None when the reply said neither yes nor no; with
-    ``in_progress`` the result comes later (``info``).
+    ``in_progress`` the result comes later (``info``). ``size_mismatch``: the
+    file is larger than the download's known size.
     """
 
     download_id: int
     in_progress: bool = False
     already_verified: bool = False
     verified: bool | None = None
+    size_mismatch: bool = False
     sha256: str | None = None
     expected_sha256: str | None = None
     actual_size: int | None = None
@@ -212,6 +214,7 @@ class Verification:
             in_progress=bool(reply.get("verification_in_progress")),
             already_verified=reply.get("already_verified") is not None,
             verified=bool(reply["verified"]) if "verified" in reply else None,
+            size_mismatch=bool(reply.get("size_mismatch")),
             sha256=reply.get("sha256"),
             expected_sha256=reply.get("expected_sha256"),
             actual_size=reply.get("actual_size"),
@@ -687,13 +690,17 @@ class ServiceAPI:
 
     def flushable(self, delete_all: bool = False) -> list[DownloadInfo]:
         """The records a flush deletes: every one with ``delete_all``, else
-        those in :data:`FLUSHABLE_STATUSES`. None when the request fails."""
-        try:
-            if delete_all:
-                return self.list_downloads()
-            return self.history(FLUSHABLE_STATUSES)
-        except ServiceError:
-            return []
+        those in :data:`FLUSHABLE_STATUSES`.
+
+        A list that could not be read is an error, never an empty list, so a
+        flush does not report it as nothing to delete.
+
+        :raises RequestFailed: when no reply came.
+        :raises UnexpectedReply: when the reply held no list.
+        """
+        if delete_all:
+            return self.list_downloads()
+        return self.history(FLUSHABLE_STATUSES)
 
     def delete(self, download_ids: Sequence[int]) -> int:
         """Delete these download records (not their files); return how many went.
@@ -818,12 +825,9 @@ class AsyncServiceAPI:
 
     async def flushable(self, delete_all: bool = False) -> list[DownloadInfo]:
         """As :meth:`ServiceAPI.flushable`."""
-        try:
-            if delete_all:
-                return await self.list_downloads()
-            return await self.history(FLUSHABLE_STATUSES)
-        except ServiceError:
-            return []
+        if delete_all:
+            return await self.list_downloads()
+        return await self.history(FLUSHABLE_STATUSES)
 
     async def delete(self, download_ids: Sequence[int]) -> int:
         """As :meth:`ServiceAPI.delete`."""

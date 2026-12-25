@@ -185,6 +185,9 @@ class TestRequests:
         result = api.ServiceAPI(wire).verify(4, "ff")
         assert wire.sent == [("VERIFY_DOWNLOAD", {"download_id": 4, "expected_sha256": "ff"})]
         assert (result.verified, result.verification_error) == (False, "size")
+        assert result.size_mismatch is False
+        larger = api.Verification.from_reply(4, {"verified": False, "size_mismatch": True})
+        assert larger.size_mismatch is True
         queued = api.Verification.from_reply(4, {"verification_in_progress": True})
         assert queued.in_progress and queued.verified is None
         assert api.Verification.from_reply(4, None).verified is None
@@ -219,7 +222,16 @@ class TestRequests:
         assert service.delete((1,)) == 1
         assert wire.sent[1] == ("GET_HISTORY", {"statuses": list(api.FLUSHABLE_STATUSES)})
         assert wire.sent[2] == ("DELETE_HISTORY", {"download_ids": [1]})
-        assert api.ServiceAPI(Wire()).flushable() == []  # no reply: nothing to delete
+
+    @pytest.mark.parametrize("delete_all", [False, True])
+    def test_a_failed_read_of_the_flush_list_is_an_error(self, delete_all) -> None:
+        """#35: a list the service could not read was an empty one, so flush
+        said there was nothing to delete."""
+        no_list = Wire(LIST_DOWNLOADS=ok(None), GET_HISTORY=ok(None))
+        with pytest.raises(api.UnexpectedReply, match="Failed to retrieve"):
+            api.ServiceAPI(no_list).flushable(delete_all=delete_all)
+        with pytest.raises(api.RequestFailed):
+            api.ServiceAPI(Wire()).flushable(delete_all=delete_all)  # no reply
 
     def test_health(self) -> None:
         wire = Wire(HEALTH=ok({"running": True, "pid": 5, "lock_fd": 3}))
