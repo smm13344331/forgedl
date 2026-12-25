@@ -449,5 +449,10 @@ is made.
   wait, after which the burst's speed was lost, counted as a stall. A wait that
   comes again, after a burst shorter than a second, is one between bursts, so from
   the third burst on the speed is about 65 kB/s and stays between them (#103).
+- After a crash of the service (`kill -9`), `list` and `info` show a paused download
+  in one stream with the size its server gave: 3 MiB from a server with no byte
+  ranges, killed after 3 s, showed `671,744` of `671,744` in `list`, as if complete,
+  and `Total: Unknown` in `info`, as its record got the size only when the stream
+  stopped. The record now holds it from the stream's first byte (#103).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

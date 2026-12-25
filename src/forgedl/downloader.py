@@ -559,6 +559,14 @@ class DownloadManager:
 
             download.downloaded_bytes = resume_from
 
+            # The record holds the size and validators the answer gave from
+            # the start, as a pause would write them: the stream writes its
+            # bytes only when it stops, so after a crash list showed it with
+            # no total, its bytes as if complete, and info 'Total: Unknown'
+            # (#103).
+            if self._database:
+                self._database.update_download(download)
+
             with output_path.open(file_mode) as file:
                 started_at = time.monotonic()
                 bytes_this_attempt = 0
