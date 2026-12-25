@@ -1225,9 +1225,9 @@ class DownloadService:
             stat_result = destination.stat() if exists else None
             size = stat_result.st_size if stat_result else None
         except OSError as exc:
-            download.verification_error = f"Cannot access destination file: {exc}"
-            download.status = DownloadStatus.FAILED
-            self._persist_verification(download)
+            self._record_verify_failure(
+                download, f"Cannot access destination file: {exc}"
+            )
             return {
                 "verified": False,
                 "verification_error": download.verification_error,
@@ -1236,9 +1236,9 @@ class DownloadService:
             }
 
         if not exists:
-            download.verification_error = f"Destination file does not exist: {destination}"
-            download.status = DownloadStatus.FAILED
-            self._persist_verification(download)
+            self._record_verify_failure(
+                download, f"Destination file does not exist: {destination}"
+            )
             return {
                 "verified": False,
                 "verification_error": download.verification_error,
@@ -1250,9 +1250,9 @@ class DownloadService:
         # not a file has no file to check: reading it failed with 'Is a
         # directory' and gave the folder's own size as the file's (#77).
         if not stat.S_ISREG(stat_result.st_mode):
-            download.verification_error = f"Destination is not a file: {destination}"
-            download.status = DownloadStatus.FAILED
-            self._persist_verification(download)
+            self._record_verify_failure(
+                download, f"Destination is not a file: {destination}"
+            )
             return {
                 "verified": False,
                 "verification_error": download.verification_error,
@@ -1264,9 +1264,7 @@ class DownloadService:
         # has 0 bytes (a 200 with Content-Length 0), and is checked as any
         # other; else it is what a server that closed at once leaves (#77).
         if size == 0 and _expected_size(download) != 0:
-            download.verification_error = "Destination file is empty"
-            download.status = DownloadStatus.FAILED
-            self._persist_verification(download)
+            self._record_verify_failure(download, "Destination file is empty")
             return {
                 "verified": False,
                 "verification_error": download.verification_error,
@@ -1279,9 +1277,7 @@ class DownloadService:
         try:
             checksum_result = self._sha256_stream(destination, size)
         except OSError as exc:
-            download.verification_error = f"Cannot read destination file for verification: {exc}"
-            download.status = DownloadStatus.FAILED
-            self._persist_verification(download)
+            self._record_verify_failure(download, _unreadable(exc))
             return {
                 "verified": False,
                 "download_id": download_id,
@@ -1296,9 +1292,7 @@ class DownloadService:
         # back (#35).
         failure = _integrity_failure(download, size, checksum_result)
         if failure is not None:
-            download.verification_error = failure["verification_error"]
-            download.status = DownloadStatus.FAILED
-            self._persist_verification(download)
+            self._record_verify_failure(download, failure["verification_error"])
             return {
                 "verified": False,
                 **failure,
@@ -1338,6 +1332,17 @@ class DownloadService:
             "verification_note": note,
             "existing_download_error": original_error,
         }
+
+    def _record_verify_failure(self, download: Download, reason: str) -> None:
+        """Record that a verify, or verify --all, failed ``download``'s file,
+        and why: the download is failed and its ``verification_error`` replaces
+        an earlier pass, so list and info never show it verified (#65). The
+        time, size and SHA-256 of that pass stay in the record: they are what
+        the next verify compares the file with, and info names the time as the
+        last pass."""
+        download.verification_error = reason
+        download.status = DownloadStatus.FAILED
+        self._persist_verification(download)
 
     def _persist_verification(self, download: Download) -> None:
         """Persist a download record, coalescing reads for repeat verification.
@@ -1589,7 +1594,8 @@ class DownloadService:
         download. A failed or cancelled one with no file of its own at its
         destination (a 404, one cancelled before it wrote a file, a folder, an
         empty file) has nothing to check: it is skipped, not failed, and left
-        as it was.
+        as it was. Every file checked is recorded as verify records it
+        (:meth:`_verify_single_download`).
         """
         if not self.database:
             return {"error": {"code": 500, "message": "Database not initialized"}}
@@ -1751,11 +1757,34 @@ class DownloadService:
         }
 
     def _verify_single_download(self, download: Download) -> dict:
-        """Verify a single download's file integrity."""
+        """Verify one download's file for verify --all, with verify's checks.
+
+        Each is recorded as verify records it: any failure (a missing,
+        inaccessible, empty or unreadable file, something that is not a file, a
+        size or SHA-256 that is not the download's) marks the download failed
+        and says why, so list and info never show it verified after an earlier
+        pass, and a pass clears an earlier failure's reason (#65). A failure
+        never writes the file's size or SHA-256 into the record.
+        """
         destination = Path(download.output_path)
 
-        # Check if file exists
-        if not destination.exists():
+        try:
+            exists = destination.exists()
+            stat_result = destination.stat() if exists else None
+        except OSError as e:
+            self._record_verify_failure(
+                download, f"Cannot access destination file: {e}"
+            )
+            return {
+                "verified": False,
+                "inaccessible": True,
+                "error": str(e),
+            }
+
+        if not exists:
+            self._record_verify_failure(
+                download, f"Destination file does not exist: {destination}"
+            )
             return {
                 "verified": False,
                 "missing_file": True,
@@ -1763,50 +1792,40 @@ class DownloadService:
                 "sha256": None,
             }
 
-        # Check if file is accessible
-        try:
-            stat_result = destination.stat()
-            size = stat_result.st_size
-        except OSError as e:
-            return {
-                "verified": False,
-                "inaccessible": True,
-                "error": str(e),
-            }
-
         # Something that is not a file, and an empty file unless the download's
         # file has 0 bytes, fail as verify fails them.
+        size = stat_result.st_size
         if not stat.S_ISREG(stat_result.st_mode):
+            reason = f"Destination is not a file: {destination}"
+            self._record_verify_failure(download, reason)
             return {
                 "verified": False,
-                "error": f"Destination is not a file: {destination}",
+                "error": reason,
             }
         if size == 0 and _expected_size(download) != 0:
+            reason = "Destination file is empty"
+            self._record_verify_failure(download, reason)
             return {
                 "verified": False,
-                "error": "Destination file is empty",
+                "error": reason,
                 "size": 0,
             }
 
-        # Compute SHA-256
         try:
             sha256 = self._sha256_stream(destination, size)
         except OSError as e:
+            reason = _unreadable(e)
+            self._record_verify_failure(download, reason)
             return {
                 "verified": False,
-                "error": f"Cannot read file: {e}",
+                "error": reason,
                 "size": size,
             }
 
-        # The same checks as verify, recorded as verify records them: a failure
-        # marks the download failed and says why, and never writes the file's
-        # size or SHA-256 into the record.
         failure = _integrity_failure(download, size, sha256)
         if failure is not None:
             reason = failure.pop("verification_error")
-            download.verification_error = reason
-            download.status = DownloadStatus.FAILED
-            self._persist_verification(download)
+            self._record_verify_failure(download, reason)
             return {
                 "verified": False,
                 **failure,
@@ -1851,8 +1870,17 @@ def _no_file_reason(download: Download) -> str | None:
     or an empty file (a server that closed before the first byte) when the
     download's file has more than 0 bytes or an unknown size. A completed or
     verified one whose file is gone is checked, and is a missing file.
+
+    So is one a verify failed after its file passed a verify or its transfer
+    completed (a failed transfer says why in ``error``): it had a file of its
+    own, so a file still gone is still missing, not skipped once a verify has
+    failed it (#65).
     """
     if download.status not in (DownloadStatus.FAILED, DownloadStatus.CANCELLED):
+        return None
+    if download.verification_error is not None and (
+        download.verified_at is not None or download.error is None
+    ):
         return None
     path = Path(download.output_path)
     try:
@@ -1927,6 +1955,11 @@ def _expected_size(download: Download) -> int | None:
     if download.total_bytes is not None:
         return download.total_bytes
     return download.actual_size
+
+
+def _unreadable(exc: OSError) -> str:
+    """Why verify, or verify --all, could not read a download's file."""
+    return f"Cannot read destination file for verification: {exc}"
 
 
 def _integrity_failure(download: Download, size: int, sha256: str) -> dict | None:

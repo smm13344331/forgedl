@@ -129,7 +129,8 @@ forgedl list
 Show every download record as a table: its ID, its status, its integrity (`✗` its
 last verify failed, `✓` verified, `?` completed but not verified, `-` otherwise), the
 bytes downloaded, the total, and the destination. With no records it prints
-`No downloads found.`
+`No downloads found.` A verify, or `verify --all`, that fails replaces an earlier
+pass: the download shows `failed` and `✗`, never `✓`, until a verify passes again.
 
 A running download shows the bytes it has so far, as the watch does (one in chunks,
 the bytes its chunks have written); a completed one shows its file's size as both its
@@ -150,7 +151,9 @@ shows when it was verified, its SHA-256 and size, and whether it matched an expe
 checksum. One whose last verify failed shows `Status: FAILED` under `Verification:`,
 the verification error, the expected SHA-256 the download keeps, if it has one
 (`Expected SHA-256: ...`, the one the next verify compares with, so a mistyped one
-shows here), and when a verify last passed, if one did. Another shows
+shows here), and when a verify last passed, if one did (`Last passed: ...`). It
+never says `VERIFIED` and never shows an earlier pass's SHA-256 and size as the
+file's, whether `verify` or `verify --all` failed it. One no verify has checked shows
 `Verification: Not performed`. The times are the local date and time, as
 `2026-12-24 18:05:29`, and `Unknown` when the service has none.
 
@@ -306,8 +309,11 @@ check:
 A file that passes makes the download verified, with its SHA-256, its size and the
 time; `info` and `list` show them. One that fails makes the download failed, with the
 reason in its verification error, prints the file's size and SHA-256 when it could
-read them, and exits 1. A failed verify never writes the file's size or SHA-256 into the download: the next
-verify compares with the ones the last passing verify recorded. The reasons:
+read them, and exits 1. That failure replaces an earlier pass: `list` shows `✗` and
+`info` `Status: FAILED` with the reason (see [`list`](#forgedl-list) and
+[`info`](#forgedl-info)). A failed verify never writes the file's size or SHA-256
+into the download: the next verify compares with the ones the last passing verify
+recorded. The reasons:
 
 - `Size mismatch: expected N bytes, the file has M`: the file is smaller or larger
   than the download;
@@ -323,8 +329,11 @@ verify compares with the ones the last passing verify recorded. The reasons:
   it, in lower case, even when the verify fails, and a later verify without one
   compares with it until another is given; `info` shows it after a failed verify.
 - `-a`, `--all`: verify every download that is completed, verified, failed or
-  cancelled, with the same checks. A download that passes is made verified, and one
-  that fails a size or SHA-256 check is made failed with the reason, as above. It
+  cancelled, with the same checks, recorded as `verify` records them. A download that
+  passes is made verified, and its earlier verification error is cleared; one that
+  fails any check (a missing, empty or unreadable file, a folder, a size or SHA-256
+  that is not the download's) is made failed with the reason, as above, so `list` and
+  `info` show it failed even when a verify passed it before. It
   names each download that failed and why, and exits 1 when one or more failed. A
   failed or cancelled download with no file of its own at its destination has nothing
   to check: it is listed as `Skipped — the download failed and has no file` (or
@@ -335,7 +344,9 @@ verify compares with the ones the last passing verify recorded. The reasons:
   (`... and its file is empty`); a download of 0 bytes is checked, and its empty file
   passes. A completed or verified download whose file is gone is a missing file, and
   fails, and one whose file is empty (when the download has more than 0 bytes) is an
-  error. Its summary counts the verified, the
+  error. A download a verify failed after it completed, or after a verify passed it,
+  had a file of its own: it is checked again, never skipped, so a file still gone is
+  still a missing file. Its summary counts the verified, the
   checksum mismatches (an expected or a stored SHA-256), the size mismatches, the
   missing files, the files that cannot be read, the ineligible downloads, the
   skipped ones with no file and the errors.

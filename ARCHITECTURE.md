@@ -455,17 +455,26 @@ with the old one's SHA-256 or size; it keeps `expected_sha256` (#69).
 `BULK_VERIFY_DOWNLOADS` checks every completed, verified, failed and cancelled
 download's file the same way and reports one result for each, its flag and `error`
 saying why one failed, and a summary (`size_mismatches` among its counts). A pass and
-a failed size or SHA-256 check are written as verify writes them; a missing, empty or
-unreadable file, and a destination that is not a file, are only reported. A failed or cancelled download with no file of its
-own at its destination (nothing there, as for a 404 or one cancelled before it wrote a
+every failure (a missing, inaccessible, empty or unreadable file, a destination that
+is not a file, a failed size or SHA-256 check) are written as verify writes them: a
+pass clears an earlier `verification_error`, and a failure goes through the same
+`_record_verify_failure` as verify's, with verify's reason (#65). A failed or
+cancelled download with no file of its own at its destination (nothing there, as for a 404 or one cancelled before it wrote a
 file; a folder; an empty file, as a server that closes before the first byte leaves,
 when the download's size is not 0) has nothing to check: it is reported `status: skipped` with a `reason`, counted in
-`skipped` and left as it was.
+`skipped` and left as it was. One a verify failed is checked, not skipped, when it had
+a file of its own: a verify passed it (`verified_at`), or its transfer completed (no
+`error`, which a failed transfer always sets) (#65).
 The CLI exits 1 when any failed; a skipped one is no failure.
 
-`verified_at` stays the time of the last pass after a failure, so the CLI's `list` and
-`info` show a download with a `verification_error` as failed (`✗`, `FAILED`), never
-as verified.
+A failed verify replaces an earlier pass (#65). `verified_at`, `sha256` and
+`actual_size` stay the last pass's after a failure, as the next verify's reference,
+but the CLI's `list` and `info` read `verification_error` first: `list` shows `✗`,
+never `✓`, and `info` `Status: FAILED` with the reason, the kept `expected_sha256`
+and the last pass's time as `Last passed`, never `VERIFIED` and never that pass's
+SHA-256 and size as the file's. `Verification: Not performed` is only for a download
+with neither a `verification_error` nor a `verified_at`. The app's `info` shows the
+same.
 
 ### 6.5 The database's locks
 
