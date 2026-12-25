@@ -251,9 +251,15 @@ class CommandExecutor(CommandExecutorProtocol):
     async def _submit_one(self, url: str, output: str | None, notes: list[str]):
         """Submit a single download. Returns None on success, a feedback Text on
         error. The service's note on a download it took (the free name it saves
-        under when another download holds the URL's, #41) goes on ``notes``."""
+        under when another download holds the URL's, #41) goes on ``notes``.
+
+        The file is in the folder the app runs in, not the service's: with no
+        ``-o`` it is the URL's file name there, as with ``-o .``, and add()
+        sends the path absolute (#37).
+        """
+        path = Path(output) if output else Path(".")
         try:
-            added = await self._producer.api.add(url, Path(output) if output else None)
+            added = await self._producer.api.add(url, path)
         except UnexpectedReply:
             return _text_rich("[red]Error:[/] Unexpected empty response", "red")
         except ServiceError as exc:

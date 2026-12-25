@@ -119,13 +119,15 @@ async def test_the_issues_three_commands_save_inside_their_folders(
         urls, (first, second, third), records, shown, expected, strict=True
     )
     for n, (url, added, record, info, path) in enumerate(commands, start=1):
-        assert f"ID {n}: {url}  →  {path}\n" in added
+        # The CLI sends the absolute path in the folder it runs in (#37).
+        saved = work / path
+        assert f"ID {n}: {url}  →  {saved}\n" in added
         assert record.status == DownloadStatus.COMPLETED, record.error
-        assert record.output_path == Path(path)
-        assert Path(path).parent == (Path(".") if n == 1 else Path("d"))
-        assert f"Destination: {path}\n" in info
-        assert f" {path} " in listed
-        assert (work / path).read_bytes() == PAYLOAD
+        assert record.output_path == saved
+        assert saved.parent == (work if n == 1 else work / "d")
+        assert f"Destination: {saved}\n" in info
+        assert f" {saved} " in listed
+        assert saved.read_bytes() == PAYLOAD
     assert ".." not in listed
     assert str(absolute) not in listed
     # Nothing was made beside the folder, above it, or at the absolute path.
@@ -178,7 +180,7 @@ async def test_the_cli_without_o_never_saves_in_the_home_folder(
     finally:
         server.stop()
 
-    assert f"ID 1: {server.url('/~')}  →  _\n" in added
+    assert f"ID 1: {server.url('/~')}  →  {work / '_'}\n" in added
     assert record.status == DownloadStatus.COMPLETED, record.error
     assert (work / "_").read_bytes() == PAYLOAD
     assert list((tmp_path / "service" / "home").iterdir()) == []

@@ -319,5 +319,15 @@ is made.
   `Verification: Not performed`. Each is now `failed ✗`, and `info` says
   `Status: FAILED` with the reason. A later `verify --all` checks such a download
   again, so a file still gone is still a missing file, not skipped (#65).
+- `forgedl download` saves a relative `-o` path and the default file name in the
+  folder it runs in, as does the interactive app's `download`, and sends the service
+  the absolute path, which the `Submitted` line, `list` and `info` show. They were
+  saved in the folder the service was started from, `info` showed the path with no
+  folder, and a file of the same name there made the download fail as
+  `File already exists`. Without `-o`, the command's folder is sent, as with `-o .`,
+  so a folder of the URL's name there is still refused, never saved in. A path that
+  starts with `~/` or `~user/` names that home folder, also as `--output=~/file.zip`;
+  any other `~` name, as `-o ~tmp.bin`, is a file of that name in the command's
+  folder, as the shell names it (#37).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD
