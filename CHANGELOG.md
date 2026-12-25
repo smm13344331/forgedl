@@ -97,5 +97,10 @@ is made.
   than its total is read capped at its total, with a warning, so it blocks no other,
   and `flush` reports a list it could not read as an error, not as
   `No downloads to delete.` (#35).
+- The browser extension's popup counts every download being fetched, and adds up
+  their speed, also those its list leaves out: with 3,600 downloading at once it said
+  `3600 downloads · 3428 active`. Its list fits those being fetched before those
+  waiting for a free slot, so a few running ahead of thousands queued are no longer
+  pushed out by the newest queued (#61).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

@@ -42,8 +42,9 @@ extension may start it: each browser's manifest for it (`forgedl browser install
   browser's, which goes on downloading it.
 - **The popup** keeps one connection to the helper, which follows the service's event stream and sends the downloads
   again when they change, at most five times a second. A browser takes no message over 1 MiB from a helper (some 3,500
-  rows): the helper sends those being fetched, then the newest, with the total, and the popup says how many older ones
-  it leaves out.
+  rows): the helper sends those being fetched, then those waiting for a free slot, then the newest, with the total and
+  the popup's summary (how many are being fetched and their speed, counted over every download), and the popup says
+  how many older ones it leaves out.
 
 ## Checking it
 
