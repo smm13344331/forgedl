@@ -419,5 +419,11 @@ is made.
   socket backlog, and once its 100 places were full one timed out. The stop now waits
   for the service to let its lock go, and says `Service did not stop within timeout.`
   if it has not by the end of its wait (#103).
+- After a crash of the service (`kill -9`), `list` and `info` show a paused download
+  in chunks at the bytes its chunk files hold: they showed `Downloaded: 0 bytes` while
+  its chunk files held 5.2 MB, which a resume went on from, since a chunk's record
+  gets its bytes only when the chunk stops, and 0 when it is planned. At its start the
+  service gives each download a crash left running the bytes its chunk files hold
+  (#103).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

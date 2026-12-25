@@ -311,8 +311,9 @@ service does not use it.
    when another service holds it, it exits 0;
 4. opens its log file, and writes its pid to `forgedl.pid`;
 5. sets up: connects the database, takes the database's exclusive lock, marks every
-   download that was downloading or verifying (and its chunks) as paused, reads
-   `config.toml`, and makes its `DownloadManager` (`DownloadService.initialize`);
+   download that was downloading or verifying (and its chunks) as paused, with the
+   bytes its files hold (section 10.1), reads `config.toml`, and makes its
+   `DownloadManager` (`DownloadService.initialize`);
 6. listens on the socket (`IPCServer`) until SIGTERM, SIGINT or a `SHUTDOWN` request;
 7. stops: waits for the running downloads to finish, up to the `SHUTDOWN` request's
    `timeout` (5 seconds when it gives none, and on a signal: `SHUTDOWN_TIMEOUT`), then
@@ -939,7 +940,10 @@ CREATE TABLE chunks (
   replaced whole (`replace_chunks`); deleting a download deletes its chunks.
 - At the service's start, every download that was downloading or verifying, and each
   of its chunks that was, is marked paused (`recover_interrupted_downloads`). Nothing
-  resumes it until a `resume`.
+  resumes it until a `resume`. A service that crashed (`kill -9`) left those records
+  with the bytes the last pause wrote, or 0, since a chunk's record gets its bytes
+  only when the chunk stops: each unfinished chunk is given the bytes its file holds,
+  at most its size (`count_bytes_on_disk`), as a pause gives them (#103).
 - `held_destinations` gives the id, destination and status of every download that
   may still write its file (`HOLDING_STATUSES`), for the service's check that no two
   save to one (section 6.3, #41).

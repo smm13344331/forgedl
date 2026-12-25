@@ -29,6 +29,7 @@ from ..database import DownloadDatabase
 from ..downloader import (
     DESTINATION_TAKEN,
     DownloadManager,
+    count_bytes_on_disk,
     remove_chunk_files,
     unexpected_failure,
 )
@@ -200,11 +201,15 @@ class DownloadService:
             )
 
         try:
-            # Recover interrupted downloads from database
+            # Recover interrupted downloads from database. One a crash left
+            # running gets the bytes its files hold, as a pause records them,
+            # so list and info show them (#103).
             recovered = []
             if self.database:
                 recovered = self.database.recover_interrupted_downloads()
                 for download in recovered:
+                    if count_bytes_on_disk(download):
+                        self.database.update_download(download)
                     logger.info("Recovered download %s", download.id)
 
             # Load configuration
