@@ -149,7 +149,8 @@ with aiohttp. The service makes one for its lifetime.
    folder, not a file`), and one that holds a non-empty file, unless the download has
    a validator (ETag or Last-Modified) to resume it with: `FileExistsError`, `File
    already exists and cannot be safely resumed`. A file the caller says is the
-   download's own (`owns_partial_file`, a retry's, section 6.3) is not refused: with no
+   download's own (`owns_partial_file`, a retry's or a resume's, section 6.3) is not
+   refused: with no
    validator it is written over from byte 0 only once the server answers 200 (chunks:
    once they are assembled), so a link that no longer serves leaves it as it was (#69);
 3. with `max_concurrent_chunks` above 1, downloads in chunks
@@ -277,10 +278,12 @@ given; the service's callbacks feed its telemetry and event stream (section 7).
 
 - A chunk reports when it starts, after every 64 KiB it writes, and when it completes,
   fails or is paused (`on_chunk_progress`).
-- A download in chunks reports its own bytes, the sum of its chunks', when a chunk
-  completes; the one stream reports after every 64 KiB (`on_download_progress`). Each
-  report carries a speed smoothed over the download's recent reports
-  (`SpeedCalculator`).
+- A download in chunks reports its own bytes, the sum of the bytes its chunks hold,
+  as each chunk starts and after every 64 KiB a chunk writes, right after that chunk's
+  own report, so its bytes always equal its chunks' (#42); the one stream reports
+  after every 64 KiB (`on_download_progress`). Each report carries a speed smoothed
+  over the download's recent reports (`SpeedCalculator`); the service measures its
+  own (section 7.3).
 - A download's end is reported once: `on_download_complete` or `on_download_error`.
 
 `download_many` downloads several files at once, at most `max_concurrent_files`; the
@@ -305,10 +308,18 @@ service does not use it.
 7. stops: waits for the running downloads to finish, up to the `SHUTDOWN` request's
    `timeout` (5 seconds when it gives none, and on a signal: `SHUTDOWN_TIMEOUT`), then
    cancels the rest, which leaves them paused; closes the event stream; stops
-   listening; and removes the socket and pid files (`DownloadService.shutdown`). The
+   listening; and removes the socket and pid files (`DownloadService.shutdown`). To
+   stop listening (`IPCServer.close`) it removes the socket's file first, so no client
+   connects from then on, takes the connections already waiting, then closes the
+   server and waits up to 1 s for every connection to close: asyncio makes a
+   connection's transport a turn of the loop after accepting it, and one made after
+   the close was left half made, which on Python 3.13 printed a `TypeError` from
+   `Server._wakeup` in `service.log` (#69). The
    first request or signal sets the wait's deadline (`Shutdown`, `StopDeadline`); a
    later one can bring it closer, never put it off, so a `service stop -t 0` sent
-   while a `service stop -t 30` waits stops the service at once.
+   while a `service stop -t 30` waits stops the service at once. While it waits it
+   still answers: `HEALTH` says `running: false`, `stopping: true` and `stop_in`, the
+   seconds left until it pauses the rest, and `service status` says `STOPPING`.
 
 A start that fails logs its error and traceback, removes the socket and pid files and
 exits 1 (section 11.5).
@@ -321,7 +332,7 @@ lower-cased, names the `ServiceHandler` method that answers it, which hands it t
 
 | Method | What it does | Sent by |
 |--------|--------------|---------|
-| `HEALTH` | Running, pid, lock held, how many downloads run | `service status` |
+| `HEALTH` | Running, or stopping and the seconds its stop still waits; pid, lock held, how many downloads run | `service status` |
 | `LIST_DOWNLOADS` | Every download record, or those of some states; a running download's with its live numbers | `list`, `flush --all`, the app's `list` and `flush` |
 | `GET_DOWNLOAD` | One download record; a running download's with its live numbers | `info`, the app's `info` |
 | `ADD_DOWNLOAD` | Record a download and start it; an optional `site` (section 8, "The browser extension") | `download`, the app's `download`, the browser extension's helper |
@@ -381,7 +392,9 @@ section 5.1 says.
   retry leaves the file to the downloader (`owns_partial_file`, section 5.1), which
   writes over it only once the server sends the file: a retry whose link no longer
   serves fails and leaves the file, as it does with a validator. `retry --all` skips
-  what `retry` refuses. Both refuse
+  what `retry` refuses. `resume` and `resume --all` tell the downloader the same of a
+  paused download's own partial file, as a pause in one stream leaves it, so it starts
+  over too; any other file they leave to the downloader, which refuses it. Both refuse
   (409) a destination another download holds, and their `--all` forms skip such a
   download, naming the other (#41).
 - A task that ends records the download as completed (with the bytes and total the
@@ -434,8 +447,9 @@ that fails makes it failed, with `verification_error`, and keeps its original `e
 Either is published (`verified` or `error`). A failure writes no size or SHA-256 of
 the file into the record: `actual_size` and `sha256` stay the last pass's, the
 reference of the next verify, and `downloaded_bytes` never exceeds `total_bytes`
-(#35). A verify that passes is written unless it changes no verification value. The
-CLI exits 1 on any failed verification. A retry, which downloads the file again,
+(#35). A verify that passes is written unless it changes no verification value, and
+a verify that changes one sets the record's `updated_at` (#69). The CLI exits 1 on
+any failed verification. A retry, which downloads the file again,
 clears `verification_error`, `verified_at`, `sha256` and `actual_size`
 (`_clear_verification`), so the new file shows as not verified and is not compared
 with the old one's SHA-256 or size; it keeps `expected_sha256` (#69).
@@ -443,17 +457,26 @@ with the old one's SHA-256 or size; it keeps `expected_sha256` (#69).
 `BULK_VERIFY_DOWNLOADS` checks every completed, verified, failed and cancelled
 download's file the same way and reports one result for each, its flag and `error`
 saying why one failed, and a summary (`size_mismatches` among its counts). A pass and
-a failed size or SHA-256 check are written as verify writes them; a missing, empty or
-unreadable file, and a destination that is not a file, are only reported. A failed or cancelled download with no file of its
-own at its destination (nothing there, as for a 404 or one cancelled before it wrote a
+every failure (a missing, inaccessible, empty or unreadable file, a destination that
+is not a file, a failed size or SHA-256 check) are written as verify writes them: a
+pass clears an earlier `verification_error`, and a failure goes through the same
+`_record_verify_failure` as verify's, with verify's reason (#65). A failed or
+cancelled download with no file of its own at its destination (nothing there, as for a 404 or one cancelled before it wrote a
 file; a folder; an empty file, as a server that closes before the first byte leaves,
 when the download's size is not 0) has nothing to check: it is reported `status: skipped` with a `reason`, counted in
-`skipped` and left as it was.
+`skipped` and left as it was. One a verify failed is checked, not skipped, when it had
+a file of its own: a verify passed it (`verified_at`), or its transfer completed (no
+`error`, which a failed transfer always sets) (#65).
 The CLI exits 1 when any failed; a skipped one is no failure.
 
-`verified_at` stays the time of the last pass after a failure, so the CLI's `list` and
-`info` show a download with a `verification_error` as failed (`✗`, `FAILED`), never
-as verified.
+A failed verify replaces an earlier pass (#65). `verified_at`, `sha256` and
+`actual_size` stay the last pass's after a failure, as the next verify's reference,
+but the CLI's `list` and `info` read `verification_error` first: `list` shows `✗`,
+never `✓`, and `info` `Status: FAILED` with the reason, the kept `expected_sha256`
+and the last pass's time as `Last passed`, never `VERIFIED` and never that pass's
+SHA-256 and size as the file's. `Verification: Not performed` is only for a download
+with neither a `verification_error` nor a `verified_at`. The app's `info` shows the
+same.
 
 ### 6.5 The database's locks
 
@@ -543,8 +566,15 @@ is not a gap.
   downloads from the progress callbacks. It feeds the stream: the service builds its
   `progress` updates from it and lays it over the database's records in a snapshot,
   and in the `LIST_DOWNLOADS` and `GET_DOWNLOAD` replies (the bytes, the total and
-  the percentage), since a download in one stream writes its record only when it ends
-  (#40).
+  the percentage, and each chunk's bytes), since a download in one stream writes its
+  record only when it ends (#40) and a chunk only when it ends (#42).
+  - A download's speed is the bytes it gained over its last second of reports
+    (`SPEED_WINDOW`), over at least 0.1 s (`SPEED_MIN_SPAN`): a download in chunks
+    reports after each block any of its chunks writes, often several within a
+    millisecond, so the rate between two reports means nothing. Its first report has
+    no speed; its first bytes after a chunk's start do. Bytes that fall (a chunk that
+    starts its file over) start the measurement again, and a download that stops
+    has none.
 - **`coalescer.py`** - `ProgressCoalescer`: a running download reports every 64 KiB a
   chunk writes, far more often than a client can use. The progress callbacks mark
   which downloads and which of their chunks changed; once an interval the coalescer
@@ -560,7 +590,8 @@ is not a gap.
   - An event that carries a download's whole record (`completed`, `paused`, `removed`
     ...) drops its waiting changes, which the record holds, so no update follows it
     with older numbers.
-  - A download in chunks reports its own bytes when a chunk ends; until it first does,
+  - A download in chunks reports its own bytes with each change of its chunks' bytes,
+    so each update's bytes are the sum of its chunks' (#42); until its first report,
     its updates carry the numbers of its database record.
 - **`download_handler.py`** - `DownloadService` publishes a download's whole record
   after the database holds the change, so a snapshot taken after an event always holds
@@ -648,7 +679,10 @@ inside it (#77).
 
 `cli.WatchProgressHandler` opens its own connection with the synchronous client,
 subscribes, and draws a Rich progress bar for each download the command added, from
-the snapshot and then each `added`, `progress` and record event. A download's bar ends
+the snapshot and then each `added`, `progress` and record event. Its speed column
+(`cli.ServiceSpeedColumn`) shows the speed the stream carries, the service's; Rich's
+own estimate, which needs two updates of the bar, stands in only when the stream sends
+none, as for a download that has ended (#42). A download's bar ends
 when it completes, fails, is cancelled or is removed: a failed or removed one as
 `FAILED` and the reason, in red, and a cancelled one as `CANCELLED`, in the grey of a
 cancelled download, since a cancel is no failure. The watch ends when every one has,
@@ -896,7 +930,9 @@ its lock.
 
 - The front ends ask whether the socket accepts a connection
   (`ServiceLifecycle.is_service_running`, `socket_accepts`).
-- `service status` then sends `HEALTH`, and says `UNRESPONSIVE` when no reply comes.
+- `service status` then sends `HEALTH`: it says `STOPPING` when the service's stop
+  waits for its running downloads (section 6.1), and `UNRESPONSIVE` when no reply
+  comes.
 - The service's lock (`forgedl-service.lock`, `flock`) makes sure only one runs: a
   second one exits at once.
 

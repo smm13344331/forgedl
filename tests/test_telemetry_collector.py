@@ -1,0 +1,126 @@
+"""The service's telemetry of a running download in chunks (#42).
+
+A download in chunks reports its bytes after each block any of its chunks
+writes, often several within a millisecond. The speed is the bytes gained over
+the last second of reports (at least 0.1 s), so reports close together never
+read as a rate of gigabytes a second, and a download's first bytes after its
+start already have a speed. Each report keeps the download's chunks.
+"""
+
+import pytest
+
+from forgedl.service import telemetry as telemetry_module
+from forgedl.service.telemetry import (
+    SPEED_MIN_SPAN,
+    SPEED_WINDOW,
+    TelemetryCollector,
+)
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 100.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> Clock:
+    clock = Clock()
+    monkeypatch.setattr(telemetry_module.time, "monotonic", clock)
+    return clock
+
+
+def report(collector: TelemetryCollector, clock: Clock, at: float, done: int) -> float:
+    """Report download 1 at ``done`` bytes, ``at`` seconds from the start;
+    return the speed its telemetry then holds."""
+    clock.now = 100.0 + at
+    return collector.update_download(
+        download_id=1, url="http://127.0.0.1:9/f.bin", output_path="f.bin",
+        status="downloading", downloaded_bytes=done, total_bytes=10_000_000,
+    ).speed_bytes_per_sec
+
+
+def test_the_first_report_has_no_speed(clock: Clock) -> None:
+    assert report(TelemetryCollector(), clock, 0.0, 0) == 0.0
+
+
+def test_reports_a_microsecond_apart_are_not_a_rate(clock: Clock) -> None:
+    """Four chunks write 16 KiB each within microseconds, 0.2 s after the
+    download started: the speed is the bytes over the 0.2 s, not over the
+    microseconds between the reports."""
+    collector = TelemetryCollector()
+    report(collector, clock, 0.0, 0)  # the chunks start
+    speeds = [
+        report(collector, clock, 0.2 + n * 1e-6, (n + 1) * 16384) for n in range(4)
+    ]
+    assert speeds[-1] == pytest.approx(4 * 16384 / 0.2, rel=1e-3)
+    assert max(speeds) <= 4 * 16384 / 0.2
+
+
+def test_the_first_bytes_have_a_speed_bounded_by_the_shortest_span(clock: Clock) -> None:
+    """Bytes a few milliseconds after the start count as gained over
+    SPEED_MIN_SPAN: a speed at once, never far above what arrives."""
+    collector = TelemetryCollector()
+    report(collector, clock, 0.0, 0)
+    assert report(collector, clock, 0.003, 30_000) == pytest.approx(
+        30_000 / SPEED_MIN_SPAN
+    )
+
+
+def test_the_speed_follows_the_last_second(clock: Clock) -> None:
+    """100 kB/s for 2 s, then 500 kB/s: a second later the speed is the new
+    rate alone."""
+    collector = TelemetryCollector()
+    done = 0
+    for step in range(21):
+        speed = report(collector, clock, step / 10, done)
+        done += 10_000
+    assert speed == pytest.approx(100_000)
+
+    done -= 10_000
+    steps = round(SPEED_WINDOW * 10)
+    for step in range(1, steps + 1):
+        done += 50_000
+        speed = report(collector, clock, 2.0 + step / 10, done)
+    assert speed == pytest.approx(500_000)
+
+
+def test_bytes_that_fall_start_the_measurement_again(clock: Clock) -> None:
+    """A chunk that starts its file over takes bytes off the download: the
+    speed is measured from there, not held at 0 for a second."""
+    collector = TelemetryCollector()
+    report(collector, clock, 0.0, 0)
+    report(collector, clock, 0.5, 50_000)
+    assert report(collector, clock, 0.6, 10_000) == 0.0
+    assert report(collector, clock, 0.7, 20_000) == pytest.approx(100_000)
+
+
+def test_each_report_keeps_the_chunks(clock: Clock) -> None:
+    """A report of the download after its chunks' keeps them, as they are
+    now: the chunk list update_chunk keeps is carried over."""
+    collector = TelemetryCollector()
+    report(collector, clock, 0.0, 0)
+    for chunk_id, start in ((2, 100), (1, 0)):
+        collector.update_chunk(1, chunk_id, start, start + 100, 0, "downloading")
+    collector.update_chunk(1, 1, 0, 100, 40, "downloading")
+    report(collector, clock, 0.1, 40)
+    assert [(c.id, c.downloaded_bytes) for c in collector.get(1).chunks] == [
+        (1, 40), (2, 0),
+    ]
+    collector.update_chunk(1, 2, 100, 200, 30, "downloading")
+    report(collector, clock, 0.2, 70)
+    assert [(c.id, c.downloaded_bytes) for c in collector.get(1).chunks] == [
+        (1, 40), (2, 30),
+    ]
+
+
+def test_a_stopped_download_has_no_speed(clock: Clock) -> None:
+    collector = TelemetryCollector()
+    report(collector, clock, 0.0, 0)
+    report(collector, clock, 0.5, 50_000)
+    collector.pause_download(1)
+    assert collector.get(1).speed_bytes_per_sec == 0.0
+    # Its next run measures from its own first report.
+    assert report(collector, clock, 5.0, 60_000) == 0.0

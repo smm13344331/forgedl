@@ -35,6 +35,10 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
   answer) shows its bytes growing in `--watch`, the app and `list` while it runs, and
   records the file's size as its downloaded bytes and its total once complete; one cut
   part-way starts over from byte 0, with a validator or without (#40).
+- A download in chunks shows its bytes, percentage and speed moving as its chunks
+  write, in `--watch`, the app, `list` and `info`, not only when a chunk ends; its
+  bytes are the sum of the bytes its chunks have written, and its speed is measured
+  over the last second (#42).
 - Pause and resume: a resumed download keeps its completed chunks, and an unfinished
   chunk goes on after the bytes it kept, when the server's file is unchanged (ETag or
   Last-Modified); otherwise it starts over (#43).
@@ -71,13 +75,14 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
 - `service stop` and `service restart` succeed while downloads run: the service lets
   them finish for the command's `--timeout` (5 s for `stop`, 10 s for `restart`),
   pauses the rest and exits, and the command waits for it; `resume` goes on with a
-  paused one (#39).
+  paused one (#39). Meanwhile `service status` says `STOPPING` and how long the wait
+  has left (#69).
 - `pause`, `resume`, `cancel` and `retry` refuse a download in a state that does not
   allow them, and change nothing (#15).
 - `cancel` of a running download leaves it cancelled, with `Cancelled by user`, and
   `retry` starts it again; `pause` of one leaves it paused, to resume (#38). From a
-  server with no byte ranges and no ETag or Last-Modified, `retry` starts its partial
-  file over (#69). A cancel or pause handled in the same turn of the loop as the retry
+  server with no byte ranges and no ETag or Last-Modified, `retry` and `resume` start
+  its partial file over (#69). A cancel or pause handled in the same turn of the loop as the retry
   or resume it follows leaves no download counted as active (#69).
 
 ### The event stream
@@ -114,7 +119,10 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
   `Destination is not a file`, with no size (#77). A retry drops a verify's result,
   so `list` and `info` show the file it downloads again as not verified, and the next
   verify does not compare it with the old file's size and SHA-256 (#69). `verify`
-  refuses a paused download and leaves it paused, to resume (#69).
+  refuses a paused download and leaves it paused, to resume (#69). A failure of
+  `verify` or `verify --all`, of any kind, replaces an earlier pass: `list` shows
+  `✗` and `info` `Status: FAILED` with the reason, never `VERIFIED` or the old
+  SHA-256 and size (#65).
 - The CLI and the app share one client API, and the service imports nothing from the
   CLI (#6).
 
@@ -125,6 +133,8 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
 - Its service I/O on one asyncio loop: a slow command blocks neither typing nor the
   list, and commands run side by side (#7).
 - It shows when the service is gone and reconnects by itself.
+- Its `download URL`, a pasted URL and `download -i FILE`, without `-o`, save under
+  the URLs' file names (#53), in the service's folder, not the app's (#37, open).
 - A file name or an error text that ends in a backslash prints with one, as in the
   CLI (#58).
 - Its `list` gives a total it does not know as `Unknown` (#58).
@@ -147,6 +157,10 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
   `output-dir` or "Ask each time" (a small window with ForgeDL's folder, recent folders
   and the desktop's folder dialog; Cancel sends nothing, and a download the switch took
   stays the browser's).
+- The popup changes its rows in place as progress comes, up to five times a second: a
+  row's Pause or Resume button stays the same while its download is listed, so a
+  click on it is not lost to a redraw, and the end-to-end test clicks the button it
+  found before a redraw (#94).
 - In one Downloads folder for both (the default), a download the switch takes keeps
   the browser's name (ForgeDL takes the browser's path, beside its `.part` or
   `.crdownload`), and when the browser finishes first ForgeDL's copy is dropped and the
@@ -194,7 +208,6 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
 
 | Issue | What is broken |
 |-------|----------------|
-| #42 | A download in chunks shows no progress and no speed until a chunk ends. |
 | #45 | `pause --all` skips every running download and pauses none. |
 | #48 | The interactive app drops text in square brackets: its `list` shows no status, and a file name or error text loses its `[..]` parts. |
 | #50 | `flush` and the `--all` commands never ask for confirmation; `flush --all` leaves running downloads without their records. |

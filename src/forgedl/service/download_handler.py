@@ -156,8 +156,10 @@ class DownloadService:
         # Configuration
         self.config: DownloadConfig | None = None
 
-        # Running flag
+        # Running flag: False once a stop began, while it waits for the running
+        # downloads until ``stop_deadline``.
         self.running = True
+        self.stop_deadline: StopDeadline | None = None
 
     async def initialize(self) -> None:
         """Initialize the service components.
@@ -415,8 +417,9 @@ class DownloadService:
     def _track(self, download_id: int) -> None:
         """Give the telemetry a download whose chunks report before it does.
 
-        A download in chunks reports its own bytes when a chunk ends; until
-        then its update carries the numbers of its record.
+        A download in chunks reports its own bytes, the sum of its chunks',
+        as each chunk starts and after each block one writes; until its
+        first, its update carries the numbers of its record.
         """
         if self.database is None:
             return
@@ -508,9 +511,17 @@ class DownloadService:
                 self.lifecycle.release_database_lock()
 
     def health(self, params: dict) -> dict:
-        """Handle HEALTH request."""
+        """Handle HEALTH request.
+
+        While a stop waits for the running downloads, ``running`` is False,
+        ``stopping`` True and ``stop_in`` the seconds left until it pauses the
+        rest; a later stop can bring that closer (:class:`StopDeadline`).
+        """
+        deadline = self.stop_deadline
         return {
             "running": self.running,
+            "stopping": not self.running,
+            "stop_in": None if deadline is None else deadline.remaining(),
             "pid": os.getpid(),
             "lock_fd": self.lifecycle.get_lock_fd() is not None,
             "active_downloads": len(self.download_tasks),
@@ -534,14 +545,17 @@ class DownloadService:
 
     def _download_to_dict(self, download: Download) -> dict:
         """Convert a Download to dictionary for IPC response: a running
-        download's with its live bytes, total and percentage, as the stream
-        shows them."""
+        download's with its live bytes, total and percentage, and its chunks'
+        live bytes, as the stream shows them."""
         downloaded_bytes, total_bytes, progress, _ = self._live_numbers(
             download, download.downloaded_bytes
         )
+        live_chunks = {}
+        if self._running(download):
+            live_chunks = self._telemetry_collector.chunks(download.id)
         chunks_data = []
         for chunk in download.chunks:
-            chunks_data.append({
+            entry = {
                 "id": chunk.id,
                 "start_byte": chunk.start_byte,
                 "end_byte": chunk.end_byte,
@@ -550,8 +564,19 @@ class DownloadService:
                 "retries": chunk.retries,
                 "error": chunk.error,
                 "progress": chunk.progress,
-            })
-        
+            }
+            live_chunk = live_chunks.get(chunk.id)
+            if live_chunk is not None:
+                # The bytes its file holds now: its record has them once it ends.
+                entry.update(
+                    downloaded_bytes=live_chunk.downloaded_bytes,
+                    status=live_chunk.status,
+                    retries=live_chunk.retries,
+                    error=live_chunk.error,
+                    progress=live_chunk.progress,
+                )
+            chunks_data.append(entry)
+
         result = {
             "id": download.id,
             "url": download.url,
@@ -608,7 +633,7 @@ class DownloadService:
     ) -> asyncio.Task:
         """Run ``download`` in a task of its own, held in :attr:`download_tasks`
         until it ends (``owns_partial_file``: as the downloader's, the file at
-        its destination being its own, as a retry finds it).
+        its destination being its own, as a retry or a resume finds it).
 
         A task cancelled before it first runs (a cancel or a pause handled in
         the same turn of the loop as the retry or resume that started it)
@@ -865,7 +890,12 @@ class DownloadService:
         if site is not None:
             self._sites[download.id] = site
 
-        self._start_task(download, self.config or DownloadConfig())
+        # A download paused in one stream with no ETag or Last-Modified keeps
+        # its own partial file at its destination, which it starts over (#69).
+        _, own = _unresumable_file(download)
+        self._start_task(
+            download, self.config or DownloadConfig(), owns_partial_file=own
+        )
 
         download.status = DOWNLOAD_COMMANDS[DownloadCommand.RESUME].target
         self.database.update_download(download)
@@ -1063,6 +1093,7 @@ class DownloadService:
             deadline.remaining(),
         )
 
+        self.stop_deadline = deadline
         self.running = False
 
         # Wait for active downloads.
@@ -1194,9 +1225,9 @@ class DownloadService:
             stat_result = destination.stat() if exists else None
             size = stat_result.st_size if stat_result else None
         except OSError as exc:
-            download.verification_error = f"Cannot access destination file: {exc}"
-            download.status = DownloadStatus.FAILED
-            self._persist_verification(download)
+            self._record_verify_failure(
+                download, f"Cannot access destination file: {exc}"
+            )
             return {
                 "verified": False,
                 "verification_error": download.verification_error,
@@ -1205,9 +1236,9 @@ class DownloadService:
             }
 
         if not exists:
-            download.verification_error = f"Destination file does not exist: {destination}"
-            download.status = DownloadStatus.FAILED
-            self._persist_verification(download)
+            self._record_verify_failure(
+                download, f"Destination file does not exist: {destination}"
+            )
             return {
                 "verified": False,
                 "verification_error": download.verification_error,
@@ -1219,9 +1250,9 @@ class DownloadService:
         # not a file has no file to check: reading it failed with 'Is a
         # directory' and gave the folder's own size as the file's (#77).
         if not stat.S_ISREG(stat_result.st_mode):
-            download.verification_error = f"Destination is not a file: {destination}"
-            download.status = DownloadStatus.FAILED
-            self._persist_verification(download)
+            self._record_verify_failure(
+                download, f"Destination is not a file: {destination}"
+            )
             return {
                 "verified": False,
                 "verification_error": download.verification_error,
@@ -1233,9 +1264,7 @@ class DownloadService:
         # has 0 bytes (a 200 with Content-Length 0), and is checked as any
         # other; else it is what a server that closed at once leaves (#77).
         if size == 0 and _expected_size(download) != 0:
-            download.verification_error = "Destination file is empty"
-            download.status = DownloadStatus.FAILED
-            self._persist_verification(download)
+            self._record_verify_failure(download, "Destination file is empty")
             return {
                 "verified": False,
                 "verification_error": download.verification_error,
@@ -1248,9 +1277,7 @@ class DownloadService:
         try:
             checksum_result = self._sha256_stream(destination, size)
         except OSError as exc:
-            download.verification_error = f"Cannot read destination file for verification: {exc}"
-            download.status = DownloadStatus.FAILED
-            self._persist_verification(download)
+            self._record_verify_failure(download, _unreadable(exc))
             return {
                 "verified": False,
                 "download_id": download_id,
@@ -1265,9 +1292,7 @@ class DownloadService:
         # back (#35).
         failure = _integrity_failure(download, size, checksum_result)
         if failure is not None:
-            download.verification_error = failure["verification_error"]
-            download.status = DownloadStatus.FAILED
-            self._persist_verification(download)
+            self._record_verify_failure(download, failure["verification_error"])
             return {
                 "verified": False,
                 **failure,
@@ -1308,28 +1333,46 @@ class DownloadService:
             "existing_download_error": original_error,
         }
 
+    def _record_verify_failure(self, download: Download, reason: str) -> None:
+        """Record that a verify, or verify --all, failed ``download``'s file,
+        and why: the download is failed and its ``verification_error`` replaces
+        an earlier pass, so list and info never show it verified (#65). The
+        time, size and SHA-256 of that pass stay in the record: they are what
+        the next verify compares the file with, and info names the time as the
+        last pass."""
+        download.verification_error = reason
+        download.status = DownloadStatus.FAILED
+        self._persist_verification(download)
+
     def _persist_verification(self, download: Download) -> None:
         """Persist a download record, coalescing reads for repeat verification.
 
         The download record is the authoritative source of truth, so this is the
-        only place that writes verification results. The ``update_at`` timestamp
-        is bumped only when a verification value actually changes so repeated
-        verifications of an already-verified file are idempotent reads rather
-        than redundant writes.
+        only place that writes verification results. The ``updated_at``
+        timestamp is bumped only when a verification value actually changes
+        (``info``'s Updated, #69), so repeated verifications of an
+        already-verified file are idempotent reads rather than redundant writes.
         """
         if not self.database:
             return
 
+        current = self.database.get_download(download.id)
+        changed = current is None or _verification_values(
+            current
+        ) != _verification_values(download)
+
         # Avoid redundant writes when re-verifying an already verified file:
         # only when no verification value changed, so a pass in the same second
         # as an earlier one still replaces a failure recorded between them.
-        if download.status == DownloadStatus.VERIFIED and download.verified_at is not None:
-            current = self.database.get_download(download.id)
-            if current is not None and _verification_values(
-                current
-            ) == _verification_values(download):
-                return
+        if (
+            not changed
+            and download.status == DownloadStatus.VERIFIED
+            and download.verified_at is not None
+        ):
+            return
 
+        if changed:
+            download.updated_at = int(time.time())
         self._with_shared_lock(lambda: self.database.update_download(download))
         event_type = _STATUS_EVENTS.get(download.status)
         if event_type is not None:
@@ -1507,9 +1550,12 @@ class DownloadService:
                     skipped += 1
                     continue
 
-            # Try to schedule resume
+            # Try to schedule resume; its own partial file, as resume_download.
             try:
-                self._start_task(download, self.config or DownloadConfig())
+                _, own = _unresumable_file(download)
+                self._start_task(
+                    download, self.config or DownloadConfig(), owns_partial_file=own
+                )
 
                 download.status = DOWNLOAD_COMMANDS[DownloadCommand.RESUME].target
                 self.database.update_download(download)
@@ -1548,7 +1594,8 @@ class DownloadService:
         download. A failed or cancelled one with no file of its own at its
         destination (a 404, one cancelled before it wrote a file, a folder, an
         empty file) has nothing to check: it is skipped, not failed, and left
-        as it was.
+        as it was. Every file checked is recorded as verify records it
+        (:meth:`_verify_single_download`).
         """
         if not self.database:
             return {"error": {"code": 500, "message": "Database not initialized"}}
@@ -1710,11 +1757,34 @@ class DownloadService:
         }
 
     def _verify_single_download(self, download: Download) -> dict:
-        """Verify a single download's file integrity."""
+        """Verify one download's file for verify --all, with verify's checks.
+
+        Each is recorded as verify records it: any failure (a missing,
+        inaccessible, empty or unreadable file, something that is not a file, a
+        size or SHA-256 that is not the download's) marks the download failed
+        and says why, so list and info never show it verified after an earlier
+        pass, and a pass clears an earlier failure's reason (#65). A failure
+        never writes the file's size or SHA-256 into the record.
+        """
         destination = Path(download.output_path)
 
-        # Check if file exists
-        if not destination.exists():
+        try:
+            exists = destination.exists()
+            stat_result = destination.stat() if exists else None
+        except OSError as e:
+            self._record_verify_failure(
+                download, f"Cannot access destination file: {e}"
+            )
+            return {
+                "verified": False,
+                "inaccessible": True,
+                "error": str(e),
+            }
+
+        if not exists:
+            self._record_verify_failure(
+                download, f"Destination file does not exist: {destination}"
+            )
             return {
                 "verified": False,
                 "missing_file": True,
@@ -1722,50 +1792,40 @@ class DownloadService:
                 "sha256": None,
             }
 
-        # Check if file is accessible
-        try:
-            stat_result = destination.stat()
-            size = stat_result.st_size
-        except OSError as e:
-            return {
-                "verified": False,
-                "inaccessible": True,
-                "error": str(e),
-            }
-
         # Something that is not a file, and an empty file unless the download's
         # file has 0 bytes, fail as verify fails them.
+        size = stat_result.st_size
         if not stat.S_ISREG(stat_result.st_mode):
+            reason = f"Destination is not a file: {destination}"
+            self._record_verify_failure(download, reason)
             return {
                 "verified": False,
-                "error": f"Destination is not a file: {destination}",
+                "error": reason,
             }
         if size == 0 and _expected_size(download) != 0:
+            reason = "Destination file is empty"
+            self._record_verify_failure(download, reason)
             return {
                 "verified": False,
-                "error": "Destination file is empty",
+                "error": reason,
                 "size": 0,
             }
 
-        # Compute SHA-256
         try:
             sha256 = self._sha256_stream(destination, size)
         except OSError as e:
+            reason = _unreadable(e)
+            self._record_verify_failure(download, reason)
             return {
                 "verified": False,
-                "error": f"Cannot read file: {e}",
+                "error": reason,
                 "size": size,
             }
 
-        # The same checks as verify, recorded as verify records them: a failure
-        # marks the download failed and says why, and never writes the file's
-        # size or SHA-256 into the record.
         failure = _integrity_failure(download, size, sha256)
         if failure is not None:
             reason = failure.pop("verification_error")
-            download.verification_error = reason
-            download.status = DownloadStatus.FAILED
-            self._persist_verification(download)
+            self._record_verify_failure(download, reason)
             return {
                 "verified": False,
                 **failure,
@@ -1810,8 +1870,17 @@ def _no_file_reason(download: Download) -> str | None:
     or an empty file (a server that closed before the first byte) when the
     download's file has more than 0 bytes or an unknown size. A completed or
     verified one whose file is gone is checked, and is a missing file.
+
+    So is one a verify failed after its file passed a verify or its transfer
+    completed (a failed transfer says why in ``error``): it had a file of its
+    own, so a file still gone is still missing, not skipped once a verify has
+    failed it (#65).
     """
     if download.status not in (DownloadStatus.FAILED, DownloadStatus.CANCELLED):
+        return None
+    if download.verification_error is not None and (
+        download.verified_at is not None or download.error is None
+    ):
         return None
     path = Path(download.output_path)
     try:
@@ -1832,17 +1901,17 @@ def _no_file_reason(download: Download) -> str | None:
 
 
 def _unresumable_file(download: Download) -> tuple[Path | None, bool]:
-    """The file with bytes at ``download``'s destination that a retry cannot
-    resume, the download having no ETag or Last-Modified to check it with,
-    and whether it is the download's own partial file; ``(None, False)`` when
-    there is no such file.
+    """The file with bytes at ``download``'s destination that a retry or a
+    resume cannot resume, the download having no ETag or Last-Modified to
+    check it with, and whether it is the download's own partial file;
+    ``(None, False)`` when there is no such file.
 
     The download's own is the one its record's downloaded bytes say it
-    wrote, as a transfer cancelled or cut part-way leaves it: the retry
-    starts the file over, as it would have done with no file there, and the
-    downloader writes over it only once the server sends the file, so a link
-    that no longer serves leaves it as it was (#69). Any other, as a file of
-    the user's, is never overwritten.
+    wrote, as a transfer cancelled, paused or cut part-way leaves it: the
+    retry or the resume starts the file over, as it would have done with no
+    file there, and the downloader writes over it only once the server sends
+    the file, so a link that no longer serves leaves it as it was (#69). Any
+    other, as a file of the user's, is never overwritten.
     """
     path = download.output_path
     if not path or download.etag or download.last_modified or not path.exists():
@@ -1886,6 +1955,11 @@ def _expected_size(download: Download) -> int | None:
     if download.total_bytes is not None:
         return download.total_bytes
     return download.actual_size
+
+
+def _unreadable(exc: OSError) -> str:
+    """Why verify, or verify --all, could not read a download's file."""
+    return f"Cannot read destination file for verification: {exc}"
 
 
 def _integrity_failure(download: Download, size: int, sha256: str) -> dict | None:

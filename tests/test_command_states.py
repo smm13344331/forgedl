@@ -570,6 +570,38 @@ async def test_a_retry_never_overwrites_a_file_its_download_did_not_write(
         ]
 
 
+RESUMES = {
+    "resume": ("resume_download", {"download_id": 1}),
+    "resume-all": ("bulk_resume_downloads", {}),
+}
+
+
+@pytest.mark.parametrize("how", RESUMES)
+@pytest.mark.parametrize(
+    ("written", "own"),
+    [(5, True), (0, False), (3, False)],
+    ids=["its-own", "wrote-nothing", "another-size"],
+)
+async def test_a_resume_tells_the_downloader_whether_the_file_is_its_own(
+    service, how, written, own
+) -> None:
+    # A download paused part-way in one stream, from a server with no byte
+    # ranges and no ETag or Last-Modified, keeps the partial file it wrote at
+    # its destination: the resume left the downloader to refuse it as a file
+    # that 'cannot be safely resumed', and the download failed (#69). It is
+    # told the file is the download's own, as a retry tells it, and starts it
+    # over; a file the download did not write is still not its own.
+    path = _add_with_file(service, S.PAUSED, written, b"12345")
+    method, params = RESUMES[how]
+
+    getattr(service.service, method)(params)
+    await asyncio.sleep(0)
+
+    assert path.read_bytes() == b"12345"
+    assert service.downloader.started == [1]
+    assert service.downloader.owned == [own]
+
+
 # -- every download (--all) --------------------------------------------------
 
 # The downloads each --all takes, as before #15: pause takes the downloading

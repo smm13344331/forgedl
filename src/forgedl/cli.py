@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import NoReturn
 
 import typer
+from rich import filesize
 from rich.console import Console
 from rich.progress import (
     BarColumn,
@@ -21,6 +22,7 @@ from rich.progress import (
     TransferSpeedColumn,
 )
 from rich.table import Table
+from rich.text import Text
 
 from . import api, logs
 from .downloader import DownloadManager  # noqa: F401  (tests patch cli.DownloadManager)
@@ -234,6 +236,25 @@ class RichProgressHandler:
             )
 
 
+class ServiceSpeedColumn(TransferSpeedColumn):
+    """A watched download's speed as the service measures it.
+
+    The stream carries each running download's speed (``speed_bytes_per_sec``,
+    the one the app shows), held in the task's ``speed`` field. Rich's own
+    estimate needs two updates of the bar before it has one, so it showed
+    ``?`` at a download's first bytes; it stands in only when the service
+    sends no speed, as for a download that has ended.
+    """
+
+    def render(self, task) -> Text:
+        speed = task.fields.get("speed") or task.finished_speed or task.speed
+        if not speed:
+            return Text("?", style="progress.data.speed")
+        return Text(
+            f"{filesize.decimal(int(speed))}/s", style="progress.data.speed"
+        )
+
+
 class WatchProgressHandler:
     """Handles live progress display for watched downloads.
 
@@ -241,7 +262,8 @@ class WatchProgressHandler:
     :class:`~forgedl.api.EventStream`: the typed stream the
     interactive app reads too (:mod:`forgedl.service.events`), a snapshot of
     every download and then each change. A watched download's bar follows its
-    ``progress`` events; ``completed`` or ``verified`` finishes it,
+    ``progress`` events, with the speed the service measured
+    (:class:`ServiceSpeedColumn`); ``completed`` or ``verified`` finishes it,
     ``cancelled`` ends it as cancelled, and ``error`` or ``removed`` ends it as
     failed. A gap in the stream's sequence numbers asks the service for a
     fresh snapshot.
@@ -265,7 +287,7 @@ class WatchProgressHandler:
             TextColumn("[progress.description]{task.description}"),
             BarColumn(),
             DownloadColumn(),
-            TransferSpeedColumn(),
+            ServiceSpeedColumn(),
             TaskProgressColumn(),
             console=console,
             disable=False,
@@ -383,6 +405,7 @@ class WatchProgressHandler:
                     f"ID {download_id}: {_escape(filename)}",
                     total=download.total_bytes,
                     completed=download.downloaded_bytes,
+                    speed=download.speed_bytes_per_sec,
                 )
                 self.download_tasks[download_id] = task_id
                 self.download_info[download_id] = {
@@ -395,6 +418,7 @@ class WatchProgressHandler:
                     task_id,
                     completed=download.downloaded_bytes,
                     total=download.total_bytes,
+                    speed=download.speed_bytes_per_sec,
                 )
                 info = self.download_info[download_id]
                 info["downloaded_bytes"] = download.downloaded_bytes
@@ -1533,13 +1557,23 @@ def service_status() -> None:
             console.print("  IPC health: Connected")
             console.print(f"  CLI version: {cli_version}")
         else:
-            # IPC succeeded but service reports not running - this means
-            # the socket exists but service has stopped or is unhealthy
-            console.print("[red]Service status: UNRESPONSIVE[/]")
-            console.print("  IPC health: Not responding")
-            if status.socket_exists:
-                console.print("  Socket exists: True (stale or unresponsive)")
-            console.print("  IPC error: Service reports not running")
+            # It answers, but a stop has begun: it waits for its running
+            # downloads, then pauses the rest and exits. A later stop with a
+            # shorter --timeout ends that wait sooner.
+            console.print("[yellow]Service status: STOPPING[/]")
+            console.print(f"  PID: {health.pid}")
+            console.print(f"  Active downloads: {health.active_downloads}")
+            if health.active_downloads:
+                left = (
+                    ""
+                    if health.stop_in is None
+                    else f", up to {math.ceil(health.stop_in)} s more"
+                )
+                console.print(f"  Waiting for them{left}, then pausing the rest")
+                console.print(
+                    "  To pause them now: [cyan]forgedl service stop -t 0[/]"
+                )
+            console.print("  IPC health: Connected")
             console.print(f"  CLI version: {cli_version}")
     else:
         # IPC request failed - determine if socket exists

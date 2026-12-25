@@ -524,7 +524,18 @@ class TestTheService:
         monkeypatch.setattr(api, "send_ipc_request", Wire(HEALTH=ok({"running": True})))
         healthy = api.service_status(FakeLifecycle())
         assert healthy.health == api.Health(running=True)
+        assert not healthy.health.stopping
         assert healthy.socket_exists is None
+
+        monkeypatch.setattr(
+            api,
+            "send_ipc_request",
+            Wire(HEALTH=ok({"running": False, "stopping": True, "stop_in": 27.5})),
+        )
+        stopping = api.service_status(FakeLifecycle())
+        assert stopping.health == api.Health(running=False, stop_in=27.5)
+        assert stopping.health.stopping
+        assert stopping.error is None and stopping.socket_exists is None
 
         monkeypatch.setattr(api, "send_ipc_request", Wire())
         silent = api.service_status(FakeLifecycle())

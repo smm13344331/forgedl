@@ -109,6 +109,12 @@ is made.
   `3600 downloads · 3428 active`. Its list fits those being fetched before those
   waiting for a free slot, so a few running ahead of thousands queued are no longer
   pushed out by the newest queued (#61).
+- The browser extension's popup changes its rows in place when progress comes, up to
+  five times a second, so a row's Pause or Resume button stays the same while its
+  download is listed: it drew every row anew, and a click whose press and release
+  fell on either side of a redraw was lost. Its end-to-end test in Chromium failed
+  at random for the same reason, when the list was redrawn between finding the
+  button and clicking it (#94).
 - `verify --all` skips a failed or cancelled download with no file, such as a 404,
   and names it `Skipped`, not `Missing file`: such a download made it exit 1 although
   every file it checked passed. A completed download whose file is gone still fails
@@ -141,8 +147,7 @@ is made.
   URL's file name, and the `Submitted` line and `info` name that file; it failed at
   once with `File already exists and cannot be safely resumed: DIR`, which never
   said DIR was a folder. A destination that is a folder when its download starts
-  fails with `Destination is a folder, not a file`. The interactive app's `download`
-  without `-o` no longer fails at once: the service named its file `.` (#53, #54).
+  fails with `Destination is a folder, not a file` (#54).
 - A download paused with its chunk files under the home folder and resumed with
   `XDG_DATA_HOME` set elsewhere removes `~/.local/share/forgedl/chunks`, and the
   `forgedl` folder above it, when it leaves them empty; both stayed for good. One
@@ -248,6 +253,47 @@ is made.
   kept as running: `service status` showed `Active downloads: 1` with nothing running,
   and `retry --all` and `resume --all` skipped it as `already active` until a single
   `retry`, `resume` or a restart (#69).
+- `service status` while a `service stop` or `service restart` waits for running
+  downloads says `STOPPING`, with the process ID, the downloads it waits for, the
+  seconds left before it pauses them, and that `forgedl service stop -t 0` pauses them
+  now. It said `UNRESPONSIVE`, `Socket exists: True (stale or unresponsive)` and
+  `IPC error: Service reports not running`, though the service still answered and
+  took a shorter stop (#69).
+- `resume` and `resume --all` start over a download paused while it ran from a server
+  that sends no byte ranges and no ETag or Last-Modified, as `retry` does: the resume
+  failed it with `File already exists and cannot be safely resumed: NAME`, though the
+  partial file is the download's own, and only a `retry` then started it over (#69).
+- `info`'s Updated moves when a verify changes the download's verification, as the
+  first verify of a file or one that fails a changed file: it kept showing the
+  download's own time. A verify that changes nothing leaves it (#69).
+- A stop or a restart while clients connect, as `service restart -t 1` with many
+  downloads running, no longer ends the service with
+  `Exception ignored in: <function _SelectorTransport.__del__>` and
+  `TypeError: 'NoneType' object is not iterable` in `service.log`: a connection
+  accepted just before the service stopped listening was left half made. The service
+  now takes the waiting connections before it closes its socket, and closes each
+  (#69).
+- A download in chunks shows its bytes, percentage and speed moving as data arrives,
+  in `download --watch`, the app, `list` and `info`: it reported its bytes only when a
+  chunk ended, so `--watch` showed `0.0/41.9 MB ? 0%` for 21 seconds and then jumped
+  to 40%, and `list` and `info` showed `Downloaded: 0 bytes` while the chunk files
+  held 14 MB. Its bytes are the sum of the bytes its chunks have written, and so are
+  `list`'s and `info`'s, with each chunk's bytes as it writes them. The service
+  measures a download's speed over its last second, so reports a few microseconds
+  apart no longer read as hundreds of megabytes a second, and `--watch` shows that
+  speed from the first bytes instead of `?` (#42).
+- In the interactive app, `download URL`, a pasted URL and each URL of
+  `download -i FILE`, without `-o`, save under the URL's file name, as `forgedl
+  download URL` does: each failed at once with `File already exists and cannot be
+  safely resumed: .`, since the service recorded a request with no destination, or
+  an empty one, as `.`, its own folder (#53).
+- `verify --all` records every failure as `verify` does: a verified download whose
+  file was then deleted, emptied, made unreadable or replaced by a folder was named
+  as failed, but kept `verified ✓` in `list` and `Status: VERIFIED` with the old
+  SHA-256 and size in `info`, and `info` of a completed one showed
+  `Verification: Not performed`. Each is now `failed ✗`, and `info` says
+  `Status: FAILED` with the reason. A later `verify --all` checks such a download
+  again, so a file still gone is still a missing file, not skipped (#65).
 - `forgedl download` saves a relative `-o` path and the default file name in the
   folder it runs in, as does the interactive app's `download`, and sends the service
   the absolute path, which the `Submitted` line, `list` and `info` show. They were

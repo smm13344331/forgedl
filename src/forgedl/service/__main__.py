@@ -159,8 +159,8 @@ async def run_service(
     except Exception:
         logger.exception("Error during shutdown")
 
-    # Stop servers
-    ipc_server.stop()
+    # Stop servers, closing every connection, those still connecting too.
+    await ipc_server.close()
 
     # Cleanup runtime files (NOT lock file)
     lifecycle.cleanup_runtime_files()

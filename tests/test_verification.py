@@ -7,6 +7,7 @@ existing test files.
 """
 
 import asyncio
+import errno
 import hashlib
 import time
 from pathlib import Path
@@ -542,6 +543,43 @@ def test_repeated_verification_requests(svc):
     reloaded = svc.database.get_download(1)
     assert reloaded.status == DownloadStatus.VERIFIED
     assert reloaded.verified_at == first_verified_at
+
+
+def _set_updated_at(svc, when: int) -> None:
+    record = svc.database.get_download(1)
+    record.updated_at = when
+    svc.database.update_download(record)
+
+
+def test_a_verify_that_changes_the_record_moves_its_updated_at(svc):
+    """#69: download a file, verify it, change a byte, verify it again (now
+    failed): ``info``'s Updated still showed the download's own time, though
+    each verify changed the record. A verify that changes a verification value
+    moves it; one that changes nothing leaves it."""
+    payload = b"the file as it was downloaded"
+    download = _make_download(
+        svc, "moved.bin", payload, status=DownloadStatus.COMPLETED
+    )
+    path = download.output_path
+    _set_updated_at(svc, 1000)
+    started = int(time.time())
+
+    passed = svc.verify_download({"download_id": 1})
+    after_pass = svc.database.get_download(1).updated_at
+    _set_updated_at(svc, 1000)
+    path.write_bytes(b"X" + payload[1:])
+    failed = svc.verify_download({"download_id": 1})
+    after_fail = svc.database.get_download(1).updated_at
+    _set_updated_at(svc, 1000)
+    again = svc.verify_download({"download_id": 1})
+    after_same_failure = svc.database.get_download(1)
+
+    assert passed["verified"] is True and failed["verified"] is False
+    assert again["verified"] is False
+    assert after_pass >= started
+    assert after_fail >= started
+    assert after_same_failure.status == DownloadStatus.FAILED
+    assert after_same_failure.updated_at == 1000
 
 
 # ---------------------------------------------------------------------------
@@ -1858,3 +1896,295 @@ async def test_cli_verify_of_a_paused_download_then_resume(
         server.stop()
     assert record.status == DownloadStatus.COMPLETED, record.error
     assert target.read_bytes() == payload
+
+
+# ---------------------------------------------------------------------------
+# 22. A failed verify replaces an earlier pass in list and info (#65).
+# ---------------------------------------------------------------------------
+PASSED = b"p" * 100
+WRONG_SHA = "0" * 64
+
+
+def _listed(cli_on) -> list[str]:
+    """The status and integrity ``list`` shows for the download of ``f.bin``."""
+    code, lines = cli_on("list")
+    assert code == 0, lines
+    return _row(lines, "f.bin")[1:3]
+
+
+def _info(cli_on) -> tuple[list[str], list[str]]:
+    """``info 1``'s lines: those above its verification, and its verification."""
+    code, lines = cli_on("info", "1")
+    assert code == 0, lines
+    start = next(i for i, line in enumerate(lines) if line.startswith("Verification"))
+    return lines[:start], lines[start:]
+
+
+def _passed(svc, cli_on) -> tuple[Download, str]:
+    """A completed download of ``PASSED`` that ``verify`` passed, shown ``✓`` in
+    ``list``, and the time of that pass as ``info`` shows it."""
+    download = _make_download(svc, "f.bin", PASSED, status=DownloadStatus.COMPLETED)
+    code, lines = cli_on("verify", "1")
+    assert code == 0, lines
+    assert _listed(cli_on) == ["verified", "✓"]
+    return download, format_time(svc.database.get_download(1).verified_at)
+
+
+def _shows_failed(
+    cli_on, reason: str, last_passed: str | None, expected: str | None = None
+) -> None:
+    """``list`` shows the download ``failed`` and ``✗``, never ``✓``; ``info``
+    that its verification failed and why, never ``VERIFIED``, ``Not
+    performed`` or an earlier pass's SHA-256 and size."""
+    assert _listed(cli_on) == ["failed", "✗"]
+    head, verification = _info(cli_on)
+    assert "Status: failed" in head
+    assert verification == [
+        "Verification:",
+        "  Status: FAILED",
+        f"  Verification error: {reason}",
+        *([f"  Expected SHA-256: {expected}"] if expected else []),
+        *([f"  Last passed: {last_passed}"] if last_passed else []),
+    ]
+    shown = "\n".join(head + verification)
+    assert "VERIFIED" not in shown
+    assert _sha(PASSED) not in shown
+
+
+@pytest.mark.parametrize(
+    ("change", "args", "reason", "expected"),
+    [
+        (None, ("-e", WRONG_SHA), "SHA-256 checksum mismatch", WRONG_SHA),
+        (
+            PASSED + b"more",
+            (),
+            "Size mismatch: expected 100 bytes, the file has 104",
+            None,
+        ),
+        (PASSED[:60], (), "Size mismatch: expected 100 bytes, the file has 60", None),
+        (b"q" + PASSED[1:], (), "SHA-256 changed since the last verify", None),
+    ],
+    ids=["checksum", "size-larger", "size-smaller", "changed"],
+)
+def test_a_failed_verify_after_a_pass_shows_no_pass(
+    svc, cli_on, change, args, reason, expected
+):
+    """#65: after a verify passed, one that failed (a wrong --expected-sha256,
+    a grown or cut file, a changed one) left the download ``failed ✓`` in
+    list, and info showed ``Status: VERIFIED`` with that pass's time, SHA-256
+    and size above the error. list shows ✗, and info the failure, its reason
+    and when a verify last passed, never that pass as the file's."""
+    download, last_passed = _passed(svc, cli_on)
+    if change is not None:
+        download.output_path.write_bytes(change)
+
+    code, lines = cli_on("verify", "1", *args)
+
+    assert code == 1, lines
+    assert lines[0] == f"✗ Download 1 verification failed: {reason}"
+    _shows_failed(cli_on, reason, last_passed, expected)
+
+
+@pytest.mark.parametrize(
+    ("change", "command", "reason", "expected"),
+    [
+        (
+            lambda path: None,
+            ("verify", "1", "-e", WRONG_SHA),
+            "SHA-256 checksum mismatch",
+            WRONG_SHA,
+        ),
+        (
+            lambda path: path.write_bytes(PASSED[:60]),
+            ("verify", "1"),
+            "Size mismatch: expected 100 bytes, the file has 60",
+            None,
+        ),
+        (
+            lambda path: path.unlink(),
+            ("verify", "1"),
+            "Destination file does not exist: {path}",
+            None,
+        ),
+        (
+            lambda path: path.unlink(),
+            ("verify", "--all", "--yes"),
+            "Destination file does not exist: {path}",
+            None,
+        ),
+    ],
+    ids=["checksum", "size", "missing", "verify-all-missing"],
+)
+def test_a_failed_verify_with_no_pass_before_says_why(
+    svc, cli_on, change, command, reason, expected
+):
+    """#65: info of a download whose first verify failed showed
+    ``Verification: Not performed``, the reason stored but shown nowhere, and
+    list ``-``; verify --all of a completed download whose file is gone stored
+    nothing at all. info shows the failure and its reason, and list ✗."""
+    download = _make_download(svc, "f.bin", PASSED, status=DownloadStatus.COMPLETED)
+    change(download.output_path)
+
+    code, lines = cli_on(*command)
+
+    assert code == 1, lines
+    _shows_failed(cli_on, reason.format(path=download.output_path), None, expected)
+
+
+def _deleted(path: Path, svc, monkeypatch) -> str:
+    path.unlink()
+    return f"Destination file does not exist: {path}"
+
+
+def _emptied(path: Path, svc, monkeypatch) -> str:
+    path.write_bytes(b"")
+    return "Destination file is empty"
+
+
+def _made_a_folder(path: Path, svc, monkeypatch) -> str:
+    path.unlink()
+    path.mkdir()
+    return f"Destination is not a file: {path}"
+
+
+def _made_unreadable(path: Path, svc, monkeypatch) -> str:
+    error = OSError(errno.EIO, "Input/output error")
+
+    def read(destination: Path, size: int) -> str:
+        raise error
+
+    monkeypatch.setattr(svc, "_sha256_stream", read)
+    return f"Cannot read destination file for verification: {error}"
+
+
+def _made_inaccessible(path: Path, svc, monkeypatch) -> str:
+    error = PermissionError(errno.EACCES, "Permission denied", str(path))
+    exists = Path.exists
+
+    def guarded(self: Path, *args, **kwargs) -> bool:
+        if self == path:
+            raise error
+        return exists(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "exists", guarded)
+    return f"Cannot access destination file: {error}"
+
+
+def _cut(path: Path, svc, monkeypatch) -> str:
+    path.write_bytes(PASSED[:60])
+    return "Size mismatch: expected 100 bytes, the file has 60"
+
+
+def _changed(path: Path, svc, monkeypatch) -> str:
+    path.write_bytes(b"q" + PASSED[1:])
+    return "SHA-256 changed since the last verify"
+
+
+@pytest.mark.parametrize(
+    "break_file",
+    [
+        _deleted,
+        _emptied,
+        _made_a_folder,
+        _made_unreadable,
+        _made_inaccessible,
+        _cut,
+        _changed,
+    ],
+    ids=["missing", "empty", "folder", "unreadable", "inaccessible", "cut", "changed"],
+)
+def test_verify_all_records_a_failure_after_a_pass(svc, cli_on, monkeypatch, break_file):
+    """#65: verify --all named a verified download whose file was then
+    deleted, emptied, made a folder, unreadable or inaccessible as failed, but
+    wrote nothing, so list kept ``verified ✓`` and info ``Status: VERIFIED``
+    with the pass's SHA-256 and size. It records each failure as verify does,
+    with verify's reason: list shows ✗ and info the failure. A later
+    verify --all checks it again, and never skips it as a failed download."""
+    download, last_passed = _passed(svc, cli_on)
+    reason = break_file(download.output_path, svc, monkeypatch)
+
+    code, lines = cli_on("verify", "--all", "--yes")
+
+    assert code == 1, lines
+    assert not any(line.startswith("ID 1: Verified") for line in lines), lines
+    record = svc.database.get_download(1)
+    assert (record.status, record.verification_error) == (DownloadStatus.FAILED, reason)
+    assert _stored(svc) == (100, 100, _sha(PASSED))
+    _shows_failed(cli_on, reason, last_passed)
+
+    # verify records the very same failure.
+    def recorded() -> tuple:
+        r = svc.database.get_download(1)
+        return (r.status, r.verification_error, r.verified_at, r.sha256, r.actual_size)
+
+    before = recorded()
+    assert svc.verify_download({"download_id": 1})["verification_error"] == reason
+    assert recorded() == before
+
+    code, again = cli_on("verify", "--all", "--yes")
+    assert code == 1, again
+    assert not any("ID 1: Skipped" in line for line in again), again
+    assert recorded() == before
+
+
+@pytest.mark.parametrize(
+    "command",
+    [("verify", "1"), ("verify", "--all", "--yes")],
+    ids=["after-verify", "after-verify-all"],
+)
+def test_verify_all_that_passes_clears_an_earlier_failure(svc, cli_on, command):
+    """#65: verify --all that passed made the download verified but kept an
+    earlier verification error, so info showed ``Status: VERIFIED`` above
+    ``Verification error: ...``. After verify or verify --all failed a deleted
+    file, verify --all of the file put back clears it: list shows ✓ and info
+    VERIFIED, with the file's SHA-256 and size and no error."""
+    download, _ = _passed(svc, cli_on)
+    download.output_path.unlink()
+    code, lines = cli_on(*command)
+    assert code == 1, lines
+    assert svc.database.get_download(1).verification_error is not None
+    download.output_path.write_bytes(PASSED)
+
+    code, lines = cli_on("verify", "--all", "--yes")
+
+    assert code == 0, lines
+    record = svc.database.get_download(1)
+    assert (record.status, record.verification_error) == (DownloadStatus.VERIFIED, None)
+    assert _listed(cli_on) == ["verified", "✓"]
+    _, verification = _info(cli_on)
+    assert verification == [
+        "Verification:",
+        "  Status: VERIFIED",
+        f"  Verified at: {format_time(record.verified_at)}",
+        f"  SHA-256: {_sha(PASSED)}",
+        f"  Actual size: {len(PASSED)} bytes",
+    ]
+
+
+def test_verify_all_checks_again_a_failed_transfer_whose_file_passed(svc, cli_on):
+    """#65: a download whose transfer failed but whose file a verify passed had
+    a file of its own: once verify --all fails it as a missing file, the next
+    verify --all checks it again, and does not skip it as failed with no file."""
+    download = _make_download(svc, "f.bin", PASSED, error="collision on part04")
+    code, lines = cli_on("verify", "1")
+    assert code == 0, lines
+    download.output_path.unlink()
+
+    for _ in range(2):
+        code, lines = cli_on("verify", "--all", "--yes")
+        assert code == 1, lines
+        assert "ID 1: Missing file — destination does not exist" in lines
+
+
+def test_verify_all_still_skips_a_404_a_verify_failed(svc, cli_on):
+    """#65 keeps #59: a download that got a 404 has no file of its own, and
+    verify --all skips it, also after a verify of it failed as 'Destination
+    file does not exist'."""
+    _make_download(svc, "f.bin", b"", error="HTTP 404", create_file=False)
+    code, lines = cli_on("verify", "1")
+    assert code == 1, lines
+
+    code, lines = cli_on("verify", "--all", "--yes")
+
+    assert code == 0, lines
+    assert "ID 1: Skipped — the download failed and has no file" in lines
