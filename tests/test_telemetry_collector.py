@@ -233,3 +233,54 @@ def test_the_speed_after_a_stall_leaves_the_stall_out(clock: Clock) -> None:
         speeds.append(report(collector, clock, at, done))
     assert speeds[0] == 0.0  # its first report since the stall, as a start's
     assert speeds[1:] == [pytest.approx(rate)] * 7
+
+
+def test_bursts_read_in_several_reports_keep_their_speed_between_them(
+    clock: Clock,
+) -> None:
+    """#103: a server that sends 128 KiB at 1 MiB/s every 2 s, read in two
+    reports a burst: ``download --watch`` showed each burst at 1.0-1.1 MB/s,
+    then 0 bytes/s a second on, as the wait after each, which lost the speed
+    its two reports measured, counted as a stall. A wait that comes again is
+    one between bursts: from the third burst the speed is the 128 KiB over
+    the 2 s since the last, kept between two bursts. The first wait could be
+    a stall, as after a stream, so the second burst still has its own."""
+    rate, size, every = 1024 * 1024, 128 * 1024, 2.0
+    collector = TelemetryCollector()
+    report(collector, clock, 0.0, 0)
+    for burst in range(6):
+        last = _stream(collector, clock, every * burst, burst * size, size, rate)
+        clock.now = 100.0 + last + SPEED_WINDOW
+        quiet = collector.get(1).speed_bytes_per_sec
+        if burst < 2:
+            assert quiet == 0.0
+            continue
+        for wait in (0.0, 0.5, 1.0, 1.5, 1.9):
+            clock.now = 100.0 + last + wait
+            assert collector.get(1).speed_bytes_per_sec == pytest.approx(size / every)
+    # Once they stop, it falls after twice the wait between them: from a
+    # burst's last report to the next's first, 64 KiB into it.
+    between = every - (size - 65536) / rate
+    clock.now = 100.0 + last + 2 * between - 0.01
+    assert collector.get(1).speed_bytes_per_sec == pytest.approx(size / every)
+    clock.now = 100.0 + last + 2 * between
+    assert collector.get(1).speed_bytes_per_sec == 0.0
+
+
+def test_a_stall_after_a_stream_of_a_second_is_a_stall_again(clock: Clock) -> None:
+    """Bursts are shorter than the speed window: a stream at 256 KiB/s for 2 s,
+    held 4 s, three times, stalled each time, though each hold came again, so
+    the speed after each hold leaves it out."""
+    rate = 256 * 1024
+    collector = TelemetryCollector()
+    report(collector, clock, 0.0, 0)
+    at, done = 0.0, 0
+    for _ in range(3):
+        at = _stream(collector, clock, at, done, 512 * 1024, rate) + 4.0
+        done += 512 * 1024
+        speeds = []
+        for _ in range(2):
+            at += 65536 / rate
+            done += 65536
+            speeds.append(report(collector, clock, at, done))
+        assert speeds == [0.0, pytest.approx(rate)]

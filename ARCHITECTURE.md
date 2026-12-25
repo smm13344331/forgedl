@@ -628,6 +628,12 @@ is not a gap.
     again within a second of a stall ending has no speed a second after its last
     bytes, where it kept a speed for twice the first stall (#103). A wait after a
     single report, as after a server's first burst, is still a wait between bursts.
+    So is a wait that comes again (`TelemetryCollector._bursts`): a burst shorter
+    than `SPEED_WINDOW` that a wait came before, followed by a wait at most
+    `SPEED_STALL_FACTOR` times that long, is one of bursts, so bytes that come
+    128 KiB every 2 s, read in two reports, keep their speed between bursts from
+    the third, where each lost it a second on (#103). The first wait could be a
+    stall, and a stream of a second or more before a wait is no burst.
 - **`coalescer.py`** - `ProgressCoalescer`: a running download reports every 64 KiB a
   chunk writes, far more often than a client can use. The progress callbacks mark
   which downloads and which of their chunks changed; once an interval the coalescer

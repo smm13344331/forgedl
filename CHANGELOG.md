@@ -443,5 +443,11 @@ is made.
   its speed was measured from its last report before the stall. The report after a
   stall starts the measurement again, as a download's first does, so the next one
   shows the stream's rate (#103).
+- `download --watch` keeps the speed of a download whose bursts each arrive in
+  several blocks between them again: from a server sending 128 KiB at 1 MiB/s every
+  2 s it showed each burst at 1.0-1.1 MB/s, then `0 bytes/s` a second on, as each
+  wait, after which the burst's speed was lost, counted as a stall. A wait that
+  comes again, after a burst shorter than a second, is one between bursts, so from
+  the third burst on the speed is about 65 kB/s and stays between them (#103).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD
