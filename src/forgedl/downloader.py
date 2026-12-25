@@ -283,9 +283,14 @@ class DownloadManager:
         download.status = DownloadStatus.DOWNLOADING
         download.error = None
 
+        # The record says downloading from the start, as a download in chunks
+        # does (``download_parallel``): ``list`` and ``info`` read its status
+        # there while the stream runs.
         if self._database:
             if self._database.get_download(download.id) is None:
                 self._database.add_download(download)
+            else:
+                self._database.update_download(download)
 
         try:
             async with http_session(timeout, site) as session:

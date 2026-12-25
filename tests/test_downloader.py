@@ -1332,6 +1332,68 @@ async def test_chunks_paused_under_home_resume_and_leave_nothing_there(
         await runner.cleanup()
 
 
+@pytest.mark.asyncio
+async def test_one_stream_records_its_download_downloading_while_it_runs(
+    tmp_path: Path,
+) -> None:
+    """The one stream writes its record downloading as it starts, as a
+    download in chunks does: ``list`` and ``info`` read the status there, and
+    showed a running download as pending until it ended (#89)."""
+
+    payload = bytes(range(256)) * 800
+    release = asyncio.Event()
+
+    async def handler(request: web.Request) -> web.StreamResponse:
+        resp = web.StreamResponse(
+            headers={"Content-Length": str(len(payload))}
+        )
+        await resp.prepare(request)
+        await resp.write(payload[:100_000])
+        await release.wait()
+        await resp.write(payload[100_000:])
+        return resp
+
+    app = web.Application()
+    app.router.add_get("/file", handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    database = DownloadDatabase(tmp_path / "downloads.db")
+    database.connect()
+
+    try:
+        download = make_download(
+            f"http://127.0.0.1:{port}/file", tmp_path / "one.bin"
+        )
+        database.add_download(download)
+        assert download.status == DownloadStatus.PENDING
+        task = asyncio.create_task(
+            DownloadManager(database=database).download(
+                download, DownloadConfig()
+            )
+        )
+
+        async def part_way() -> None:
+            while download.downloaded_bytes == 0:
+                await asyncio.sleep(0.01)
+
+        await asyncio.wait_for(part_way(), timeout=10)
+        record = database.get_download(download.id)
+        assert record is not None
+        assert record.status == DownloadStatus.DOWNLOADING
+
+        release.set()
+        await asyncio.wait_for(task, timeout=10)
+        assert download.status == DownloadStatus.COMPLETED, download.error
+        assert download.output_path.read_bytes() == payload
+    finally:
+        release.set()
+        database.close()
+        await runner.cleanup()
+
+
 def _home_and_data_chunk_dirs(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

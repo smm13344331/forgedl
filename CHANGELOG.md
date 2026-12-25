@@ -334,5 +334,9 @@ is made.
   bytes */0`, as RFC 9110 has it for 0 bytes, and the download failed with
   `Unexpected HTTP response: 416` and `Total: Unknown`. A 416 to the probe now means
   one stream, which completes with the file's size, 0 (#89).
+- With `max_concurrent_chunks_per_file = 1`, `list` and `info` show a running
+  download as `downloading`: the one-stream download never wrote its status to the
+  database, as a download in chunks does, so it showed `pending`, its bytes growing,
+  until it completed (#89).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

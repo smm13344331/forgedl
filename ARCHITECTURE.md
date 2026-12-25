@@ -157,6 +157,9 @@ with aiohttp. The service makes one for its lifetime.
    (`download_parallel`); else in one stream. The service sets it from
    `max_concurrent_chunks_per_file` (4), so its downloads take the chunk path.
 
+Either way, with a database, the download's record is written `downloading` before
+its first request, so `list` and `info` show it running (#89).
+
 `download_parallel` asks for the first byte (`Range: bytes=0-0`, the probe). When the
 answer cannot be used for chunks (a 200 to the range request, a 416 for an empty file,
 a compressed answer, a body of the wrong length), the file downloads in one stream
