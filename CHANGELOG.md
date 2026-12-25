@@ -156,5 +156,13 @@ is made.
   and a start over, the bytes the cut transfer held. One cut part-way with no ETag
   or Last-Modified starts over instead of failing with `Cannot safely resume
   existing file` (#40).
+- The file name a download takes from its URL is always one name in its folder: an
+  encoded slash (`%2F`) in the URL's last part saved the file outside the folder or
+  at the absolute path the URL named (`..%2Fx.bin` as `../x.bin`, `%2Ftmp%2Fx.bin` as
+  `/tmp/x.bin`), with `-o DIR`, without `-o`, and in the browser hand-over when the
+  browser gives no name. Such a name keeps only its last part, control characters are
+  dropped, a leading `~` becomes `_`, and a URL that leaves no name saves as
+  `download.bin`. A request with no destination saves under the URL's name in the
+  service's folder even when a folder there has that name (#84).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

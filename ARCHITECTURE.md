@@ -345,7 +345,8 @@ it recorded (`output_path`). Every download it is given runs at once: no limit a
 to how many (section 14). A destination that names a folder that exists is recorded
 as the URL's file name in that folder, so `-o ~/Downloads` saves in it (#54), and a
 request with no destination as the URL's file name; it was recorded as `.`, the
-service's folder, and failed at once (#53).
+service's folder, and failed at once (#53). That name is never itself read as a
+folder to save in, so its path's parent is always the service's folder (#84).
 
 - `pause` cancels the download's task and records it as paused; `cancel` does the same
   and records it as cancelled, with the error `Cancelled by user`.
@@ -574,9 +575,14 @@ imports no Rich, Typer or prompt_toolkit; what to print is the front end's.
 `cli.py` parses arguments, calls the API and prints. The helpers the CLI, the app and
 the service share (`get_database_path`, `get_next_download_id`, `filename_from_url`,
 `read_url_file`, and `format_time` for the times that `info` and `verify` show) are in
-`utils.py`, so the service imports nothing from `cli.py` and loads no Typer. The CLI
-and the app put a file name, a URL or an error text into Rich
-markup through `markup.escape`, so a `[hd]` in it is kept and a backslash at its end
+`utils.py`, so the service imports nothing from `cli.py` and loads no Typer.
+`filename_from_url` gives one name in a folder: it splits the URL's path before it
+percent-decodes the last part, then keeps only what follows a `/` or `\` in it
+(`safe_filename`, which the browser hand-over's `safe_name` uses too), drops control
+characters, turns a leading `~` into `_` and falls back to `download.bin`, so an
+encoded slash (`%2F`) never names a file outside its folder or at an absolute path
+(#84). The CLI and the app put a file name, a URL or an error text into Rich markup
+through `markup.escape`, so a `[hd]` in it is kept and a backslash at its end
 prints once (#17, #44, #58). The hint after `download` prints with Rich's highlighter
 off: it reads the text from the first `<` to the last `>` as one tag, and bolded
 parts of each `<ID>` (#59).
