@@ -487,6 +487,15 @@ class TestTheService:
     def test_start_service_when_running(self) -> None:
         assert api.start_service(lifecycle=FakeLifecycle()) is False
 
+    @pytest.mark.parametrize("timeout", [0.0, -1.0, float("nan"), float("inf")])
+    def test_a_start_with_no_time_to_start_is_not_made(self, timeout) -> None:
+        """#69: a start given 0 s or less, or nan, failed at once and stopped
+        the service it had started; one given inf could wait for ever."""
+        lifecycle = FakeLifecycle(running=False)
+        with pytest.raises(ValueError, match="a number of seconds, more than 0"):
+            api.start_service(timeout, lifecycle)
+        assert lifecycle.starts == []
+
     def test_stop_service(self) -> None:
         assert api.stop_service(lifecycle=FakeLifecycle(running=False)) is False
         lifecycle = FakeLifecycle()

@@ -38,7 +38,8 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
 - A download in chunks shows its bytes, percentage and speed moving as its chunks
   write, in `--watch`, the app, `list` and `info`, not only when a chunk ends; its
   bytes are the sum of the bytes its chunks have written, and its speed is measured
-  over the last second (#42).
+  over the last second (#42). Paused or failed, `list` and `info` show the bytes its
+  chunk files hold, as the app does (#69).
 - Pause and resume: a resumed download keeps its completed chunks, and an unfinished
   chunk goes on after the bytes it kept, when the server's file is unchanged (ETag or
   Last-Modified); otherwise it starts over (#43).
@@ -76,7 +77,8 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
   them finish for the command's `--timeout` (5 s for `stop`, 10 s for `restart`),
   pauses the rest and exits, and the command waits for it; `resume` goes on with a
   paused one (#39). Meanwhile `service status` says `STOPPING` and how long the wait
-  has left (#69).
+  has left (#69). The command gives the pause up to 30 s, which on a busy machine
+  takes seconds (#69).
 - `pause`, `resume`, `cancel` and `retry` refuse a download in a state that does not
   allow them, and change nothing (#15).
 - `cancel` of a running download leaves it cancelled, with `Cancelled by user`, and

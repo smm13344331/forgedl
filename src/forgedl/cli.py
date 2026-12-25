@@ -1392,6 +1392,15 @@ def _stop_seconds(value: float) -> float:
     return value
 
 
+def _start_seconds(value: float) -> float:
+    """Check a start's ``--timeout``: a number of seconds more than 0. A start
+    given 0 or less, or nan, fails before the service can answer; one given
+    inf would wait for ever."""
+    if not (math.isfinite(value) and value > 0):
+        raise typer.BadParameter(f"{value} is not a number of seconds more than 0.")
+    return value
+
+
 LOG_LEVEL_HELP = (
     "What the service's log file keeps: debug, info (the default), warning "
     f"or error. The log is {logs.SERVICE_LOG_NAME} in the state folder "
@@ -1405,7 +1414,8 @@ def service_start(
         api.START_TIMEOUT,
         "--timeout",
         "-t",
-        help="Seconds to wait for service startup.",
+        callback=_start_seconds,
+        help="Seconds to wait for service startup (more than 0).",
     ),
     log_level: str | None = typer.Option(
         None, "--log-level", help=LOG_LEVEL_HELP, callback=_log_level
@@ -1500,7 +1510,7 @@ def service_restart(
     if api.is_running(lifecycle):
         console.print("[yellow]Stopping existing service...[/]")
         try:
-            api.stop_service(timeout, lifecycle, grace=api.RESTART_STOP_GRACE)
+            api.stop_service(timeout, lifecycle)
         except api.ShutdownFailed as exc:
             console.print("[red]Error:[/] Failed to send shutdown request.")
             raise typer.Exit(code=1) from exc

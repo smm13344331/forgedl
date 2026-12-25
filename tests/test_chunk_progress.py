@@ -32,7 +32,7 @@ from forgedl.service.ipc import IPCServer
 from forgedl.service.lifecycle import ServiceLifecycle
 
 from .test_stream_downloads import _listed, _record
-from .test_telemetry_e2e import Subscriber, _add_download, _of
+from .test_telemetry_e2e import Subscriber, _add_download, _of, _request
 
 # Four chunks of the default 4 MiB, downloaded together (four at a time is
 # the default too).
@@ -310,6 +310,39 @@ async def test_progress_list_and_info_show_the_bytes_the_chunks_wrote(
     assert before_any_end == sorted(before_any_end)
     times = [at for *_, at in updates]
     assert min(b - a for a, b in zip(times, times[1:], strict=False)) >= 0.1
+
+
+async def test_list_and_info_show_a_paused_download_at_its_chunks_bytes(
+    service, server, tmp_path
+):
+    """A download in chunks paused part-way (#69): ``list`` and ``info`` show
+    the bytes its chunks hold, as the stream's snapshot does, though the
+    download's own record holds its bytes only once it completes."""
+    svc, lifecycle = service
+    dl_id = await _add_download(lifecycle, server.url, tmp_path, "held.bin")
+    await server.allow(FIRST_HOLD)
+    await _until(lambda: server.holding_at(FIRST_HOLD), "the hold")
+    await _until_shown(lifecycle, dl_id, CHUNKS * FIRST_HOLD)
+
+    reply = await _request(lifecycle, "p", "PAUSE_DOWNLOAD", {"download_id": dl_id})
+    assert reply["result"]["status"] == "paused"
+    await _until(lambda: dl_id not in svc.download_tasks, "the paused task's end")
+
+    stored = svc.database.get_download(dl_id)
+    assert stored.status is DownloadStatus.PAUSED
+    assert stored.downloaded_bytes == 0
+    held = CHUNKS * FIRST_HOLD
+    assert sum(c.downloaded_bytes for c in stored.chunks) == held
+    [state] = [d for d in svc.stream_snapshot().downloads if d.id == dl_id]
+    assert state.downloaded_bytes == held
+    for shown in (await _listed(lifecycle, dl_id), await _record(lifecycle, dl_id)):
+        assert shown["status"] == "paused"
+        assert shown["downloaded_bytes"] == held
+        assert shown["progress"] == pytest.approx(held / SIZE * 100)
+    progress = await _request(
+        lifecycle, "g", "GET_PROGRESS", {"download_id": dl_id}
+    )
+    assert progress["result"]["progress"]["downloaded_bytes"] == held
 
 
 async def test_the_watch_bar_and_speed_move_before_a_chunk_ends(
