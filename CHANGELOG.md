@@ -333,5 +333,10 @@ is made.
   transfers stop, `list` shows them `paused`, its summary counts them under Paused,
   and `resume --all` resumes them. It skipped each running download as
   `already paused or not active` and paused none (#45).
+- The interactive app prints text in square brackets as written: its `list` shows
+  each status in its brackets, as `[downloading ]`, where it showed an empty gap,
+  and a file name, URL, path, error text or typed argument keeps its `[..]` parts,
+  as `[hd] clip.mp4` in a download's row. A download's row shows a file name that
+  ends in a backslash as written, where it showed `back\` as `back[/]` (#48).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

@@ -19,7 +19,7 @@ from forgedl.interactive.app import (
     InteractiveDashboard,
     _FeedbackLogHandler,
 )
-from forgedl.interactive.app_state import AppState
+from forgedl.interactive.app_state import AppSnapshot, AppState, DownloadView
 from forgedl.interactive.command_interface import COMMANDS, ParsedCommand
 
 # A download saved as ``back\`` that failed before its size came.
@@ -35,10 +35,14 @@ RECORD = {
 
 
 class Producer:
-    """Stands in for the app's producer: its API answers from ``record``."""
+    """Stands in for the app's producer: its API answers from ``record``, and
+    with what ``answers`` holds for a method, if any (``ok``, the result and the
+    error, as the socket gives them)."""
 
-    def __init__(self, record: dict) -> None:
+    def __init__(self, record: dict, answers: dict | None = None) -> None:
         async def send(method: str, params: dict):
+            if answers and method in answers:
+                return answers[method]
             if method == "LIST_DOWNLOADS":
                 return True, {"downloads": [record]}, None
             if method == "GET_DOWNLOAD":
@@ -61,9 +65,11 @@ class Producer:
 def run():
     """Run commands in the app; return the lines its output area shows."""
 
-    async def run(*commands: str, record: dict = RECORD) -> list[str]:
+    async def run(
+        *commands: str, record: dict = RECORD, answers: dict | None = None
+    ) -> list[str]:
         dashboard = InteractiveDashboard(app_state=AppState())
-        executor = CommandExecutor(Producer(record))
+        executor = CommandExecutor(Producer(record, answers))
         for text in commands:
             command, *args = text.split()
             parsed = ParsedCommand(raw=text, command=command, args=args)
@@ -281,3 +287,138 @@ class TestTheTotalInList:
 
         row = next(line for line in shown if line.startswith("  #1:"))
         assert row.endswith(" 5/10 bytes")
+
+
+class TestBracketedText:
+    """Text in square brackets prints as written: ``list`` showed no status, as
+    Rich read ``[downloading ]`` as a tag, and a file name, an error text or a
+    typed argument lost its ``[..]`` parts (#48)."""
+
+    NAME = "[hd] clip.mp4"
+    DOWNLOADING = {
+        **RECORD,
+        "output_path": f"/downloads/{NAME}",
+        "status": "downloading",
+        "error": None,
+    }
+
+    @staticmethod
+    def screen(dashboard: InteractiveDashboard) -> list[str]:
+        return dashboard._render(dashboard.state.snapshot).plain.splitlines()
+
+    @staticmethod
+    def with_download(output_path: str) -> InteractiveDashboard:
+        state = AppState()
+        view = DownloadView(
+            id=1,
+            url="http://127.0.0.1:9/clip.mp4",
+            output_path=output_path,
+            status="downloading",
+            downloaded_bytes=50,
+            total_bytes=100,
+            error=None,
+            progress=50.0,
+            speed_bytes_per_sec=0.0,
+        )
+        state.publish(AppSnapshot(downloads=(view,)))
+        return InteractiveDashboard(app_state=state)
+
+    def test_a_download_row(self) -> None:
+        dashboard = self.with_download(f"/downloads/{self.NAME}")
+
+        row = next(line for line in self.screen(dashboard) if line.startswith("  #1"))
+
+        assert row.startswith(f"  #1    {self.NAME} downloading ")
+        assert "50.0%" in row
+
+    def test_a_download_row_ending_in_a_backslash(self) -> None:
+        """The closing tag after the name stays a tag."""
+        dashboard = self.with_download("/downloads/back\\")
+
+        row = next(line for line in self.screen(dashboard) if line.startswith("  #1"))
+
+        assert row.startswith("  #1    back\\ downloading ")
+        assert "[/]" not in row
+
+    async def test_a_list_line(self, run) -> None:
+        shown = await run("list", record=self.DOWNLOADING)
+
+        assert shown[1:] == [
+            f"  #1: {self.NAME:<30} [downloading ] 0/Unknown bytes"
+        ]
+
+    @pytest.mark.parametrize("status", ["pending", "paused", "completed", "failed"])
+    async def test_each_status_in_list(self, run, status: str) -> None:
+        shown = await run("list", record={**RECORD, "status": status})
+
+        assert f" [{status:<12}] " in shown[1]
+
+    async def test_an_error_line(self, run) -> None:
+        record = {**RECORD, "error": "HTTP 403 [x] from the server"}
+
+        shown = await run("info 1", record=record)
+
+        assert "  Error: HTTP 403 [x] from the server" in shown
+
+    async def test_a_refusal(self, run) -> None:
+        refusal = {"error": {"code": 400, "message": "Cannot pause [x]"}}
+
+        shown = await run("pause 1", answers={"PAUSE_DOWNLOAD": (True, refusal, None)})
+
+        assert shown == ["Error pause download #1: Cannot pause [x]"]
+
+    @pytest.mark.parametrize("command", ["list", "info 1", "pause 1", "flush"])
+    async def test_a_request_that_failed(self, run, command: str) -> None:
+        failure = (False, None, "connection [x] reset")
+        answers = dict.fromkeys(
+            ["LIST_DOWNLOADS", "GET_DOWNLOAD", "PAUSE_DOWNLOAD"], failure
+        )
+
+        shown = await run(command, answers=answers)
+
+        assert len(shown) == 1
+        assert shown[0].startswith("Error")
+        assert shown[0].endswith(": connection [x] reset")
+
+    async def test_a_url_file_that_cannot_be_read(self, run, tmp_path: Path) -> None:
+        missing = tmp_path / "[x]-urls.txt"
+
+        shown = await run(f"download -i {missing}")
+
+        assert len(shown) == 1
+        assert shown[0].startswith("Error reading URL file: ")
+        assert str(missing) in shown[0]
+
+    async def test_an_invalid_id(self, run) -> None:
+        assert await run("pause [x]") == ["Invalid download ID '[x]'"]
+
+    async def test_a_note_ending_in_a_backslash(self, run) -> None:
+        """The note is yellow to its end, then its closing tag."""
+        added = {"download_id": 2, "status": "pending", "note": "saved as [hd] b\\"}
+
+        shown = await run(
+            "download http://127.0.0.1:9/b",
+            answers={"ADD_DOWNLOAD": (True, added, None)},
+        )
+
+        assert shown == ["Added 1 download(s).", "saved as [hd] b\\"]
+
+    def test_a_typed_unknown_command(self) -> None:
+        dashboard = InteractiveDashboard(app_state=AppState())
+        dashboard.command.set_text("[x] clip")
+
+        dashboard._on_enter(None)
+
+        assert self.screen(dashboard)[-1] == (
+            "Unknown command: '[x] clip' (type 'help' for commands)"
+        )
+
+    def test_the_reason_the_service_is_disconnected(self) -> None:
+        dashboard = InteractiveDashboard(app_state=AppState())
+        dashboard.state.set_connection(
+            service_connected=False, last_error="[Errno 111] [x] refused"
+        )
+
+        assert "Service: DISCONNECTED ([Errno 111] [x] refused)" in self.screen(
+            dashboard
+        )

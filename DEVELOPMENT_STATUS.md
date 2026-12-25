@@ -143,6 +143,9 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
   the URLs' file names (#53), in the folder the app runs in (#37).
 - A file name or an error text that ends in a backslash prints with one, as in the
   CLI (#58).
+- A file name, URL, path, status, error text or typed argument prints as written: a
+  `[hd]` in it is kept, and its `list` shows each status in its brackets, as
+  `[downloading ]` (#48).
 - Its `list` gives a total it does not know as `Unknown` (#58).
 - Its `clear` empties the output area, as Ctrl+L does (#66).
 - Its `exit`, `quit` and `q`, in any case, leave it (#80).
@@ -214,7 +217,6 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
 
 | Issue | What is broken |
 |-------|----------------|
-| #48 | The interactive app drops text in square brackets: its `list` shows no status, and a file name or error text loses its `[..]` parts. |
 | #50 | `flush` and the `--all` commands never ask for confirmation; `flush --all` leaves running downloads without their records. |
 
 ### Found while these docs were brought up to the code
