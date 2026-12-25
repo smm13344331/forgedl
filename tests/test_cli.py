@@ -901,6 +901,9 @@ class TestServiceStop:
             def is_service_running(self):
                 return self._running
 
+            def is_service_alive(self):
+                return self._running
+
             def send_shutdown(self, timeout=5.0):
                 self._running = False
                 return True
@@ -947,6 +950,9 @@ class TestServiceStop:
             timeouts: list[float] = []
 
             def is_service_running(self):
+                return self._running
+
+            def is_service_alive(self):
                 return self._running
 
             def send_shutdown(self, timeout=5.0):
@@ -1021,6 +1027,9 @@ class TestServiceRestart:
             _running = True
 
             def is_service_running(self):
+                return self._running
+
+            def is_service_alive(self):
                 return self._running
 
             def send_shutdown(self, timeout=5.0):
