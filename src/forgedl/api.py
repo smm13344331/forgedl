@@ -27,6 +27,7 @@ module imports no Rich, Typer or prompt_toolkit.
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, fields
@@ -433,9 +434,15 @@ def stop_service(
     to go, so it never gives up while the service still waits. Returns False
     when it was not running.
 
+    :raises ValueError: when ``timeout`` is not a number of seconds, 0 or more,
+        which the service would refuse.
     :raises ShutdownFailed: when the service did not accept the shutdown.
     :raises StopTimeout: when it was still running at the end.
     """
+    if not (math.isfinite(timeout) and timeout >= 0):
+        raise ValueError(
+            f"timeout must be a number of seconds, 0 or more, not {timeout}"
+        )
     if lifecycle is None:
         lifecycle = get_lifecycle()
     if not lifecycle.is_service_running():

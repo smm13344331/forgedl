@@ -145,5 +145,8 @@ is made.
   the start waits at least 10 s, as `service start`, whatever the restart's
   `--timeout`. It stopped the service, then gave the start 0 s, which always fails,
   so it exited 1 with no service running (#69).
+- `service stop` and `service restart` refuse `--timeout inf` with exit 2 and say
+  why, as they refuse `nan`. It passed their check, the service refused it, and the
+  command printed only `Error: Failed to send shutdown request.` (#69).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

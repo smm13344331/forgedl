@@ -351,7 +351,8 @@ forgedl service stop [OPTIONS]
 Ask the service to stop, and wait for it to go.
 
 - `-t`, `--timeout FLOAT`: how many seconds the service lets its running downloads
-  finish (default 5, 0 or more). It then pauses the rest and exits. The command waits
+  finish (default 5, 0 or more; `inf` and `nan` are refused with exit code 2, as a
+  negative number is). It then pauses the rest and exits. The command waits
   that long and 2 seconds more for the service to go. A stop sent while another one
   waits can shorten the service's wait, never lengthen it: `forgedl service stop -t
   0` stops a service that a `service stop -t 30` still waits on at once.

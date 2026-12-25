@@ -315,6 +315,17 @@ def test_stop_timeout_bounds_the_services_wait(slow_server, service, tmp_path):
     assert api.ServiceAPI().info(download_id).status == "paused"
 
 
+def test_a_stop_with_an_infinite_timeout_is_refused_and_says_why(service):
+    """#69: as nan, before any request, so the service runs on untouched."""
+    pid = service.health().pid
+
+    stopped = _run("service", "stop", "--timeout", "inf")
+
+    assert stopped.exit_code == 2, stopped.output
+    assert "inf is not a number of seconds" in stopped.output
+    assert service.health().pid == pid
+
+
 def test_a_shorter_stop_sent_while_a_stop_waits_stops_the_service_now(
     slow_server, service, tmp_path
 ):

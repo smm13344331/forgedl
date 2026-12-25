@@ -862,6 +862,25 @@ class TestServiceStop:
 
         assert result.exit_code == 2, result.output
 
+    @pytest.mark.parametrize("command", ["stop", "restart"])
+    @pytest.mark.parametrize("value", ["inf", "-inf", "nan", "1e999"])
+    def test_a_timeout_that_is_not_a_number_of_seconds_is_refused(
+        self, monkeypatch: pytest.MonkeyPatch, command: str, value: str
+    ) -> None:
+        """#69: the service refuses a timeout that is not finite, so the CLI
+        does first, before it sends anything, and says why."""
+        sent: list = []
+        monkeypatch.setattr(api, "is_running", lambda lifecycle=None: True)
+        monkeypatch.setattr(api, "stop_service", lambda *a, **k: sent.append(a))
+
+        result = CliRunner().invoke(
+            cli.app, ["service", command, "--timeout", value]
+        )
+
+        assert result.exit_code == 2, result.output
+        assert "Invalid value for '--timeout'" in result.output
+        assert sent == []
+
 
 class TestServiceRestart:
     """Tests for forgedl service restart command."""

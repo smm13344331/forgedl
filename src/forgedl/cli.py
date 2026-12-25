@@ -5,6 +5,7 @@ and print what it returns.
 """
 
 import logging
+import math
 from pathlib import Path
 from typing import NoReturn
 
@@ -1326,6 +1327,14 @@ def _log_level(value: str | None) -> str | None:
     return value.strip().lower()
 
 
+def _stop_seconds(value: float) -> float:
+    """Check a stop's ``--timeout``: its ``min`` refuses one below 0 and nan;
+    the service refuses inf too, so it is refused here, before any request."""
+    if not math.isfinite(value):
+        raise typer.BadParameter(f"{value} is not a number of seconds.")
+    return value
+
+
 LOG_LEVEL_HELP = (
     "What the service's log file keeps: debug, info (the default), warning "
     f"or error. The log is {logs.SERVICE_LOG_NAME} in the state folder "
@@ -1369,6 +1378,7 @@ def service_stop(
         "--timeout",
         "-t",
         min=0.0,
+        callback=_stop_seconds,
         help=(
             "Seconds to wait for graceful shutdown: the service lets running "
             "downloads finish that long, then pauses the rest."
@@ -1409,6 +1419,7 @@ def service_restart(
         "--timeout",
         "-t",
         min=0.0,
+        callback=_stop_seconds,
         help=(
             "Seconds the stop lets running downloads finish (as service stop's "
             "--timeout); the new service's start then waits that long, and at "
