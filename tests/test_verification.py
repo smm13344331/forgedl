@@ -545,6 +545,37 @@ def test_repeated_verification_requests(svc):
     assert reloaded.verified_at == first_verified_at
 
 
+def test_a_repeat_pass_seconds_later_changes_nothing(svc, monkeypatch):
+    """#69: verify 1, wait 2 s, verify 1, info 1: the second pass moved info's
+    Updated and Verified at, though it found the file as the first did. The
+    pass set its own time before it was compared with the record, so a repeat
+    changed nothing only within the same second. Neither moves now, for
+    verify --all either, and nothing is written."""
+    clock = [1_767_000_000.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    _make_download(svc, "repeat.bin", b"the same file", status=DownloadStatus.COMPLETED)
+    first = svc.verify_download({"download_id": 1})
+    recorded = svc.database.get_download(1)
+    writes = []
+    svc.database.update_download = writes.append
+
+    clock[0] += 2
+    second = svc.verify_download({"download_id": 1})
+    clock[0] += 2
+    bulk = svc.bulk_verify_downloads({})
+    shown = svc.get_download({"download_id": 1})["download"]
+
+    assert first["verified"] and second["verified"]
+    assert bulk["summary"]["verified"] == 1
+    assert second["verified_at"] == first["verified_at"] == 1_767_000_000
+    assert (shown["verified_at"], shown["updated_at"]) == (
+        recorded.verified_at,
+        recorded.updated_at,
+    )
+    assert recorded.updated_at == 1_767_000_000
+    assert writes == []
+
+
 def _set_updated_at(svc, when: int) -> None:
     record = svc.database.get_download(1)
     record.updated_at = when

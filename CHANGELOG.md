@@ -303,6 +303,10 @@ is made.
   only for the downloads running when it began, so the service exited under it with
   `Task was destroyed but it is pending!` in its log, and its record stayed
   downloading until the next start paused it (#69).
+- A repeat `verify` or `verify --all` that finds the file as its last pass recorded
+  it changes nothing: `info`'s Verified at and Updated stay that pass's. A second or
+  more after that pass it moved both, since the verify set its own time before it
+  compared the record (#69).
 - In the interactive app, `download URL`, a pasted URL and each URL of
   `download -i FILE`, without `-o`, save under the URL's file name, as `forgedl
   download URL` does: each failed at once with `File already exists and cannot be

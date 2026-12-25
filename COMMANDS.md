@@ -309,7 +309,9 @@ check:
    that one; without, it must be the one its last passing verify recorded, if any.
 
 A file that passes makes the download verified, with its SHA-256, its size and the
-time; `info` and `list` show them. One that fails makes the download failed, with the
+time; `info` and `list` show them. A pass that finds the file as the last pass
+recorded it changes nothing: `info`'s Verified at and Updated stay that pass's.
+One that fails makes the download failed, with the
 reason in its verification error, prints the file's size and SHA-256 when it could
 read them, and exits 1. That failure replaces an earlier pass: `list` shows `✗` and
 `info` `Status: FAILED` with the reason (see [`list`](#forgedl-list) and

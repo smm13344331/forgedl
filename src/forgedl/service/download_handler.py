@@ -1382,26 +1382,33 @@ class DownloadService:
         timestamp is bumped only when a verification value actually changes
         (``info``'s Updated, #69), so repeated verifications of an
         already-verified file are idempotent reads rather than redundant writes.
+
+        A pass that finds the file as the last pass recorded it changes
+        nothing: ``download`` takes that pass's ``verified_at`` back, and the
+        record, its Verified at and Updated, is not written. Its own time,
+        set before this compares, is no change: counted as one, it moved both
+        a second or more after the last pass (#69).
         """
         if not self.database:
             return
 
         current = self.database.get_download(download.id)
-        changed = current is None or _verification_values(
+        same = current is not None and _verification_values(
             current
-        ) != _verification_values(download)
+        ) == _verification_values(download)
 
-        # Avoid redundant writes when re-verifying an already verified file:
-        # only when no verification value changed, so a pass in the same second
-        # as an earlier one still replaces a failure recorded between them.
+        # Only when no other verification value changed, so a pass in the same
+        # second as an earlier one still replaces a failure recorded between
+        # them.
         if (
-            not changed
+            same
             and download.status == DownloadStatus.VERIFIED
-            and download.verified_at is not None
+            and current.verified_at is not None
         ):
+            download.verified_at = current.verified_at
             return
 
-        if changed:
+        if not same or download.verified_at != current.verified_at:
             download.updated_at = int(time.time())
         self._with_shared_lock(lambda: self.database.update_download(download))
         event_type = _STATUS_EVENTS.get(download.status)
@@ -1975,10 +1982,10 @@ def _clear_verification(download: Download) -> None:
 
 
 def _verification_values(download: Download) -> tuple:
-    """The values a verification writes into a download's record."""
+    """The values a verification writes into a download's record, the time of
+    its pass (``verified_at``) aside."""
     return (
         download.status,
-        download.verified_at,
         download.sha256,
         download.expected_sha256,
         download.actual_size,

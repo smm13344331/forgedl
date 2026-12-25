@@ -452,7 +452,10 @@ Either is published (`verified` or `error`). A failure writes no size or SHA-256
 the file into the record: `actual_size` and `sha256` stay the last pass's, the
 reference of the next verify, and `downloaded_bytes` never exceeds `total_bytes`
 (#35). A verify that passes is written unless it changes no verification value, and
-a verify that changes one sets the record's `updated_at` (#69). The CLI exits 1 on
+a verify that changes one sets the record's `updated_at` (#69). The pass's own time
+is no such change: a repeat pass that finds the file as the last pass recorded it
+keeps that pass's `verified_at` and `updated_at`, and writes nothing
+(`_persist_verification`, #69). The CLI exits 1 on
 any failed verification. A retry, which downloads the file again,
 clears `verification_error`, `verified_at`, `sha256` and `actual_size`
 (`_clear_verification`), so the new file shows as not verified and is not compared
