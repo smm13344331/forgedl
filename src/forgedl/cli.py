@@ -1044,7 +1044,10 @@ def verify(
         None,
         "--expected-sha256",
         "-e",
-        help="Expected SHA-256 checksum for verification (optional).",
+        help=(
+            "The SHA-256 the file must have, 64 hexadecimal characters; "
+            "the download keeps it for later verifies."
+        ),
     ),
     yes: bool = typer.Option(
         False,
@@ -1060,8 +1063,10 @@ def verify(
     - File size verification
     - SHA-256 hash calculation and comparison
 
-    Use --expected-sha256 to provide an expected checksum for comparison;
-    without one, the file is compared with the SHA-256 of its last passing
+    Use --expected-sha256 to give the SHA-256 the file must have. The download
+    keeps it, even when that verify fails: a later verify without one compares
+    the file with it, until another is given. With none given to this or an
+    earlier verify, the file is compared with the SHA-256 of its last passing
     verify.
 
     Use --all to verify all eligible downloads.

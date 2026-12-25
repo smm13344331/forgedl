@@ -363,8 +363,10 @@ destination file at once, on the service's loop:
    `actual_size` its last passing verify recorded: another fails with
    `size_mismatch` in the answer (#35, #36);
 4. when an expected SHA-256 is given (and recorded), that it matches
-   (`checksum_mismatch`); when none is, that it is the `sha256` its last passing
-   verify recorded, if any (`sha256_changed`, with that one as `stored_sha256`) (#36).
+   (`checksum_mismatch`); the record keeps it, even when the check fails, so a later
+   request with none checks against it until another is given (#59); when the
+   record holds none, that it is the `sha256` its last passing verify recorded, if
+   any (`sha256_changed`, with that one as `stored_sha256`) (#36).
 
 Steps 3 and 4 are one function, `_integrity_failure`, that both verify requests use.
 A file that passes makes the download verified, with its size, SHA-256 and time; one

@@ -259,7 +259,8 @@ verify compares with the ones the last passing verify recorded. The reasons:
   one, verify it with its `--expected-sha256`.
 
 - `-e`, `--expected-sha256 TEXT`: the SHA-256 the file must have, 64 hexadecimal
-  characters. Another value is refused.
+  characters. Another value is refused. The download keeps it, even when the verify
+  fails, and a later verify without one compares with it until another is given.
 - `-a`, `--all`: verify every download that is completed, verified, failed or
   cancelled, with the same checks. A download that passes is made verified, and one
   that fails a size or SHA-256 check is made failed with the reason, as above. It

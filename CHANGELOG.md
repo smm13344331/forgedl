@@ -117,6 +117,10 @@ is made.
   cyan: Rich's highlighter read the text from the first `<` to the last `>` as one
   tag, so `forgedl pause <ID>` showed `<ID` in bold and `forgedl cancel <ID>` only
   its `>` (#59).
+- `verify --help` says that the download keeps an `--expected-sha256`, even one
+  whose verify failed, and that a later verify without one compares the file with
+  it; it said such a verify compares with the SHA-256 of the last passing verify, so
+  a mistyped one that kept failing an unchanged file looked like a bug (#59).
 - `cancel` of a running download leaves it cancelled, with `Cancelled by user`, and
   `retry` starts it again; its task ended by writing it paused, over the cancel, and
   `retry` then refused it (#38).
