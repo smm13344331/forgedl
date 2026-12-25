@@ -107,9 +107,11 @@ background. If the service closes the connection, the watch stops and says so. T
 watch reads the service's event stream, the same one the interactive app reads: a
 download's bar follows its progress, sent up to 10 times a second (the
 `progress_interval_ms` setting, 100 to 200 ms, in `config.toml`), and it ends when the
-download completes, fails, is cancelled or is removed. A download in one stream (a
-server without byte ranges, a compressed or a chunked answer) moves the bar as it
-arrives too, with no total until it completes when the server gave no size; a
+download completes, fails, is cancelled or is removed. A download in chunks moves the
+bar as its chunks write, not only when one ends, and its speed is the one the service
+measures over the last second, shown from the first bytes (#42). A download in one
+stream (a server without byte ranges, a compressed or a chunked answer) moves the bar
+as it arrives too, with no total until it completes when the server gave no size; a
 completed download's bar ends on its file's size. A download that fails, or whose
 record is removed, ends as `ID 1: FAILED:` and the reason, in red. One cancelled, from
 this terminal or another (`forgedl cancel 1`), ends as `ID 1: CANCELLED`, in grey, as a
@@ -129,8 +131,9 @@ last verify failed, `✓` verified, `?` completed but not verified, `-` otherwis
 bytes downloaded, the total, and the destination. With no records it prints
 `No downloads found.`
 
-A running download shows the bytes it has so far, as the watch does; a completed one
-shows its file's size as both its bytes downloaded and its total.
+A running download shows the bytes it has so far, as the watch does (one in chunks,
+the bytes its chunks have written); a completed one shows its file's size as both its
+bytes downloaded and its total.
 
 ### `forgedl info`
 
