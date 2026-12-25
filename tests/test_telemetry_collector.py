@@ -168,14 +168,45 @@ def test_a_burst_read_in_several_reports_keeps_the_wait_before_it(
     clock: Clock,
 ) -> None:
     """A burst that arrives as reports over 0.3 s still counts the 2 s wait
-    before it: its speed is kept until twice that wait after its last report,
-    not dropped a second after it."""
+    between bursts before it: its speed is kept until twice that wait after
+    its last report, not dropped a second after it."""
     collector = TelemetryCollector()
-    report(collector, clock, 0.0, 0)
-    report(collector, clock, 0.1, 16384)
+    report(collector, clock, 0.1, 16384)  # the first burst, in one report
     for n in range(4):
         report(collector, clock, 2.1 + n * 0.1, 16384 + (n + 1) * 4096)
     clock.now = 100.0 + 2.4 + 1.5
     assert collector.get(1).speed_bytes_per_sec > 0
     clock.now = 100.0 + 2.4 + 2 * 2.0 + 0.01
+    assert collector.get(1).speed_bytes_per_sec == 0.0
+
+
+def _stream(collector, clock, start: float, done: int, size: int, rate: float) -> float:
+    """Report ``size`` bytes more than ``done`` arriving at ``rate`` bytes a
+    second from ``start``, 64 KiB a report, as a stream is read; return the
+    time of the last report."""
+    at = start
+    for _ in range(size // 65536):
+        at += 65536 / rate
+        done += 65536
+        report(collector, clock, at, done)
+    return at
+
+
+def test_a_stream_that_stalls_again_after_a_stall_has_no_speed_a_second_on(
+    clock: Clock,
+) -> None:
+    """#103: 1 MiB, a hold of 6 s, 256 KiB in 0.1 s, then a hold of 15 s:
+    ``download --watch`` showed 46.7 kB/s for 12 s of the second hold, as the
+    first hold counted as a wait between bursts. The stream stalled, so a
+    second after its last bytes it has no speed, as after the first."""
+    collector = TelemetryCollector()
+    report(collector, clock, 0.0, 0)
+    held = _stream(collector, clock, 0.0, 0, 1024 * 1024, 3.2 * 1024 * 1024)
+    clock.now = 100.0 + held + SPEED_WINDOW
+    assert collector.get(1).speed_bytes_per_sec == 0.0  # the first hold
+
+    last = _stream(collector, clock, held + 6.0, 1024 * 1024, 256 * 1024, 2.56e6)
+    clock.now = 100.0 + last + SPEED_WINDOW - 0.01
+    assert collector.get(1).speed_bytes_per_sec > 0
+    clock.now = 100.0 + last + SPEED_WINDOW
     assert collector.get(1).speed_bytes_per_sec == 0.0

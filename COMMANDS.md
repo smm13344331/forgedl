@@ -127,7 +127,9 @@ measures over the last second, shown from the first bytes (#42). A download whos
 bytes stop, as when its server holds the connection and sends nothing, shows
 `0 bytes/s` about a second after its last bytes (#90); one whose bytes come in
 bursts seconds apart keeps their speed between them, until twice the longest wait
-between them has passed with none. A download in one
+between them has passed with none. A stall is no such wait: bytes that stop again
+within a second of a stall's end show `0 bytes/s` a second after them (#103). A
+download in one
 stream (a server without byte ranges, a compressed or a chunked answer) moves the bar
 as it arrives too, with no total until it completes when the server gave no size; a
 completed download's bar ends on its file's size at 100%, a file of 0 bytes at

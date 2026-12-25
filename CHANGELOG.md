@@ -431,5 +431,11 @@ is made.
   safely resumed` over its own file, as its record said 0 bytes; `retry` then refused
   it until the file was deleted, and `verify` said it `failed before writing a file of
   its own`. At its start the service gives such a download its file's size (#103).
+- `download --watch` shows a stream that stalls again soon after a stall at
+  `0 bytes/s` a second after its last bytes: sending 1 MiB, holding 6 s, sending
+  256 KiB in 0.1 s and holding 15 s showed 46.7 kB/s for 12 s of the second hold,
+  since the first hold counted as a wait between bursts, whose speed is kept for
+  twice that wait (#90). A stall, after which a download that had a speed lost it,
+  is no such wait (#103).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

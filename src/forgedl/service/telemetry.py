@@ -36,6 +36,10 @@ SPEED_WINDOW = 1.0
 # One whose bytes come in bursts further apart than SPEED_WINDOW (a server that
 # sends 16 KiB every 2 s) keeps its speed for this many times the longest wait
 # between the reports its speed spans, so it has a speed between two bursts.
+# A stall is not such a wait: a download that had a speed, measured over two
+# reports or more, and lost it after reporting nothing for its stall time
+# (TelemetryCollector._stall_after) has stalled, and its next bytes, as 256 KiB
+# after a stall of 6 s, are not a burst whose speed is kept for twice that.
 SPEED_STALL_FACTOR = 2.0
 # The shortest time a speed is measured over: the bytes of a download's first
 # reports, a few milliseconds apart, count as gained over this long, so its
@@ -98,6 +102,9 @@ class TelemetryCollector:
         # download_id -> the (time, bytes) of its reports its speed is measured
         # over, oldest first
         self._samples: dict[int, deque[tuple[float, int]]] = {}
+        # download_id -> when its last stall ended: the waits up to then are
+        # not waits between bursts (_stall_after)
+        self._stall_ends: dict[int, float] = {}
         self._lock = threading.Lock()
 
     def update_chunk(
@@ -251,6 +258,7 @@ class TelemetryCollector:
             if status != "downloading":
                 download.speed_bytes_per_sec = 0.0
                 self._samples.pop(download_id, None)
+                self._stall_ends.pop(download_id, None)
 
     def complete_download(self, download_id: int) -> None:
         """Mark a download as complete."""
@@ -272,6 +280,7 @@ class TelemetryCollector:
         with self._lock:
             self._downloads.pop(download_id, None)
             self._samples.pop(download_id, None)
+            self._stall_ends.pop(download_id, None)
             # Also remove associated chunks
             keys_to_remove = [k for k in self._chunks.keys() if k[0] == download_id]
             for k in keys_to_remove:
@@ -282,10 +291,13 @@ class TelemetryCollector:
         the bytes gained since its oldest report in the window, over the time
         since (at least :data:`SPEED_MIN_SPAN`). Its first report has none.
         Bytes that fall (a chunk that starts its file over) start the
-        measurement again from them. Call it holding the lock."""
+        measurement again from them. A report after a stall
+        (:meth:`_stalled`) ends the stall. Call it holding the lock."""
         samples = self._samples.setdefault(download_id, deque())
         if samples and downloaded_bytes < samples[-1][1]:
             samples.clear()
+        elif self._stalled(download_id, now):
+            self._stall_ends[download_id] = now
         if not samples or now - samples[-1][0] >= SPEED_SAMPLE_GAP:
             samples.append((now, downloaded_bytes))
         # The oldest report kept is the last one at or before the window's
@@ -297,13 +309,35 @@ class TelemetryCollector:
             return 0.0
         return (downloaded_bytes - base) / max(now - since, SPEED_MIN_SPAN)
 
+    def _stalled(self, download_id: int, now: float) -> bool:
+        """Whether the download, reporting at ``now``, had stalled: it had a
+        speed, measured over two reports or more, and has reported nothing
+        since for its stall time (:meth:`_stall_after`), so it lost that speed.
+        A wait after a single report, as after the first burst of a server
+        that sends 16 KiB every 2 s, is a wait between bursts. Call it holding
+        the lock."""
+        last = self._downloads.get(download_id)
+        return (
+            last is not None
+            and len(self._samples.get(download_id, ())) > 1
+            and now - last.timestamp >= self._stall_after(download_id)
+        )
+
     def _stall_after(self, download_id: int) -> float:
         """How long the download may report nothing before it has no speed:
         :data:`SPEED_WINDOW`, or :data:`SPEED_STALL_FACTOR` times the longest
         wait between the reports its speed spans when that is longer, as for
-        bytes that come in bursts seconds apart. Call it holding the lock."""
+        bytes that come in bursts seconds apart. A stall, and any wait before
+        it, is no such wait (#103): a stream that stalls again within a second
+        of a stall ending has no speed a second after its last bytes. Call it
+        holding the lock."""
         samples = self._samples.get(download_id, ())
-        waits = (later[0] - earlier[0] for earlier, later in pairwise(samples))
+        stall_end = self._stall_ends.get(download_id, float("-inf"))
+        waits = (
+            later[0] - earlier[0]
+            for earlier, later in pairwise(samples)
+            if later[0] > stall_end
+        )
         return max(SPEED_WINDOW, SPEED_STALL_FACTOR * max(waits, default=0.0))
 
     def _calculate_chunk_progress(
