@@ -226,8 +226,8 @@ forgedl pause [OPTIONS] [DOWNLOAD_ID]
 Pause a download that is pending or downloading. Its chunk files are kept, and
 `resume` goes on from them.
 
-- `-a`, `--all`: pause every download that is downloading. It leaves a pending one to
-  start. Today it skips every running download and pauses none (#45).
+- `-a`, `--all`: pause every download that is downloading, as `pause` pauses one: its
+  transfer stops and it is counted under Paused. It leaves a pending one to start.
 - `-y`, `--yes`: leave out the notice of `--all`.
 
 ### `forgedl resume`
