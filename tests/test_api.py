@@ -132,6 +132,27 @@ class TestRequests:
             )
         ]
 
+    def test_add_from_a_deleted_folder_says_the_folder_is_gone(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#90: a relative path from a folder deleted under the process names
+        nothing: ``os.getcwd`` fails, and the ``FileNotFoundError`` reached the
+        caller as it was. It is a :class:`~forgedl.api.FolderGone` that says
+        so, a :class:`~forgedl.api.ServiceError`, and nothing is sent; an
+        absolute path still goes."""
+        gone = tmp_path / "x"
+        gone.mkdir()
+        monkeypatch.chdir(gone)
+        gone.rmdir()
+        wire = Wire(ADD_DOWNLOAD=ok({"download_id": 7}))
+        for relative in (Path("."), Path("a.bin"), Path("~tmp.bin")):
+            with pytest.raises(api.FolderGone, match="^The current folder no longer exists"):
+                api.ServiceAPI(wire).add("https://example.com/a.bin", relative)
+        assert issubclass(api.FolderGone, api.ServiceError)
+        assert wire.sent == []
+        added = api.ServiceAPI(wire).add("https://example.com/a.bin", tmp_path / "a.bin")
+        assert added.output_path == tmp_path / "a.bin"
+
     def test_add_names_an_absolute_path_as_given(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -739,6 +760,31 @@ class TestTheAppUsesTheAPI:
             str(tmp_path),
             str(tmp_path),
         ]
+
+    async def test_download_from_a_deleted_folder_says_the_folder_is_gone(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#90: the app run from a folder deleted under it showed
+        ``Executor error: [Errno 2] No such file or directory`` for a download
+        without -o or with a relative one; it says the folder is gone, sends
+        nothing, and an absolute -o still goes."""
+        gone = tmp_path / "x"
+        gone.mkdir()
+        monkeypatch.chdir(gone)
+        gone.rmdir()
+        wire = AsyncWire(ADD_DOWNLOAD=ok({"download_id": 2}))
+        for text in (
+            "download https://example.com/b.bin",
+            "download https://example.com/b.bin -o rel.bin",
+        ):
+            shown = (await self._run(wire, text)).plain  # the markup the app prints
+            assert shown.splitlines() == [
+                "[green]Added 0 download(s).[/]",
+                f"[red]Error:[/] {api.FOLDER_GONE}",
+            ]
+        assert wire.sent == []
+        shown = await self._run(wire, f"download https://example.com/b.bin -o {tmp_path}/b")
+        assert "Added 1 download(s)." in shown.plain
 
     async def test_errors(self) -> None:
         wire = AsyncWire(

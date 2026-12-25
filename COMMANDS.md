@@ -88,6 +88,11 @@ forgedl download https://example.com/file.zip --watch
   Any other path that starts with `~` is a name like any other, as in the shell:
   `-o ~tmp.bin` saves `~tmp.bin` in the command's folder, unless a user is named
   `tmp.bin`. The service gets the absolute path, and `list` and `info` show it (#37).
+- Run from a folder that was deleted under the shell, without `--output` or with a
+  relative one, the command adds nothing and exits 1 with one line,
+  `Error: The current folder no longer exists: run from a folder that exists, or give
+  -o an absolute path.`, before it starts the service; an absolute `--output` still
+  works (#90).
 - The command prints one line per URL: `Submitted ID 3: URL → PATH`, with the absolute
   path, or `Failed` with the reason. If any URL failed, it exits 1, and `--watch` does
   not start.

@@ -703,6 +703,10 @@ folder of its own (section 6.3). `download` without `--output`, in the CLI or th
 sends that folder, as `-o .` would: the service saves under the URL's file name in it,
 and never reads that name as a folder to save in. The CLI sent the name as the
 destination, so with a folder of that name there the file was saved inside it (#77).
+A relative path from a folder deleted under the client names nothing (`os.getcwd`
+fails): `api.absolute_path` raises `FolderGone`, a `ServiceError` that says so, and
+`add` sends nothing; the CLI's `download` checks it before it starts the service
+(#90).
 
 ### `download --watch`
 

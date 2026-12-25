@@ -575,6 +575,15 @@ def download(
         console.print(f"[red]Error:[/] {_escape(str(exc))}")
         raise typer.Exit(code=1) from exc
 
+    # Unless -o names an absolute path, the file is saved in this folder (#37):
+    # one deleted under the command names none, which is said once, before
+    # the service is started.
+    try:
+        api.absolute_path(output if output is not None else Path("."))
+    except api.FolderGone as exc:
+        console.print(f"[red]Error:[/] {_escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+
     # Ensure service is running, start if necessary
     lifecycle = api.get_lifecycle()
 

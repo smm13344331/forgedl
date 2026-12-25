@@ -365,5 +365,11 @@ is made.
   running in background.`, though nothing ran. The service now sends each subscriber
   what is queued for it, the `paused` records among it, before it closes the stream,
   for up to half a second (#90).
+- `forgedl download` run from a folder deleted under the shell, without `-o` or with
+  a relative one, says `Error: The current folder no longer exists: run from a folder
+  that exists, or give -o an absolute path.` and exits 1, before it starts the
+  service: it crashed with a Python traceback (`FileNotFoundError` from
+  `os.getcwd`). The interactive app's `download` says the same, where it showed
+  `Executor error: [Errno 2] No such file or directory` (#90).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

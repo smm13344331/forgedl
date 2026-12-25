@@ -147,6 +147,16 @@ class StopTimeout(ServiceError):
     """The service was still running when the stop's wait ended."""
 
 
+class FolderGone(ServiceError):
+    """The folder this runs in was deleted, so a relative path names nothing."""
+
+
+FOLDER_GONE = (
+    "The current folder no longer exists: run from a folder that exists, or give "
+    "-o an absolute path."
+)
+
+
 # -- results ----------------------------------------------------------------
 @dataclass(frozen=True)
 class DownloadInfo:
@@ -587,18 +597,30 @@ def _site_params(params: dict, site: SiteRequest | None) -> dict:
     return params
 
 
+def absolute_path(path: Path | str) -> Path:
+    """The absolute path ``path`` names from the folder this runs in.
+
+    A leading ``~`` or ``~user`` names a home folder, as it would in a shell,
+    so it is expanded first rather than read as a folder named ``~``.
+    ``os.path.expanduser`` leaves a ``~name`` that names no user as written,
+    as the shell does, where ``Path.expanduser`` raises. ``absolute`` keeps
+    any ``..``, so the path names what opening it from here would.
+
+    :raises FolderGone: when ``path`` is relative and the folder this runs in
+        was deleted (``os.getcwd`` fails).
+    """
+    try:
+        return Path(os.path.expanduser(path)).absolute()
+    except FileNotFoundError as exc:
+        raise FolderGone(FOLDER_GONE) from exc
+
+
 def _add(url: str, output_path: Path | None, site: SiteRequest | None = None) -> _Call:
     params: dict = {"url": url}
     if output_path is not None:
         # The service runs in a folder of its own, so a relative path would
         # be read against that one: it goes as the sender's absolute path.
-        # A leading ``~`` or ``~user`` names a home folder, as it would in a
-        # shell, so it is expanded first rather than read as a folder named
-        # ``~``. ``os.path.expanduser`` leaves a ``~name`` that names no user
-        # as written, as the shell does, where ``Path.expanduser`` raises.
-        # ``absolute`` keeps any ``..``, so the path names what opening it
-        # from here would.
-        output_path = Path(os.path.expanduser(output_path)).absolute()
+        output_path = absolute_path(output_path)
         params["output_path"] = str(output_path)
     _site_params(params, site)
 
@@ -740,6 +762,8 @@ class ServiceAPI:
         another holds gets a free numbered name, which the result's ``note``
         gives.
 
+        :raises FolderGone: when ``output_path`` is relative and the folder
+            this runs in was deleted; nothing is sent.
         :raises RequestFailed: when no reply came.
         :raises UnexpectedReply: when the reply was empty.
         :raises ServiceRefused: when the service did not add it.
@@ -1147,6 +1171,7 @@ __all__ = [
     "DownloadInfo",
     "DownloadNotFound",
     "EventStream",
+    "FolderGone",
     "Health",
     "RequestFailed",
     "ServiceAPI",
@@ -1159,6 +1184,7 @@ __all__ = [
     "StopTimeout",
     "UnexpectedReply",
     "Verification",
+    "absolute_path",
     "client_version",
     "ensure_service",
     "get_lifecycle",

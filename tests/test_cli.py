@@ -2350,6 +2350,58 @@ class TestDestinationFolder:
         assert [params["output_path"] for params in sent] == [expected]
         assert f"→  {expected}" in result.output
 
+    @pytest.mark.parametrize(
+        "args",
+        [["{url}"], ["{url}", "-o", "rel.bin"], ["-i", "{urls}"]],
+        ids=["default", "relative", "from-a-file"],
+    )
+    def test_download_from_a_deleted_folder_says_so_once(
+        self,
+        wide,
+        sent,
+        args: list[str],
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """#90: ``mkdir /tmp/x; cd /tmp/x; rmdir /tmp/x; forgedl download URL``
+        crashed with a traceback (``FileNotFoundError`` from ``os.getcwd``),
+        exit 1, after it started the service. With no ``-o``, a relative one
+        or ``-i``, it says in one ``Error:`` line that the folder is gone,
+        starts no service and sends nothing."""
+        (tmp_path / "urls.txt").write_text("https://example.com/b.bin\n")
+        gone = tmp_path / "x"
+        gone.mkdir()
+        monkeypatch.chdir(gone)
+        gone.rmdir()
+        started: list[object] = []
+        monkeypatch.setattr(api, "ensure_service", lambda *a, **k: started.append(a))
+        url, urls = "https://example.com/d/a.bin", tmp_path / "urls.txt"
+
+        result = CliRunner().invoke(
+            cli.app, ["download", *(a.format(url=url, urls=urls) for a in args)]
+        )
+
+        assert result.exit_code == 1, result.output
+        assert result.exception is None or isinstance(result.exception, SystemExit)
+        assert result.output.splitlines() == [f"Error: {api.FOLDER_GONE}"]
+        assert started == [] and sent == []
+
+    def test_download_from_a_deleted_folder_to_an_absolute_path(
+        self, wide, sent, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An absolute ``-o`` needs no folder to run in."""
+        gone = tmp_path / "x"
+        gone.mkdir()
+        monkeypatch.chdir(gone)
+        gone.rmdir()
+        result = CliRunner().invoke(
+            cli.app,
+            ["download", "https://example.com/d/a.bin", "-o", str(tmp_path / "a.bin")],
+        )
+
+        assert result.exit_code == 0, result.output
+        assert [params["output_path"] for params in sent] == [str(tmp_path / "a.bin")]
+
     def test_download_from_a_file_sends_this_folder_for_each(
         self, wide, sent, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
