@@ -115,6 +115,8 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
 - Its `list` gives a total it does not know as `Unknown` (#58).
 - Its `clear` empties the output area, as Ctrl+L does (#66).
 - Its `exit`, `quit` and `q`, in any case, leave it (#80).
+- Its `help` names every command and key, and `help COMMAND` shows only that
+  command's (#80).
 - Its `verify` of a file that fails says why, and its `info` shows the download's
   verification, as the CLI's do (#66).
 
@@ -196,7 +198,6 @@ These have no issue yet:
   given at once.
 - `bandwidth_limit` limits only a download in one stream; a download in chunks is not
   limited. `min_file_size` and `max_redirects` are not used.
-- The app's `help` takes a command name but always shows the whole list.
 - The app's `flush` counts only the completed records, where `forgedl flush` deletes
   the verified, cancelled and failed ones too.
 

@@ -62,7 +62,12 @@ from ..markup import escape
 from ..models import DownloadStatus
 from ..utils import format_time, read_url_file
 from .app_state import AppSnapshot, AppState, DownloadView
-from .command_interface import CommandExecutorProtocol, CommandInterface, ParsedCommand
+from .command_interface import (
+    ALIASES,
+    CommandExecutorProtocol,
+    CommandInterface,
+    ParsedCommand,
+)
 from .producer import ServiceProducer
 
 logger = logging.getLogger(__name__)
@@ -414,30 +419,91 @@ def _verification_lines(dl: DownloadInfo) -> list[str]:
     return lines
 
 
+# The app's help, by section: each row is the command it shows (None for a
+# key), its usage and what it does. ``help CMD`` shows the rows of CMD.
+_HELP_SECTIONS: tuple[tuple[str, tuple[tuple[str | None, str, str], ...]], ...] = (
+    (
+        "General",
+        (
+            ("help", "help [cmd]", "Show this help or command-specific help"),
+            ("list", "list", "List all downloads with status"),
+            ("info", "info <ID>", "Show detailed info for download ID"),
+            ("clear", "clear", "Clear command output"),
+            ("exit", "exit, quit, q", "Exit dashboard"),
+        ),
+    ),
+    (
+        "Download Management",
+        (
+            (
+                "download",
+                "download <URL>",
+                "Add a new download (or paste a bare URL)",
+            ),
+            (
+                "download",
+                "download -o PATH <URL>",
+                "Save it to PATH, or in PATH if a folder",
+            ),
+            (
+                "download",
+                "download -i FILE",
+                "Batch-add downloads from a .txt URL file",
+            ),
+            ("pause", "pause <ID>", "Pause a download"),
+            ("resume", "resume <ID>", "Resume a paused download"),
+            ("cancel", "cancel <ID>", "Cancel a download"),
+            ("retry", "retry <ID>", "Retry a failed/cancelled download"),
+            ("verify", "verify <ID>", "Verify a completed download"),
+        ),
+    ),
+    (
+        "Administration",
+        (("flush", "flush [-c|-a]", "Delete download records from database"),),
+    ),
+    (
+        "Navigation",
+        (
+            (None, "Tab", "Complete command / URL"),
+            (None, "Up/Down", "Navigate command history"),
+            (None, "Ctrl+L", "Clear command output"),
+            (None, "Ctrl+C", "Exit dashboard"),
+        ),
+    ),
+)
+
+_HELP_WIDTH = 2 + max(len(usage) for _, rows in _HELP_SECTIONS for _, usage, _ in rows)
+
+
+def _help_row(usage: str, what: str) -> str:
+    """One row of the help, as markup: a usage such as ``help [cmd]`` is not
+    read as a tag (#80)."""
+    return f"  {escape(usage.ljust(_HELP_WIDTH))}{what}"
+
+
 def _help_feedback(parsed: ParsedCommand):
-    help_text = (
-        "\n[bold]Forge-DL Dashboard Commands:[/]\n"
-        "\n[bold]General:[/]\n"
-        "  help [cmd]        Show this help or command-specific help\n"
-        "  list              List all downloads with status\n"
-        "  info <ID>         Show detailed info for download ID\n"
-        "\n[bold]Download Management:[/]\n"
-        "  download <URL>    Add a new download (or paste a bare URL)\n"
-        "  download -i FILE  Batch-add downloads from a .txt URL file\n"
-        "  pause <ID>        Pause a download\n"
-        "  resume <ID>       Resume a paused download\n"
-        "  cancel <ID>       Cancel a download\n"
-        "  retry <ID>        Retry a failed/cancelled download\n"
-        "  verify <ID>       Verify a completed download\n"
-        "\n[bold]Administration:[/]\n"
-        "  flush [-c|-a]     Delete download records from database\n"
-        "\n[bold]Navigation:[/]\n"
-        "  Tab               Complete command / URL\n"
-        "  Up/Down           Navigate command history\n"
-        "  Ctrl+L            Clear command output\n"
-        "  Ctrl+C / exit     Exit dashboard\n"
-    )
-    return _text_rich(help_text)
+    """The whole help, or with command names the rows of each (#80)."""
+    if parsed.args:
+        lines = []
+        for name in parsed.args:
+            command = ALIASES.get(name.lower(), name.lower())
+            rows = [
+                _help_row(usage, what)
+                for _, section in _HELP_SECTIONS
+                for shown, usage, what in section
+                if shown == command
+            ]
+            unknown = (
+                f"[red]Unknown command: '{escape(name)}' "
+                "(type 'help' for commands)[/]"
+            )
+            lines.extend(rows or [unknown])
+        return _text_rich("\n".join(lines))
+    lines = ["", "[bold]Forge-DL Dashboard Commands:[/]"]
+    for title, rows in _HELP_SECTIONS:
+        lines += ["", f"[bold]{title}:[/]"]
+        lines += [_help_row(usage, what) for _, usage, what in rows]
+    return _text_rich("\n".join(lines) + "\n")
 
 
 # ---------------------------------------------------------------------------

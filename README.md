@@ -61,7 +61,7 @@ forgedl
 Its commands and keys:
 
 ```
-help                  Show the commands and keys
+help [COMMAND]        Show the commands and keys, or one command's
 list                  List the downloads
 info ID               Show one download in detail
 download URL          Add a download (a bare URL pasted at the prompt does the same)
