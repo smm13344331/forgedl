@@ -12,6 +12,8 @@ from typer.testing import CliRunner
 import forgedl.api as api
 import forgedl.cli as cli
 
+from .browser_server import FileServer
+
 
 class TestDownloadIPC:
     """Tests for CLI download command using IPC."""
@@ -1537,15 +1539,19 @@ class TestPrintedAsWritten:
         assert "[]" not in result.output
         assert "<bool>" not in result.output
 
-    def test_a_tagged_url_and_file_print_as_written(self, wide, service) -> None:
+    def test_a_tagged_url_and_file_print_as_written(
+        self, wide, service, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
         result = CliRunner().invoke(cli.app, ["download", TAGGED_URL, "-o", TAGGED_FILE])
 
         assert result.exit_code == 0, result.output
-        assert ("ADD_DOWNLOAD", {"url": TAGGED_URL, "output_path": TAGGED_FILE}) in service
+        sent = str(tmp_path / TAGGED_FILE)
+        assert ("ADD_DOWNLOAD", {"url": TAGGED_URL, "output_path": sent}) in service
         submitted = next(
             line for line in result.output.splitlines() if line.startswith("Submitted ")
         )
-        assert submitted == f"Submitted  ID 1: {TAGGED_URL}  →  {TAGGED_FILE}"
+        assert submitted == f"Submitted  ID 1: {TAGGED_URL}  →  {sent}"
 
     def test_list_shows_a_tagged_file_as_written(self, wide, service) -> None:
         result = CliRunner().invoke(cli.app, ["list"])
@@ -1661,14 +1667,17 @@ class TestTrailingBackslash:
             f"ID 1: FAILED: {value}",
         ]
 
-    def test_the_submitted_line_shows_one_backslash(self, plain, service) -> None:
+    def test_the_submitted_line_shows_one_backslash(
+        self, plain, service, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
         result = CliRunner().invoke(cli.app, ["download", BACKSLASH_URL, "-o", "back\\"])
 
         assert result.exit_code == 0, result.output
         submitted = next(
             line for line in result.output.splitlines() if line.startswith("Submitted ")
         )
-        assert submitted == f"Submitted  ID 1: {BACKSLASH_URL}  →  back\\"
+        assert submitted == f"Submitted  ID 1: {BACKSLASH_URL}  →  {tmp_path}/back\\"
 
     def test_info_shows_one_backslash(self, plain, service) -> None:
         result = CliRunner().invoke(cli.app, ["info", "1"])
@@ -1812,3 +1821,140 @@ class TestVersion:
 
         assert result.exit_code == 0, result.output
         assert f"CLI version: {metadata.version('forgedl')}" in result.output
+
+
+SMALL = bytes(range(256)) * 16
+MEDIUM = bytes(i % 251 for i in range(256 * 1024))
+
+
+class TestDestinationFolder:
+    """#37: a relative -o and the default file name are in the folder the
+    command runs in, not the one the service started in, and the record holds
+    the absolute path."""
+
+    @pytest.fixture
+    def wide(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A plain console wide enough that no path wraps."""
+        monkeypatch.setattr(
+            cli, "console", Console(width=400, force_terminal=False, color_system=None)
+        )
+
+    @pytest.fixture
+    def sent(self, monkeypatch: pytest.MonkeyPatch) -> list[dict]:
+        """A running service that takes every download: what each add sent."""
+        import forgedl.service.lifecycle as lifecycle_module
+
+        added: list[dict] = []
+
+        def send(method: str, params: dict):
+            if method == "ADD_DOWNLOAD":
+                added.append(params)
+                return True, {"download_id": len(added), "status": "pending"}, None
+            return False, None, "Unexpected method"
+
+        class MockLifecycle:
+            def is_service_running(self):
+                return True
+
+        monkeypatch.setattr(api, "send_ipc_request", send)
+        monkeypatch.setattr(lifecycle_module, "ServiceLifecycle", lambda: MockLifecycle())
+        return added
+
+    @pytest.mark.parametrize(
+        ("options", "path"),
+        [
+            (["-o", "rel.bin"], "{here}/rel.bin"),
+            (["-o", "sub/../rel.bin"], "{here}/sub/../rel.bin"),
+            ([], "{here}/a.bin"),
+            (["-o", "/abs/x.bin"], "/abs/x.bin"),
+        ],
+        ids=["relative", "dot-dot", "default", "absolute"],
+    )
+    def test_download_sends_an_absolute_path(
+        self,
+        wide,
+        sent,
+        options: list[str],
+        path: str,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        result = CliRunner().invoke(
+            cli.app, ["download", "https://example.com/d/a.bin", *options]
+        )
+
+        assert result.exit_code == 0, result.output
+        expected = path.format(here=tmp_path)
+        assert [params["output_path"] for params in sent] == [expected]
+        assert f"→  {expected}" in result.output
+
+    def test_download_from_a_file_sends_each_name_in_this_folder(
+        self, wide, sent, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "urls.txt").write_text(
+            "https://example.com/a.bin\nhttps://example.com/d/b.iso\n"
+        )
+        result = CliRunner().invoke(cli.app, ["download", "-i", "urls.txt"])
+
+        assert result.exit_code == 0, result.output
+        assert [params["output_path"] for params in sent] == [
+            f"{tmp_path}/a.bin",
+            f"{tmp_path}/b.iso",
+        ]
+
+    @pytest.fixture
+    def files(self):
+        server = FileServer({"/small.bin": SMALL, "/med.bin": MEDIUM}).start()
+        yield server
+        server.stop()
+
+    @staticmethod
+    def _download(*args: str) -> int:
+        """Run ``forgedl download ARGS`` here; the download's ID."""
+        result = CliRunner().invoke(cli.app, ["download", *args])
+        assert result.exit_code == 0, result.output
+        return int(re.search(r"Submitted  ID (\d+):", result.output).group(1))
+
+    @staticmethod
+    def _wait_completed(*download_ids: int, timeout: float = 20.0) -> None:
+        service = api.ServiceAPI()
+        deadline = time.monotonic() + timeout
+        for download_id in download_ids:
+            while (info := service.info(download_id)).status != "completed":
+                assert info.status != "failed", info.error
+                assert time.monotonic() < deadline, f"{download_id}: {info.status}"
+                time.sleep(0.05)
+
+    def test_files_save_in_the_commands_folder_not_the_services(
+        self, wide, files, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The issue's steps, on a real service: the first download starts it
+        in one folder, the next two run in another."""
+        started_in, here = tmp_path / "a", tmp_path / "b"
+        started_in.mkdir()
+        here.mkdir()
+
+        monkeypatch.chdir(started_in)
+        first = self._download(files.url("/small.bin"))
+        self._wait_completed(first)
+
+        monkeypatch.chdir(here)
+        named = self._download(files.url("/med.bin"), "-o", "rel-med.bin")
+        default = self._download(files.url("/small.bin"))
+        self._wait_completed(named, default)
+
+        assert (here / "rel-med.bin").read_bytes() == MEDIUM
+        # The service's folder holds a small.bin, and it played no part.
+        assert (here / "small.bin").read_bytes() == SMALL
+        assert sorted(p.name for p in started_in.iterdir()) == ["small.bin"]
+
+        for download_id, path in (
+            (first, started_in / "small.bin"),
+            (named, here / "rel-med.bin"),
+            (default, here / "small.bin"),
+        ):
+            result = CliRunner().invoke(cli.app, ["info", str(download_id)])
+            assert result.exit_code == 0, result.output
+            assert f"Destination: {path}" in result.output.splitlines()

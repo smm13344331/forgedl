@@ -521,7 +521,9 @@ def download(
     failed = 0
 
     for url in urls:
-        # --output names a single URL's file; otherwise each gets its URL's name.
+        # --output names a single URL's file; otherwise each gets its URL's
+        # name. Either is in this folder, not the service's: add() sends it
+        # absolute.
         output_path = output if output is not None else api.default_output_path(url)
 
         try:
@@ -538,7 +540,7 @@ def download(
         console.print(
             f"[green]Submitted[/]  "
             f"ID {added.download_id}: {_escape(url)}  →  "
-            f"{_escape(str(output_path))}"
+            f"{_escape(str(added.output_path))}"
         )
 
     console.print()

@@ -23,6 +23,9 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
 ### Downloads
 
 - HTTP and HTTPS downloads, run by the background service.
+- A download from the CLI or the app saves in the folder it runs in: the URL's file
+  name, or a relative `-o` path resolved there. The service gets the absolute path,
+  and `info` shows it (#37).
 - A file whose server takes byte ranges downloads in 4 MiB chunks, four at a time,
   each in its own file, then is assembled and renamed into place. Any other file
   downloads in one stream.
@@ -151,7 +154,6 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
 
 | Issue | What is broken |
 |-------|----------------|
-| #37 | A relative `-o` path and the default file name are saved in the service's folder, not the folder the command runs in. |
 | #38 | Cancelling a running download leaves it paused, and `retry` then refuses it. |
 | #39 | `service stop` and `restart` fail while a download runs: the CLI waits 5 s, the service 30 s. |
 | #40 | Downloads from servers without byte ranges show no progress and are recorded as 0 bytes. |
@@ -160,7 +162,7 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
 | #45 | `pause --all` skips every running download and pauses none. |
 | #48 | The interactive app drops text in square brackets: its `list` shows no status, and a file name or error text loses its `[..]` parts. |
 | #50 | `flush` and the `--all` commands never ask for confirmation; `flush --all` leaves running downloads without their records. |
-| #53 | The interactive app's `download` without `-o` always fails: the service names the file `.`. |
+| #53 | An `ADD_DOWNLOAD` request with no destination fails at once: the service names the file `.`. The CLI and the app always send one (#37). |
 
 ### Found while these docs were brought up to the code
 

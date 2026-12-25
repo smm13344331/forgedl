@@ -343,8 +343,9 @@ given runs at once: no limit applies to how many (section 14).
   does so after a `cancel` too, which is why a running download that is cancelled ends
   paused (#38).
 
-The destination is used as the client sent it: the service resolves a relative path
-against its own working folder, the folder it was started from (#37).
+The destination is used as the client sent it. The API sends an absolute path (section
+8), so the record holds one; a relative path from another client would be resolved
+against the service's own working folder, the folder it was started from.
 
 ### 6.4 Verification
 
@@ -550,8 +551,10 @@ loads no Typer. The CLI and the app put a file name, a URL or an error text into
 markup through `markup.escape`, so a `[hd]` in it is kept and a backslash at its end
 prints once (#17, #44, #58).
 
-`download` without `--output` sends the URL's file name (`default_output_path`), a
-relative path; the service resolves it against its own working folder (section 6.3).
+A destination is the client's: `add` resolves a relative path against the folder the
+client runs in and sends it absolute, since the service runs in a folder of its own
+(section 6.3). `download` without `--output`, in the CLI or the app, sends the URL's
+file name in that folder (`default_output_path`).
 
 ### `download --watch`
 

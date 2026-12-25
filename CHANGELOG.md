@@ -109,5 +109,10 @@ is made.
   `3600 downloads · 3428 active`. Its list fits those being fetched before those
   waiting for a free slot, so a few running ahead of thousands queued are no longer
   pushed out by the newest queued (#61).
+- `forgedl download` saves a relative `-o` path and the default file name in the
+  folder it runs in, as does the interactive app's `download`, and sends the service
+  the absolute path, which `info` shows. They were saved in the folder the service
+  was started from, `info` showed the path with no folder, and a file of the same
+  name there made the download fail as `File already exists` (#37).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

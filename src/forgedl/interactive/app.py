@@ -54,6 +54,7 @@ from ..api import (
     ServiceError,
     ServiceRefused,
     UnexpectedReply,
+    default_output_path,
     get_lifecycle,
 )
 from ..markup import escape
@@ -235,9 +236,14 @@ class CommandExecutor(CommandExecutorProtocol):
         return _text_rich(msg)
 
     async def _submit_one(self, url: str, output: str | None):
-        """Submit a single download. Returns None on success, a feedback Text on error."""
+        """Submit a single download. Returns None on success, a feedback Text on error.
+
+        The file is in the folder the app runs in, not the service's: with no
+        ``-o`` it is the URL's file name there, and add() sends it absolute.
+        """
+        path = Path(output) if output else default_output_path(url)
         try:
-            await self._producer.api.add(url, Path(output) if output else None)
+            await self._producer.api.add(url, path)
         except UnexpectedReply:
             return _text_rich("[red]Error:[/] Unexpected empty response", "red")
         except ServiceError as exc:

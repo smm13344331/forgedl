@@ -516,8 +516,8 @@ async def send_ipc_request_async(method: str, params: dict) -> Reply:
 
 def default_output_path(url: str) -> Path:
     """Where a download of ``url`` saves when no path is given: the URL's
-    file name in the current folder."""
-    return Path(filename_from_url(url))
+    file name in the current folder, as an absolute path."""
+    return Path.cwd() / filename_from_url(url)
 
 
 # -- the requests, defined once -------------------------------------------
@@ -550,6 +550,11 @@ def _site_params(params: dict, site: SiteRequest | None) -> dict:
 def _add(url: str, output_path: Path | None, site: SiteRequest | None = None) -> _Call:
     params: dict = {"url": url}
     if output_path is not None:
+        # The service runs in a folder of its own, so a relative path would
+        # be read against that one: it goes as the sender's absolute path.
+        # ``absolute`` keeps any ``..``, so the path names what opening it
+        # from here would.
+        output_path = Path(output_path).absolute()
         params["output_path"] = str(output_path)
     _site_params(params, site)
 
@@ -669,8 +674,11 @@ class ServiceAPI:
     ) -> Added:
         """Add a download of ``url``; the service starts it at once.
 
-        With no ``output_path`` the request names none and the service picks
-        (the CLI passes :func:`default_output_path`). ``site`` is what a
+        A relative ``output_path`` is resolved against the folder this runs
+        in, not the service's: the request and the result name the absolute
+        path. With no ``output_path`` the request names none and the service
+        picks (the CLI and the interactive app pass
+        :func:`default_output_path`). ``site`` is what a
         browser hands over with it (its cookies, referer and user agent),
         which the service sends with the download's requests and keeps in
         memory only.

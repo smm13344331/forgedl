@@ -82,9 +82,11 @@ Ctrl+L                Clear the output area
 Ctrl+C                Leave the app
 ```
 
-Known problems in the app: `download` without `-o` fails (#53), and its output drops
-text in square brackets, so `list` shows no status (#48). See
-[DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md).
+`download` saves in the folder the app was started from: the URL's file name, or a
+relative `-o` path resolved there; an absolute `-o` path is used as given.
+
+Known problem in the app: its output drops text in square brackets, so `list` shows
+no status (#48). See [DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md).
 
 ### The commands
 
@@ -255,7 +257,8 @@ download_dir = "~/Downloads"         # output-dir: where the browser extension s
 `download_dir` is ForgeDL's folder (its `output-dir` setting): the browser extension's
 downloads are saved there unless its settings say "Ask each time". When it is not set, they
 go to the desktop's Downloads folder (`XDG_DOWNLOAD_DIR`, else `~/Downloads`). The CLI's
-`download` command saves in the current folder unless `-o` says otherwise.
+`download` command and the interactive app's save in the folder they run in, unless
+`-o` gives an absolute path.
 
 Each number must be positive (`retry_attempts` and `max_redirects` may be 0),
 `chunk_size` and `min_file_size` must not be less than

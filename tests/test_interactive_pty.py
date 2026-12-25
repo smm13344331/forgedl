@@ -35,6 +35,19 @@ import pytest
 
 from forgedl.service.lifecycle import ServiceLifecycle
 
+from .browser_server import FileServer
+
+
+@pytest.fixture(scope="module")
+def nowhere():
+    """Where the downloads a session starts point: a local server with no
+    file, so each fails at once (a 404 is not retried, so the service stops
+    without waiting for it) and no test fetches from another site."""
+    server = FileServer({}).start()
+    yield server.url("")
+    server.stop()
+
+
 # ---------------------------------------------------------------------------
 # PTY harness
 # ---------------------------------------------------------------------------
@@ -82,8 +95,11 @@ class PTYSession:
         env["XDG_DATA_HOME"] = str(runtime_dir / "data")
         env["XDG_CONFIG_HOME"] = str(runtime_dir / "config")
 
+        # The app saves a download in the folder it runs in: the test's own,
+        # never the checkout the tests run from.
         self.proc = subprocess.Popen(
             [sys.executable, "-m", "forgedl"],
+            cwd=runtime_dir,
             env=env,
             stdin=self.slave,
             stdout=self.slave,
@@ -414,37 +430,37 @@ class TestInteractivePTY:
             session.send_ctrl_c()
             session.close()
 
-    def test_bare_url_input_starts_download(self, started_service, runtime_env):
+    def test_bare_url_input_starts_download(self, started_service, runtime_env, nowhere):
         """Typing a bare URL and pressing Enter starts a download."""
         session = self._start_session(runtime_env)
         try:
             session.wait_for("Forge-DL - CLI Dashboard", timeout=8.0)
-            session.write("https://example.com/file.zip\n")
+            session.write(f"{nowhere}/file.zip\n")
             output = session.wait_for("Added", timeout=8.0)
             assert "Added" in output
         finally:
             session.send_ctrl_c()
             session.close()
 
-    def test_bare_url_paste_starts_download(self, started_service, runtime_env):
+    def test_bare_url_paste_starts_download(self, started_service, runtime_env, nowhere):
         """Pasting a bare URL as bracketed paste starts a download."""
         session = self._start_session(runtime_env)
         try:
             session.wait_for("Forge-DL - CLI Dashboard", timeout=8.0)
             # Bracketed paste: ESC [ 200 ~ ... ESC [ 201 ~
-            session.send_bracketed_paste("https://example.com/file.zip\n")
+            session.send_bracketed_paste(f"{nowhere}/file.zip\n")
             output = session.wait_for("Added", timeout=8.0)
             assert "Added" in output
         finally:
             session.send_ctrl_c()
             session.close()
 
-    def test_list_command_shows_downloads(self, started_service, runtime_env):
+    def test_list_command_shows_downloads(self, started_service, runtime_env, nowhere):
         """After adding a download, 'list' shows it."""
         session = self._start_session(runtime_env)
         try:
             session.wait_for("Forge-DL - CLI Dashboard", timeout=8.0)
-            session.send_bracketed_paste("https://example.com/file.zip\r")
+            session.send_bracketed_paste(f"{nowhere}/file.zip\r")
             session.wait_for("Added", timeout=8.0)
             session.send_line("list")
             output = session.wait_for("Downloads:", timeout=8.0)
@@ -469,12 +485,12 @@ class TestInteractivePTY:
         finally:
             session.close()
 
-    def test_large_paste_not_lost(self, started_service, runtime_env):
+    def test_large_paste_not_lost(self, started_service, runtime_env, nowhere):
         """A large paste of many URLs is accepted without data loss."""
         session = self._start_session(runtime_env)
         try:
             session.wait_for("Forge-DL - CLI Dashboard", timeout=8.0)
-            urls = "\n".join(f"https://example.com/file{i}.zip" for i in range(20))
+            urls = "\n".join(f"{nowhere}/file{i}.zip" for i in range(20))
             session.send_bracketed_paste(urls + "\r")
             output = session.wait_for("Added", timeout=15.0)
             assert "Added" in output
@@ -482,12 +498,12 @@ class TestInteractivePTY:
             session.send_ctrl_c()
             session.close()
 
-    def test_crlf_handled(self, started_service, runtime_env):
+    def test_crlf_handled(self, started_service, runtime_env, nowhere):
         """Paste with CRLF line endings works."""
         session = self._start_session(runtime_env)
         try:
             session.wait_for("Forge-DL - CLI Dashboard", timeout=8.0)
-            session.write("https://example.com/crlf.zip\r\n")
+            session.write(f"{nowhere}/crlf.zip\r\n")
             output = session.wait_for("Added", timeout=8.0)
             assert "Added" in output
         finally:
@@ -528,11 +544,13 @@ class TestInteractivePTY:
             session.send_ctrl_c()
             session.close()
 
-    def test_download_minus_i_from_file(self, started_service, runtime_env, tmp_path):
+    def test_download_minus_i_from_file(
+        self, started_service, runtime_env, tmp_path, nowhere
+    ):
         """'download -i urls.txt' reads URLs from a file."""
         url_file = tmp_path / "urls.txt"
         url_file.write_text(
-            "https://example.com/one.zip\nhttps://example.com/two.zip\n"
+            f"{nowhere}/one.zip\n{nowhere}/two.zip\n"
         )
         session = self._start_session(runtime_env)
         try:
@@ -544,12 +562,12 @@ class TestInteractivePTY:
             session.send_ctrl_c()
             session.close()
 
-    def test_info_command(self, started_service, runtime_env):
+    def test_info_command(self, started_service, runtime_env, nowhere):
         """'info <ID>' shows download details."""
         session = self._start_session(runtime_env)
         try:
             session.wait_for("Forge-DL - CLI Dashboard", timeout=8.0)
-            session.send_bracketed_paste("https://example.com/info.zip\r")
+            session.send_bracketed_paste(f"{nowhere}/info.zip\r")
             session.wait_for("Added", timeout=8.0)
             session.send_line("info 1")
             output = session.wait_for("Download #", timeout=8.0)
@@ -644,13 +662,13 @@ class TestInteractivePTY:
             session.send_ctrl_c()
             session.close()
 
-    def test_multiple_urls_paste(self, started_service, runtime_env):
+    def test_multiple_urls_paste(self, started_service, runtime_env, nowhere):
         """Pasting multiple URLs creates multiple downloads."""
         session = self._start_session(runtime_env)
         try:
             session.wait_for("Forge-DL - CLI Dashboard", timeout=8.0)
             session.send_bracketed_paste(
-                "https://example.com/a.zip\nhttps://example.com/b.zip\r"
+                f"{nowhere}/a.zip\n{nowhere}/b.zip\r"
             )
             output = session.wait_for("Added", timeout=10.0)
             assert "Added" in output

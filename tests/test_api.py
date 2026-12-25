@@ -115,12 +115,50 @@ RECORD = {
 
 
 class TestRequests:
-    def test_add_names_the_path(self) -> None:
+    def test_add_names_a_relative_path_in_this_folder(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The service runs in a folder of its own: a relative path goes
+        resolved against the sender's (#37)."""
+        monkeypatch.chdir(tmp_path)
         wire = Wire(ADD_DOWNLOAD=ok({"download_id": 7, "status": "pending"}))
         added = api.ServiceAPI(wire).add("https://example.com/a.bin", Path("x/a.bin"))
-        assert added == api.Added(7, "https://example.com/a.bin", Path("x/a.bin"))
+        assert added == api.Added(7, "https://example.com/a.bin", tmp_path / "x/a.bin")
         assert wire.sent == [
-            ("ADD_DOWNLOAD", {"url": "https://example.com/a.bin", "output_path": "x/a.bin"})
+            (
+                "ADD_DOWNLOAD",
+                {"url": "https://example.com/a.bin", "output_path": f"{tmp_path}/x/a.bin"},
+            )
+        ]
+
+    def test_add_names_an_absolute_path_as_given(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        wire = Wire(ADD_DOWNLOAD=ok({"download_id": 7}))
+        added = api.ServiceAPI(wire).add("https://example.com/a.bin", Path("/d/../a.bin"))
+        assert added.output_path == Path("/d/../a.bin")
+        assert wire.sent == [
+            ("ADD_DOWNLOAD", {"url": "https://example.com/a.bin", "output_path": "/d/../a.bin"})
+        ]
+
+    async def test_the_async_add_names_a_relative_path_in_this_folder(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        sent: list[tuple[str, dict]] = []
+
+        async def wire(method: str, params: dict):
+            sent.append((method, params))
+            return True, {"download_id": 7}, None
+
+        added = await api.AsyncServiceAPI(wire).add("https://example.com/a.bin", "a.bin")
+        assert added.output_path == tmp_path / "a.bin"
+        assert sent == [
+            (
+                "ADD_DOWNLOAD",
+                {"url": "https://example.com/a.bin", "output_path": f"{tmp_path}/a.bin"},
+            )
         ]
 
     def test_add_without_a_path_names_none(self) -> None:
@@ -128,9 +166,12 @@ class TestRequests:
         api.ServiceAPI(wire).add("https://example.com/a.bin")
         assert wire.sent == [("ADD_DOWNLOAD", {"url": "https://example.com/a.bin"})]
 
-    def test_default_output_path_is_the_urls_file_name(self) -> None:
-        assert api.default_output_path("https://example.com/d/a%20b.iso") == Path("a b.iso")
-        assert api.default_output_path("https://example.com/") == Path("download.bin")
+    def test_default_output_path_is_the_urls_file_name_in_this_folder(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        assert api.default_output_path("https://example.com/d/a%20b.iso") == tmp_path / "a b.iso"
+        assert api.default_output_path("https://example.com/") == tmp_path / "download.bin"
 
     @pytest.mark.parametrize(
         ("answer", "error", "message"),
@@ -546,7 +587,8 @@ class TestTheAppUsesTheAPI:
         parsed = ParsedCommand(raw=text, command=command, args=args)
         return await CommandExecutor(self.Producer(wire)).execute(parsed, None)
 
-    async def test_commands(self) -> None:
+    async def test_commands(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.chdir(tmp_path)
         wire = AsyncWire(
             PAUSE_DOWNLOAD=ok({"status": "paused"}),
             ADD_DOWNLOAD=ok({"download_id": 2}),
@@ -560,7 +602,36 @@ class TestTheAppUsesTheAPI:
         assert "Download #1" in (await self._run(wire, "info 1")).plain
         assert wire.sent[:2] == [
             ("PAUSE_DOWNLOAD", {"download_id": 3}),
-            ("ADD_DOWNLOAD", {"url": "https://example.com/b.bin"}),
+            (
+                "ADD_DOWNLOAD",
+                {"url": "https://example.com/b.bin", "output_path": f"{tmp_path}/b.bin"},
+            ),
+        ]
+
+    async def test_download_names_the_file_in_the_apps_folder(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#37: the app's download sends an absolute path in the folder it runs
+        in, not the service's: with no -o the URL's file name, a relative -o
+        resolved there, an absolute one as given; and -i names each URL's file."""
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "urls.txt").write_text(
+            "https://example.com/c.bin\nhttps://example.com/d/e.bin\n"
+        )
+        wire = AsyncWire(ADD_DOWNLOAD=ok({"download_id": 2}))
+        for text in (
+            "download https://example.com/b.bin",
+            "download https://example.com/b.bin -o sub/rel.bin",
+            "download https://example.com/b.bin -o /abs/x.bin",
+            "download -i urls.txt",
+        ):
+            assert "Added" in (await self._run(wire, text)).plain
+        assert [params["output_path"] for _, params in wire.sent] == [
+            f"{tmp_path}/b.bin",
+            f"{tmp_path}/sub/rel.bin",
+            "/abs/x.bin",
+            f"{tmp_path}/c.bin",
+            f"{tmp_path}/e.bin",
         ]
 
     async def test_errors(self) -> None:
