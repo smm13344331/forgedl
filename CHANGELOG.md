@@ -109,6 +109,12 @@ is made.
   `3600 downloads · 3428 active`. Its list fits those being fetched before those
   waiting for a free slot, so a few running ahead of thousands queued are no longer
   pushed out by the newest queued (#61).
+- The browser extension's popup changes its rows in place when progress comes, up to
+  five times a second, so a row's Pause or Resume button stays the same while its
+  download is listed: it drew every row anew, and a click whose press and release
+  fell on either side of a redraw was lost. Its end-to-end test in Chromium failed
+  at random for the same reason, when the list was redrawn between finding the
+  button and clicking it (#94).
 - `verify --all` skips a failed or cancelled download with no file, such as a 404,
   and names it `Skipped`, not `Missing file`: such a download made it exit 1 although
   every file it checked passed. A completed download whose file is gone still fails

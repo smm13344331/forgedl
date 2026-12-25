@@ -110,36 +110,95 @@ function details(d) {
   return facts.join(" · ");
 }
 
-function row(d) {
-  const top = el("div", { class: "top" }, el("span", { class: "name", title: d.name }, d.name));
-  const label = BUTTON[d.status];
-  if (label) {
-    const button = el("button", { type: "button", "data-id": d.id, disabled: waiting.has(d.id) }, label);
-    button.addEventListener("click", () => {
-      waiting.add(d.id);
-      say("");
-      inflight.set(send(label === "Pause" ? "pause" : "resume", { download_id: d.id }), d.id);
-      draw();
-    });
-    top.append(button);
+// The rows drawn, by download id. A row is made once for its download and then
+// changed in place, as the helper sends progress up to five times a second: its
+// button stays the same element while the download is listed, so a click on it
+// is not lost to the next progress message (a click counts only when the press
+// and the release land on the same element).
+const rows = new Map();
+// The line under the rows that says how many older downloads are not shown.
+const more = el("li", { class: "more" });
+// How many times the list was drawn, as the list's data-drawn: the end-to-end
+// test waits for a redraw with it.
+let draws = 0;
+
+function makeRow(id) {
+  const name = el("span", { class: "name" });
+  const top = el("div", { class: "top" }, name);
+  const fill = el("div", { class: "fill" });
+  const facts = el("div", { class: "details" });
+  const li = el("li", { "data-id": id }, top, el("div", { class: "track" }, fill), facts);
+  return { id, li, top, name, fill, facts, button: null, label: null };
+}
+
+// Pause or Resume, as the button says.
+function press(r) {
+  waiting.add(r.id);
+  say("");
+  inflight.set(send(r.label === "Pause" ? "pause" : "resume", { download_id: r.id }), r.id);
+  draw();
+}
+
+function setText(node, text) {
+  if (node.textContent !== text) node.textContent = text;
+}
+
+function update(r, d) {
+  r.li.dataset.status = d.status;
+  setText(r.name, d.name);
+  r.name.title = d.name;
+  r.label = BUTTON[d.status] ?? null;
+  if (r.label && !r.button) {
+    r.button = el("button", { type: "button", "data-id": d.id });
+    r.button.addEventListener("click", () => press(r));
+    r.top.append(r.button);
+  } else if (!r.label && r.button) {
+    r.button.remove();
+    r.button = null;
   }
-  const fill = el("div", {
-    class: `fill ${FILL[d.status] ?? ""}`.trim(),
-    style: `width: ${Math.max(0, Math.min(100, d.progress))}%`,
-  });
-  return el("li", { "data-id": d.id, "data-status": d.status },
-    top, el("div", { class: "track" }, fill), el("div", { class: "details" }, details(d)));
+  if (r.button) {
+    setText(r.button, r.label);
+    r.button.disabled = waiting.has(d.id);
+  }
+  r.fill.className = `fill ${FILL[d.status] ?? ""}`.trim();
+  r.fill.style.width = `${Math.max(0, Math.min(100, d.progress))}%`;
+  setText(r.facts, details(d));
+}
+
+// Put these nodes in the list in this order, moving only those out of place:
+// a row that keeps its place is never taken out of the page.
+function place(nodes) {
+  const keep = new Set(nodes);
+  for (const child of [...list.childNodes]) {
+    if (!keep.has(child)) child.remove();
+  }
+  let at = list.firstChild;
+  for (const node of nodes) {
+    if (node === at) at = at.nextSibling;
+    else list.insertBefore(node, at);
+  }
 }
 
 function draw() {
   // The newest first, as the browser's own downloads list.
-  const rows = [...downloads].sort((a, b) => b.id - a.id).map(row);
+  const listed = [...downloads].sort((a, b) => b.id - a.id);
+  const ids = new Set(listed.map((d) => d.id));
+  for (const id of rows.keys()) {
+    if (!ids.has(id)) rows.delete(id);
+  }
+  const nodes = listed.map((d) => {
+    if (!rows.has(d.id)) rows.set(d.id, makeRow(d.id));
+    const r = rows.get(d.id);
+    update(r, d);
+    return r.li;
+  });
   const left = total - downloads.length;
   if (left > 0) {
-    rows.push(el("li", { class: "more" },
-      `${left} older download${left === 1 ? " is" : "s are"} not shown: forgedl list shows them all.`));
+    setText(more, `${left} older download${left === 1 ? " is" : "s are"} not shown: forgedl list shows them all.`);
+    nodes.push(more);
   }
-  list.replaceChildren(...rows);
+  place(nodes);
+  list.dataset.drawn = String(++draws);
   const fetching = downloads.filter((d) => d.status === "downloading");
   const count = active ?? fetching.length;
   const rate = speed ?? fetching.reduce((sum, d) => sum + (d.speed || 0), 0);

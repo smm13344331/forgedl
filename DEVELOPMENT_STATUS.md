@@ -148,6 +148,10 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
   `output-dir` or "Ask each time" (a small window with ForgeDL's folder, recent folders
   and the desktop's folder dialog; Cancel sends nothing, and a download the switch took
   stays the browser's).
+- The popup changes its rows in place as progress comes, up to five times a second: a
+  row's Pause or Resume button stays the same while its download is listed, so a
+  click on it is not lost to a redraw, and the end-to-end test clicks the button it
+  found before a redraw (#94).
 - In one Downloads folder for both (the default), a download the switch takes keeps
   the browser's name (ForgeDL takes the browser's path, beside its `.part` or
   `.crdownload`), and when the browser finishes first ForgeDL's copy is dropped and the
