@@ -33,7 +33,14 @@ from pathlib import Path
 
 import pytest
 
+from forgedl.api import DownloadInfo, ServiceAPI
 from forgedl.service.lifecycle import ServiceLifecycle
+
+from .browser_server import FileServer
+
+# The files the local server gives: no download here leaves the machine.
+ONE = bytes(range(256)) * 40
+TWO = bytes(reversed(range(256))) * 60
 
 # ---------------------------------------------------------------------------
 # PTY harness
@@ -241,8 +248,45 @@ def runtime_env(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-def started_service(runtime_env: Path):
-    """Start the background service and yield its lifecycle manager."""
+def service_folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The folder the service and the dashboard run in: a download without
+    ``-o`` is saved there, under the URL's file name."""
+    folder = tmp_path / "work"
+    folder.mkdir()
+    monkeypatch.chdir(folder)
+    return folder
+
+
+@pytest.fixture
+def files():
+    """A local server with two files."""
+    server = FileServer({"/files/one.bin": ONE, "/files/two.bin": TWO}).start()
+    yield server
+    server.stop()
+
+
+def _ended(lifecycle: ServiceLifecycle, count: int, timeout: float = 15.0):
+    """Each of the service's downloads by its URL, as ``forgedl list`` reads
+    them, once ``count`` of them have ended (or ``timeout`` passed)."""
+    client = ServiceAPI(lifecycle.send_ipc_request)
+    deadline = time.monotonic() + timeout
+    while True:
+        downloads = client.list_downloads()
+        ended = [d for d in downloads if d.status in ("completed", "failed")]
+        if len(ended) >= count or time.monotonic() > deadline:
+            return {d.url: d for d in downloads}
+        time.sleep(0.1)
+
+
+def _saved(downloads: dict[str, DownloadInfo]) -> dict[str, tuple]:
+    """Each download's destination, status and error, by its URL."""
+    return {url: (d.output_path, d.status, d.error) for url, d in downloads.items()}
+
+
+@pytest.fixture
+def started_service(runtime_env: Path, service_folder: Path):
+    """Start the background service in ``service_folder`` and yield its
+    lifecycle manager."""
     lifecycle = ServiceLifecycle(str(runtime_env))
     success, error = lifecycle.start_detached_service()
     assert success, f"Service should start: {error}"
@@ -414,30 +458,66 @@ class TestInteractivePTY:
             session.send_ctrl_c()
             session.close()
 
-    def test_bare_url_input_starts_download(self, started_service, runtime_env):
-        """Typing a bare URL and pressing Enter starts a download."""
+    @pytest.mark.parametrize(
+        ("given", "saved"),
+        [([], "one.bin"), (["-o", "named.bin"], "named.bin")],
+        ids=["without-o", "with-o"],
+    )
+    def test_download_url_saves_the_file(
+        self, started_service, runtime_env, service_folder, files, given, saved
+    ):
+        """'download URL' without -o saves under the URL's file name: the
+        service named the file '.', its own folder, and the download failed at
+        once (#53). With -o it saves under the name given, as before."""
+        url = files.url("/files/one.bin")
         session = self._start_session(runtime_env)
         try:
             session.wait_for("Forge-DL - CLI Dashboard", timeout=8.0)
-            session.write("https://example.com/file.zip\n")
-            output = session.wait_for("Added", timeout=8.0)
-            assert "Added" in output
+            session.send_line(" ".join(["download", url, *given]))
+            session.wait_for_drawn("Added 1 download(s).", timeout=8.0)
+            downloads = _ended(started_service, 1)
         finally:
             session.send_ctrl_c()
             session.close()
+        assert _saved(downloads) == {url: (saved, "completed", None)}
+        assert (service_folder / saved).read_bytes() == ONE
 
-    def test_bare_url_paste_starts_download(self, started_service, runtime_env):
-        """Pasting a bare URL as bracketed paste starts a download."""
+    def test_bare_url_input_starts_download(
+        self, started_service, runtime_env, service_folder, files
+    ):
+        """Typing a bare URL and pressing Enter downloads it under the URL's
+        file name (#53)."""
+        url = files.url("/files/one.bin")
+        session = self._start_session(runtime_env)
+        try:
+            session.wait_for("Forge-DL - CLI Dashboard", timeout=8.0)
+            session.write(url + "\n")
+            session.wait_for_drawn("Added 1 download(s).", timeout=8.0)
+            downloads = _ended(started_service, 1)
+        finally:
+            session.send_ctrl_c()
+            session.close()
+        assert _saved(downloads) == {url: ("one.bin", "completed", None)}
+        assert (service_folder / "one.bin").read_bytes() == ONE
+
+    def test_bare_url_paste_starts_download(
+        self, started_service, runtime_env, service_folder, files
+    ):
+        """Pasting a bare URL as bracketed paste downloads it under the URL's
+        file name (#53)."""
+        url = files.url("/files/two.bin")
         session = self._start_session(runtime_env)
         try:
             session.wait_for("Forge-DL - CLI Dashboard", timeout=8.0)
             # Bracketed paste: ESC [ 200 ~ ... ESC [ 201 ~
-            session.send_bracketed_paste("https://example.com/file.zip\n")
-            output = session.wait_for("Added", timeout=8.0)
-            assert "Added" in output
+            session.send_bracketed_paste(url + "\n")
+            session.wait_for_drawn("Added 1 download(s).", timeout=8.0)
+            downloads = _ended(started_service, 1)
         finally:
             session.send_ctrl_c()
             session.close()
+        assert _saved(downloads) == {url: ("two.bin", "completed", None)}
+        assert (service_folder / "two.bin").read_bytes() == TWO
 
     def test_list_command_shows_downloads(self, started_service, runtime_env):
         """After adding a download, 'list' shows it."""
@@ -529,21 +609,29 @@ class TestInteractivePTY:
             session.send_ctrl_c()
             session.close()
 
-    def test_download_minus_i_from_file(self, started_service, runtime_env, tmp_path):
-        """'download -i urls.txt' reads URLs from a file."""
+    def test_download_minus_i_from_file(
+        self, started_service, runtime_env, service_folder, files, tmp_path
+    ):
+        """'download -i urls.txt' reads URLs from a file and saves each under
+        its URL's file name (#53)."""
+        urls = [files.url("/files/one.bin"), files.url("/files/two.bin")]
         url_file = tmp_path / "urls.txt"
-        url_file.write_text(
-            "https://example.com/one.zip\nhttps://example.com/two.zip\n"
-        )
+        url_file.write_text("\n".join(urls) + "\n")
         session = self._start_session(runtime_env)
         try:
             session.wait_for("Forge-DL - CLI Dashboard", timeout=8.0)
             session.send_line(f"download -i {url_file}")
-            output = session.wait_for("Added", timeout=10.0)
-            assert "Added" in output
+            session.wait_for_drawn("Added 2 download(s)", timeout=10.0)
+            downloads = _ended(started_service, 2)
         finally:
             session.send_ctrl_c()
             session.close()
+        assert _saved(downloads) == {
+            urls[0]: ("one.bin", "completed", None),
+            urls[1]: ("two.bin", "completed", None),
+        }
+        assert (service_folder / "one.bin").read_bytes() == ONE
+        assert (service_folder / "two.bin").read_bytes() == TWO
 
     def test_info_command(self, started_service, runtime_env):
         """'info <ID>' shows download details."""

@@ -1526,6 +1526,68 @@ class TestVerifyDownloadIPC:
         assert result["error"]["code"] == 400
 
 
+class TestAddDownloadWithoutDestination:
+    """An ADD_DOWNLOAD with no destination saves under the URL's file name (#53).
+
+    The handler read a missing or empty ``output_path`` as ``Path("")``, which is
+    ``.``, the service's own folder: that folder exists, so the download failed at
+    once with "File already exists and cannot be safely resumed: .". The
+    interactive app sends no ``output_path`` without ``-o``. The service, the
+    downloader and the database here are the real ones, and the file comes from a
+    local server.
+    """
+
+    PAYLOAD = bytes(range(256)) * 40
+
+    @pytest.mark.parametrize(
+        "given",
+        [{}, {"output_path": ""}, {"output_path": None}],
+        ids=["no-output-path", "empty", "null"],
+    )
+    async def test_the_file_is_saved_under_the_urls_file_name(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, given: dict
+    ) -> None:
+        import asyncio
+
+        from forgedl.database import DownloadDatabase
+        from forgedl.downloader import DownloadManager
+        from forgedl.models import DownloadConfig, DownloadStatus
+        from forgedl.service.download_handler import DownloadService
+        from forgedl.utils import filename_from_url
+
+        from .browser_server import FileServer
+
+        folder = tmp_path / "service"
+        folder.mkdir()
+        monkeypatch.chdir(folder)
+        files = FileServer({"/files/big.bin": self.PAYLOAD}).start()
+        service = DownloadService(ServiceLifecycle(str(tmp_path / "run")))
+        service.database = DownloadDatabase(tmp_path / "forgedl.db")
+        service.database.connect()
+        service.config = DownloadConfig(retry_attempts=0)
+        service.download_manager = DownloadManager(
+            progress_callback=service._create_progress_callbacks(),
+            database=service.database,
+        )
+        service._configure_download_manager()
+        try:
+            url = files.url("/files/big.bin")
+            reply = service.add_download({"url": url, **given})
+            await asyncio.wait_for(
+                asyncio.gather(*service.download_tasks.values()), 10
+            )
+            record = service.database.get_download(reply["download_id"])
+        finally:
+            files.stop()
+            service.database.close()
+
+        assert filename_from_url(url) == "big.bin"
+        assert reply["output_path"] == "big.bin"
+        assert record.output_path == Path("big.bin")
+        assert record.status == DownloadStatus.COMPLETED, record.error
+        assert (folder / "big.bin").read_bytes() == self.PAYLOAD
+
+
 class TestRestartDatabasePreservation:
     """End-to-end tests proving a service restart preserves existing records.
 
