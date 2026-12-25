@@ -874,8 +874,8 @@ class ServiceAPI:
         return self._call(_bulk(BULK_RETRY_DOWNLOADS))
 
     def verify_all(self) -> BulkResult:
-        """Verify every finished download's file, skipping a failed or
-        cancelled one with no file."""
+        """Verify every finished download's file, skipping one whose transfer
+        failed or was cancelled with no file of its own."""
         return self._call(_bulk(BULK_VERIFY_DOWNLOADS))
 
     # -- the service ------------------------------------------------------

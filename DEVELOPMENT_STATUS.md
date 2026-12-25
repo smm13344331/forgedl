@@ -127,8 +127,9 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
 - `verify` and `verify --all` fail a file smaller than its download, and one changed
   since its last passing verify; a failure keeps the size and SHA-256 that verify
   recorded, `verify --all` names each failure, and every failed verification exits 1
-  (#36). `verify --all` skips a failed or cancelled download with no file, such as a
-  404, and it does not make it exit 1 (#59); a folder or an empty file at its
+  (#36). `verify --all` skips a download whose transfer failed or was cancelled with
+  no file, such as a 404, and it does not make it exit 1 (#59), as its help and
+  question say (#90); a folder or an empty file at its
   destination counts as no file (#77). An empty file passes `verify` and
   `verify --all` when the download has 0 bytes, as a 200 with `Content-Length: 0`
   (#77). `verify` and `verify --all` name a destination that is a folder

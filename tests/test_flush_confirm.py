@@ -117,7 +117,9 @@ ASKING = [
         ["verify", "--all"],
         [],
         "This will verify every completed, verified, failed or cancelled "
-        "download; a failed or cancelled one with no file is skipped.",
+        "download; one whose transfer failed or was cancelled with no file of its "
+        "own is skipped, and one that failed a verify after its transfer completed "
+        "is checked again.",
         "Verify them? [y/N]:",
         "BULK_VERIFY_DOWNLOADS",
     ),
