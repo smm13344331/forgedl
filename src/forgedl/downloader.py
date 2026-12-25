@@ -825,6 +825,7 @@ class DownloadManager:
                     # Validate each chunk independently
                     valid_chunks = []
                     chunks_needing_download = []
+                    temp_dir = self._get_chunk_temp_dir(download)
 
                     for chunk in existing_chunks:
                         is_valid = False
@@ -860,14 +861,20 @@ class DownloadManager:
                             ):
                                 Path(chunk.temp_path).unlink(missing_ok=True)
                             chunk.status = ChunkStatus.PENDING
-                            chunk.downloaded_bytes = 0
+                            # It holds the bytes it keeps from now on, not
+                            # only once it starts again: the resume's first
+                            # report counts them all, so they never arrive as
+                            # new bytes (a speed many times the real one), and
+                            # a chunk that waits for a place is not left out.
+                            chunk.downloaded_bytes = self._chunk_resume_offset(
+                                download, chunk, temp_dir
+                            )
                             chunk.retries = 0
                             chunk.error = None
                             chunks_needing_download.append(chunk)
 
                     if not chunks_needing_download:
                         # All chunks are valid, just assemble
-                        temp_dir = self._get_chunk_temp_dir(download)
                         # Assign complete ordered chunk list before assembly
                         download.chunks = valid_chunks
                         await self._assemble_chunks(download, download.chunks, temp_dir)
@@ -877,9 +884,7 @@ class DownloadManager:
                     # Keep the FULL ordered chunk list in download.chunks
                     download.chunks = existing_chunks
 
-                    # Download only missing chunks
-                    temp_dir = self._get_chunk_temp_dir(download)
-
+                    # Download only missing chunks.
                     # Ensure temp paths are set for chunks needing download
                     for chunk in chunks_needing_download:
                         if chunk.temp_path is None:

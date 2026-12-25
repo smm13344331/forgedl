@@ -1333,6 +1333,119 @@ async def test_chunks_paused_under_home_resume_and_leave_nothing_there(
 
 
 @pytest.mark.asyncio
+async def test_resume_counts_every_kept_chunk_byte_from_its_first_report(
+    tmp_path: Path,
+) -> None:
+    """A resume counts the bytes each unfinished chunk kept from its first
+    report, a chunk that waits for a place included: they never arrive as new
+    bytes, which read as a speed many times the real one, and neither the
+    report nor the record falls short of them while chunks wait (#89)."""
+
+    payload = bytes((j * 7 + 3) % 251 for j in range(100_000))
+    kept = 7_000
+    state = {"hold": True}
+    release = asyncio.Event()
+
+    async def handler(request: web.Request) -> web.StreamResponse:
+        rng = request.headers.get("Range")
+        if rng is None:
+            return web.Response(body=payload, headers={"ETag": '"kept"'})
+        start_text, end_text = rng.removeprefix("bytes=").split("-")
+        start, end = int(start_text), int(end_text)
+        body = payload[start:end + 1]
+        resp = web.StreamResponse(
+            status=206,
+            headers={
+                "Content-Length": str(len(body)),
+                "Content-Range": f"bytes {start}-{end}/{len(payload)}",
+                "ETag": '"kept"',
+            },
+        )
+        await resp.prepare(request)
+        if state["hold"] and (start, end) != (0, 0):
+            await resp.write(body[:kept])
+            await release.wait()
+            raise ConnectionResetError("the transfer was paused")
+        await resp.write(body)
+        return resp
+
+    app = web.Application()
+    app.router.add_get("/file", handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    database = DownloadDatabase(tmp_path / "downloads.db")
+    database.connect()
+    config = DownloadConfig(
+        chunk_size=20_000,
+        min_chunk_size=10_000,
+        max_concurrent_chunks_per_file=5,
+        retry_attempts=0,
+    )
+
+    try:
+        download = make_download(
+            f"http://127.0.0.1:{port}/file", tmp_path / "kept.bin"
+        )
+        task = asyncio.create_task(
+            DownloadManager(database=database).download_parallel(
+                download, config
+            )
+        )
+
+        async def every_chunk_part_way() -> None:
+            while not (
+                len(download.chunks) == 5
+                and all(c.downloaded_bytes == kept for c in download.chunks)
+            ):
+                await asyncio.sleep(0.01)
+
+        await asyncio.wait_for(every_chunk_part_way(), timeout=10)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        release.set()
+        state["hold"] = False
+
+        # Resumed with fewer chunks at once: three of the five wait.
+        reports: list[int] = []
+        recorded: list[int] = []
+
+        def on_progress(progress: DownloadProgress) -> None:
+            reports.append(progress.downloaded_bytes)
+            if len(reports) == 1:
+                record = database.get_download(download.id)
+                recorded.append(record.total_downloaded_bytes)
+
+        resumed = database.get_download(download.id)
+        assert resumed is not None
+        await DownloadManager(
+            ProgressCallbacks(on_download_progress=on_progress),
+            database=database,
+        ).download_parallel(
+            resumed,
+            DownloadConfig(
+                chunk_size=20_000,
+                min_chunk_size=10_000,
+                max_concurrent_chunks_per_file=2,
+                retry_attempts=0,
+            ),
+        )
+
+        assert resumed.status == DownloadStatus.COMPLETED, resumed.error
+        assert resumed.output_path.read_bytes() == payload
+        assert reports[0] == recorded[0] == 5 * kept
+        assert reports == sorted(reports)
+        assert reports[-1] == len(payload)
+    finally:
+        release.set()
+        database.close()
+        await runner.cleanup()
+
+
+@pytest.mark.asyncio
 async def test_one_stream_records_its_download_downloading_while_it_runs(
     tmp_path: Path,
 ) -> None:

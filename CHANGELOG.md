@@ -338,5 +338,10 @@ is made.
   download as `downloading`: the one-stream download never wrote its status to the
   database, as a download in chunks does, so it showed `pending`, its bytes growing,
   until it completed (#89).
+- A resumed download in chunks counts the bytes its unfinished chunks kept from the
+  start: each counted 0 until it started again, so its kept bytes arrived as new and
+  the speed read up to 30 times the real one for about a second, and a resume with a
+  lower `max_concurrent_chunks_per_file` showed `list` and `info` short by the bytes
+  of the chunks that waited (#89).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

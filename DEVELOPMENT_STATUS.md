@@ -44,7 +44,9 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
   chunk files hold, as the app does (#69).
 - Pause and resume: a resumed download keeps its completed chunks, and an unfinished
   chunk goes on after the bytes it kept, when the server's file is unchanged (ETag or
-  Last-Modified); otherwise it starts over (#43).
+  Last-Modified); otherwise it starts over (#43). Those bytes count from the resume's
+  start, also for a chunk that waits for a place, so its speed and its bytes in
+  `list` and `info` are the real ones (#89).
 - Retries with a growing wait; a chunk's attempt that kept new bytes is not counted
   (#43).
 - A destination that holds a file is not overwritten unless the download can resume

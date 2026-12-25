@@ -261,9 +261,13 @@ chunks only when:
 - a new plan for that size has the same chunks.
 
 Then a completed chunk whose file has its full size is kept; every other chunk is
-downloaded again, after the bytes its file kept (below). When the chunks cannot be
-reused, the plan and its files are dropped and the download starts over, with a new
-probe.
+downloaded again, after the bytes its file kept (below). Such a chunk counts the bytes
+it keeps from then on, in its record and in the download's reports, not only once it
+starts again: the resume's first report holds every kept byte, so none arrives as new
+bytes (a speed many times the real one, section 7.3), and a chunk that waits for a
+place among `max_concurrent_chunks_per_file` is not left out of `list` and `info`
+(#89). When the chunks cannot be reused, the plan and its files are dropped and the
+download starts over, with a new probe.
 
 A chunk's file holds its first bytes, in order. A retry after a dropped connection,
 and a resume after a pause, keep those bytes and ask only for the rest
