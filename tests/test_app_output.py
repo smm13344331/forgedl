@@ -48,6 +48,10 @@ class Producer:
             if method == "PAUSE_DOWNLOAD":
                 refusal = {"code": 400, "message": "Cannot pause back\\"}
                 return True, {"error": refusal}, None
+            if method == "RETRY_DOWNLOAD":
+                return True, {"error": {"code": 400}}, None
+            if method == "VERIFY_DOWNLOAD":
+                return True, {"download_id": record["id"]}, None
             return False, None, "Unexpected method"
 
         self.api = api.AsyncServiceAPI(send)
@@ -165,6 +169,16 @@ class TestClear:
 
         assert "Unknown command" not in self.screen(dashboard)
         assert dashboard.command.peek_feedback() == []
+
+
+class TestNoNone:
+    """An answer with no reason or no outcome says so, never ``None`` (#66)."""
+
+    async def test_a_refusal_with_no_message(self, run) -> None:
+        assert await run("retry 1") == ["Error retry download #1: unknown error"]
+
+    async def test_a_verify_with_no_outcome(self, run) -> None:
+        assert await run("verify 1") == ["verify #1: no confirmation"]
 
 
 class TestTheTotalInList:

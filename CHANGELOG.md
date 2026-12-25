@@ -126,5 +126,9 @@ is made.
   `retry` then refused it (#38).
 - The interactive app's `clear` empties the output area, as Ctrl+L does: it left the
   answers there and added `Output cleared.` under them (#66).
+- The interactive app's `verify` of a file that fails says why, with the file's size
+  and SHA-256, and its `info` shows the download's verification, as the CLI's `verify`
+  and `info` do: a truncated, changed or missing file printed
+  `Error verify download #N: None` (#66).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

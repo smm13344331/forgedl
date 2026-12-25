@@ -77,7 +77,7 @@ src/forgedl/
 ├── models.py           Download, Chunk, their states, DownloadConfig, DOWNLOAD_COMMANDS (section 4)
 ├── config.py           ConfigManager: reads and writes config.toml (section 10.3)
 ├── logs.py             Where the logs go, at what level (section 11.6)
-├── utils.py            Shared helpers: the data folder, the database path, the next ID, file names, URL files
+├── utils.py            Shared helpers: the data folder, the database path, the next ID, file names, URL files, times
 ├── settings.py         Friendly names, parsing and formatting of the settings; no command uses it yet
 └── theme.py            Rich colour styles; no command uses it yet
 ```
@@ -555,8 +555,9 @@ imports no Rich, Typer or prompt_toolkit; what to print is the front end's.
 
 `cli.py` parses arguments, calls the API and prints. The helpers the CLI, the app and
 the service share (`get_database_path`, `get_next_download_id`, `filename_from_url`,
-`read_url_file`) are in `utils.py`, so the service imports nothing from `cli.py` and
-loads no Typer. The CLI and the app put a file name, a URL or an error text into Rich
+`read_url_file`, and `format_time` for the times that `info` and `verify` show) are in
+`utils.py`, so the service imports nothing from `cli.py` and loads no Typer. The CLI
+and the app put a file name, a URL or an error text into Rich
 markup through `markup.escape`, so a `[hd]` in it is kept and a backslash at its end
 prints once (#17, #44, #58). The hint after `download` prints with Rich's highlighter
 off: it reads the text from the first `<` to the last `>` as one tag, and bolded
