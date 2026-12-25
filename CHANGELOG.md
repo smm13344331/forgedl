@@ -329,5 +329,9 @@ is made.
   starts with `~/` or `~user/` names that home folder, also as `--output=~/file.zip`;
   any other `~` name, as `-o ~tmp.bin`, is a file of that name in the command's
   folder, as the shell names it (#37).
+- `pause --all` pauses every running download, as `pause` pauses one: their
+  transfers stop, `list` shows them `paused`, its summary counts them under Paused,
+  and `resume --all` resumes them. It skipped each running download as
+  `already paused or not active` and paused none (#45).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

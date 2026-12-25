@@ -883,6 +883,16 @@ class DownloadService:
         if refused is not None:
             return refused
 
+        self._pause(download)
+        return {"status": "paused"}
+
+    def _pause(self, download: Download) -> None:
+        """Stop ``download``'s task, if it has one, and record it paused.
+
+        The task ends as it is cancelled, recording the bytes it holds
+        (:meth:`_record_stopped`). A download with no task, a record left
+        downloading by a service that stopped, is recorded paused all the same.
+        """
         task = self.download_tasks.get(download.id)
         if task is not None:
             task.cancel()
@@ -891,8 +901,6 @@ class DownloadService:
         self.database.update_download(download)
         self._telemetry_collector.pause_download(download.id)
         self._publish_download(EventType.PAUSED, download.id)
-
-        return {"status": "paused"}
 
     def resume_download(self, params: dict) -> dict:
         """Handle RESUME_DOWNLOAD request: start a paused download again.
@@ -1726,7 +1734,9 @@ class DownloadService:
     def bulk_pause_downloads(self, params: dict) -> dict:
         """Handle BULK_PAUSE_DOWNLOADS request.
 
-        Pause all actively downloading downloads.
+        Pause every downloading download as ``pause`` pauses one: its task is
+        stopped and it is recorded paused. A running download used to be
+        skipped as ``already paused or not active``, and none was paused (#45).
         """
         if not self.database:
             return {"error": {"code": 500, "message": "Database not initialized"}}
@@ -1749,33 +1759,8 @@ class DownloadService:
 
         for download in downloading_downloads:
             eligible += 1
-
-            # Check if download is already active
-            if download.id in self.download_tasks:
-                results.append({
-                    "download_id": download.id,
-                    "status": "skipped",
-                    "reason": "already paused or not active",
-                })
-                skipped += 1
-                continue
-
-            # Try to cancel (pause) the download
             try:
-                async def pause_task(download=download):
-                    if download.id in self.download_tasks:
-                        task = self.download_tasks[download.id]
-                        task.cancel()
-
-                loop = asyncio.get_running_loop()
-                loop.create_task(pause_task())
-
-                # Update status to PAUSED in database
-                download.status = DOWNLOAD_COMMANDS[DownloadCommand.PAUSE].target
-                self.database.update_download(download)
-                self._telemetry_collector.pause_download(download.id)
-                self._publish_download(EventType.PAUSED, download.id)
-
+                self._pause(download)
                 results.append({
                     "download_id": download.id,
                     "status": "paused",
