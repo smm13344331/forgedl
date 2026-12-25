@@ -472,7 +472,10 @@ def stop_service(
     seconds for its running downloads to finish, then pauses the rest and
     exits. Once it has accepted, this waits up to ``timeout + grace`` seconds
     for it to go, so it never gives up while the service still waits or
-    pauses the rest. Returns False when it was not running.
+    pauses the rest. The service has gone once it has let its lock go
+    (:meth:`ServiceLifecycle.is_service_alive`): a service that accepts
+    nothing, stopped or busy, is still there. Returns False when it was not
+    running.
 
     :raises ValueError: when ``timeout`` is not a number of seconds, 0 or more,
         which the service would refuse.
@@ -491,7 +494,7 @@ def stop_service(
         raise ShutdownFailed("Failed to send shutdown request.")
     start = time.monotonic()
     while time.monotonic() - start < timeout + grace:
-        if not lifecycle.is_service_running():
+        if not lifecycle.is_service_alive():
             return True
         time.sleep(_STOP_POLL)
     raise StopTimeout("Service did not stop within timeout.")

@@ -262,6 +262,44 @@ class ServiceLifecycle:
         """
         return socket_accepts(self.socket_path, timeout=0.5)
 
+    def service_holds_lock(self) -> bool:
+        """Whether a service holds the singleton lock.
+
+        A service holds it from its start until just before it exits, also
+        while it pauses its downloads with its loop busy, or while it is
+        stopped (SIGSTOP). A shared lock is tried and let go at once: the
+        service's own lock refuses it.
+        """
+        if not FLOCK_AVAILABLE:
+            return False
+        try:
+            fd = os.open(str(self.lock_path), os.O_RDONLY)
+        except OSError:
+            return False  # no service has started here
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except OSError:
+            return False
+        else:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return False
+        finally:
+            os.close(fd)
+
+    def is_service_alive(self) -> bool:
+        """Whether a service is still there: it holds the singleton lock, or
+        something listens on its socket.
+
+        A stop waits on this, not on :meth:`is_service_running`: a service
+        that accepts nothing for a while leaves each poll's connection in its
+        socket's backlog, and once that is full a connect times out as if the
+        service were gone. A service also closes its socket a moment before
+        it lets its lock go, and a new one cannot start until it has.
+        """
+        return self.service_holds_lock() or self.is_service_running()
+
     def acquire_singleton_lock(self) -> bool:
         """Try to acquire the singleton lock non-blocking.
 

@@ -482,6 +482,9 @@ class FakeLifecycle:
     def is_service_running(self) -> bool:
         return self.running
 
+    def is_service_alive(self) -> bool:
+        return self.is_service_running()
+
     def start_detached_service(self, **kwargs):
         self.starts.append(kwargs)
         self.running = self.start[0]
