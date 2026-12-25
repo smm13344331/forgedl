@@ -319,7 +319,12 @@ service does not use it.
    later one can bring it closer, never put it off, so a `service stop -t 0` sent
    while a `service stop -t 30` waits stops the service at once. While it waits it
    still answers: `HEALTH` says `running: false`, `stopping: true` and `stop_in`, the
-   seconds left until it pauses the rest, and `service status` says `STOPPING`.
+   seconds left until it pauses the rest, and `service status` says `STOPPING`. It
+   starts no download then: the wait is for the downloads running when it began, so
+   `ADD_DOWNLOAD`, `RESUME_DOWNLOAD`, `RETRY_DOWNLOAD`, `BULK_RESUME_DOWNLOADS` and
+   `BULK_RETRY_DOWNLOADS` are refused (503, `DownloadService._stopping`). One started
+   in the wait ran on until the service exited under it, and its record was left
+   downloading (#69).
 
 A start that fails logs its error and traceback, removes the socket and pid files and
 exits 1 (section 11.5).
@@ -350,7 +355,8 @@ A reply carries `result`, or `error` as `{"code": ..., "message": ...}`: 400 for
 request it refuses (a missing parameter, a state the command does not accept, a bad
 checksum), 404 for an unknown download or method, 409 for a retry whose destination
 cannot be resumed and for a destination another download holds (section 6.3), 500
-for the service's own failure. A handler that raises is
+for the service's own failure, 503 for a request that would start a download while a
+stop waits (section 6.1). A handler that raises is
 answered with a 500 and its error is logged; the service goes on serving.
 
 ### 6.3 The downloads' tasks

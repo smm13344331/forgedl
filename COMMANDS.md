@@ -439,6 +439,10 @@ Ask the service to stop, and wait for it to go.
   lengthen it: `forgedl service stop -t 0` stops a service that a
   `service stop -t 30` still waits on at once.
 
+While the service waits it starts no download: `download`, `resume`, `retry` and
+their `--all` forms are refused with `The service is stopping and starts no download;
+try again once it has stopped`. `pause` and `cancel` still work.
+
 A download the stop paused goes on with `forgedl resume ID` once a service runs
 again; the service does not resume it by itself. When the service is still running
 at the end of the wait, the command prints `Error: Service did not stop within

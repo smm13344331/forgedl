@@ -296,6 +296,13 @@ is made.
   why, as `service stop` refuses a negative or `nan`: with `-t -1`, `-t nan` or
   `-t 0` it started a service, gave up on it at once with `Error: Service failed to
   start within timeout`, exited 1 and stopped it (#69).
+- `download`, `resume` and `retry`, and their `--all` forms, sent while a `service
+  stop` or `service restart` waits for running downloads, are refused with `The
+  service is stopping and starts no download; try again once it has stopped`: the
+  download was accepted and ran, and `service status` counted it, but the stop waited
+  only for the downloads running when it began, so the service exited under it with
+  `Task was destroyed but it is pending!` in its log, and its record stayed
+  downloading until the next start paused it (#69).
 - In the interactive app, `download URL`, a pasted URL and each URL of
   `download -i FILE`, without `-o`, save under the URL's file name, as `forgedl
   download URL` does: each failed at once with `File already exists and cannot be

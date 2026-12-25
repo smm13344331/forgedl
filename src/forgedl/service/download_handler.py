@@ -68,6 +68,9 @@ _STATUS_EVENTS = {
     DownloadStatus.FAILED: EventType.ERROR,
 }
 
+# The refusal of a request that would start a download while a stop waits.
+STOPPING = "The service is stopping and starts no download; try again once it has stopped"
+
 
 class StopDeadline:
     """When a stop ends its wait for the running downloads and pauses the rest.
@@ -157,7 +160,8 @@ class DownloadService:
         self.config: DownloadConfig | None = None
 
         # Running flag: False once a stop began, while it waits for the running
-        # downloads until ``stop_deadline``.
+        # downloads until ``stop_deadline``; no download starts then
+        # (``_stopping``).
         self.running = True
         self.stop_deadline: StopDeadline | None = None
 
@@ -626,6 +630,17 @@ class DownloadService:
         except ValueError as e:
             return None, {"error": {"code": 400, "message": str(e)}}
 
+    def _stopping(self) -> dict | None:
+        """The reply refusing to start a download while a stop waits (503,
+        :data:`STOPPING`); None while the service runs.
+
+        The stop waits for the downloads running when it began, then exits:
+        one started in its wait ran on until the service exited under it,
+        and its record was left downloading (#69)."""
+        if self.running:
+            return None
+        return {"error": {"code": 503, "message": STOPPING}}
+
     # -- a download's task -------------------------------------------------------
     def _start_task(
         self,
@@ -736,7 +751,13 @@ class DownloadService:
         that download). A URL's file name another holds is saved under the
         first free numbered name (``setup (1).bin``), and the reply's
         ``note`` says so.
+
+        While a stop waits it is refused (503, :meth:`_stopping`).
         """
+        refused = self._stopping()
+        if refused is not None:
+            return refused
+
         url = params.get("url")
         if not url:
             return {"error": {"code": 400, "message": "Missing URL"}}
@@ -878,8 +899,11 @@ class DownloadService:
 
         A ``site`` (as :meth:`add_download`) replaces the one the download
         had; without one it resumes with the one it had, if the service
-        still holds it.
+        still holds it. While a stop waits it is refused (503).
         """
+        refused = self._stopping()
+        if refused is not None:
+            return refused
         site, refused = self._site(params)
         if refused is not None:
             return refused
@@ -928,7 +952,11 @@ class DownloadService:
 
     def retry_download(self, params: dict) -> dict:
         """Handle RETRY_DOWNLOAD request: start a failed or cancelled download
-        again, from pending (``site``: as :meth:`resume_download`)."""
+        again, from pending (``site``: as :meth:`resume_download`). While a
+        stop waits it is refused (503)."""
+        refused = self._stopping()
+        if refused is not None:
+            return refused
         site, refused = self._site(params)
         if refused is not None:
             return refused
@@ -1395,7 +1423,11 @@ class DownloadService:
 
         Retry all eligible failed/cancelled downloads that have valid source info.
         Does NOT start downloads without url or with missing destination conflicts.
+        While a stop waits it is refused (503).
         """
+        refused = self._stopping()
+        if refused is not None:
+            return refused
         if not self.database:
             return {"error": {"code": 500, "message": "Database not initialized"}}
 
@@ -1498,7 +1530,11 @@ class DownloadService:
         """Handle BULK_RESUME_DOWNLOADS request.
 
         Resume all eligible PAUSED downloads that have valid resume state.
+        While a stop waits it is refused (503).
         """
+        refused = self._stopping()
+        if refused is not None:
+            return refused
         if not self.database:
             return {"error": {"code": 500, "message": "Database not initialized"}}
 
