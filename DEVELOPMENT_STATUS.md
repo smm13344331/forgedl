@@ -67,6 +67,7 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
   with `--expected-sha256`; `flush` and `flush --all`; `service start`, `stop`,
   `restart` and `status`; `--version` (#18); shell completion.
 - The help prints as written, with no `[]` or `<bool>` (#17).
+- In colour, the hint after `download` shows every `<ID>` in the same cyan (#59).
 - A URL, a file name or an error text prints as written: a `[hd]` in it is kept
   (#17), and a backslash at its end is printed once, not twice (#44).
 - `info` and `verify` show their times as the local date and time (#44).
