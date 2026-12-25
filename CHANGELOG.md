@@ -292,6 +292,10 @@ is made.
   `service stop -t 2` with nine running downloads said `Service did not stop within
   timeout.` and exited 1, and `restart` started no service, though the service paused
   them all and exited seconds later (#69).
+- `service start --timeout` refuses 0 or less, `nan` and `inf` with exit 2 and says
+  why, as `service stop` refuses a negative or `nan`: with `-t -1`, `-t nan` or
+  `-t 0` it started a service, gave up on it at once with `Error: Service failed to
+  start within timeout`, exited 1 and stopped it (#69).
 - In the interactive app, `download URL`, a pasted URL and each URL of
   `download -i FILE`, without `-o`, save under the URL's file name, as `forgedl
   download URL` does: each failed at once with `File already exists and cannot be

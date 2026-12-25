@@ -400,7 +400,8 @@ Start the background service. If it is already running, the command says so and
 starts no other.
 
 - `-t`, `--timeout FLOAT`: how many seconds to wait for the service to start (default
-  10).
+  10, more than 0; 0 or less, `nan` and `inf` are refused with exit code 2 before any
+  start).
 - `--log-level LEVEL`: what the service's log keeps: `debug`, `info` (the default),
   `warning` or `error`. The log is `service.log` in the state folder
   (`$XDG_STATE_HOME/forgedl`, by default `~/.local/state/forgedl`), rotated at 1 MiB

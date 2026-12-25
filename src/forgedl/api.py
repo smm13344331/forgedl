@@ -428,8 +428,15 @@ def start_service(
     ``log_level`` is the service's log level (:data:`forgedl.logs.LOG_LEVELS`);
     None leaves its default. Returns False when it was already running.
 
+    :raises ValueError: when ``timeout`` is not a number of seconds more than
+        0: a start given 0 fails before the service can answer, one given inf
+        could wait for ever.
     :raises ServiceStartFailed: when it could not be started.
     """
+    if not (math.isfinite(timeout) and timeout > 0):
+        raise ValueError(
+            f"timeout must be a number of seconds, more than 0, not {timeout}"
+        )
     if lifecycle is None:
         lifecycle = get_lifecycle()
     if lifecycle.is_service_running():
