@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import logging
+import math
 import os
 import signal
 import sys
@@ -11,19 +12,49 @@ from pathlib import Path
 from .. import logs
 from .download_handler import DownloadService
 from .ipc import IPCServer
-from .lifecycle import ServiceLifecycle
+from .lifecycle import SHUTDOWN_TIMEOUT, ServiceLifecycle
 
 # Run as ``python -m forgedl.service``, this module is ``__main__``: its logger
 # is named for the package, so it is under ``forgedl`` with the others.
 logger = logging.getLogger("forgedl.service")
 
 
+class Shutdown:
+    """The service's stop, asked for by SIGTERM, SIGINT or a ``SHUTDOWN`` request.
+
+    ``timeout`` is how long the stop waits for the running downloads to finish
+    before it pauses the rest: the request's own, or :data:`SHUTDOWN_TIMEOUT`.
+    The first ask counts; a later one changes nothing.
+    """
+
+    def __init__(self) -> None:
+        self.event = asyncio.Event()
+        self.timeout = SHUTDOWN_TIMEOUT
+
+    def request(self, timeout: float | None = None) -> None:
+        if self.event.is_set():
+            return
+        if timeout is not None:
+            self.timeout = float(timeout)
+        self.event.set()
+
+
+def _seconds(value: object) -> bool:
+    """Whether ``value`` is a number of seconds a stop can wait: 0 or more."""
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value >= 0
+    )
+
+
 class ServiceHandler:
     """IPC request handler that delegates to DownloadService."""
 
-    def __init__(self, download_service: DownloadService, shutdown_event: asyncio.Event) -> None:
+    def __init__(self, download_service: DownloadService, shutdown: Shutdown) -> None:
         self.download_service = download_service
-        self._shutdown_event = shutdown_event
+        self._shutdown = shutdown
 
     def health(self, params: dict) -> dict:
         return self.download_service.health(params)
@@ -80,19 +111,31 @@ class ServiceHandler:
         return self.download_service.bulk_pause_downloads(params)
 
     def shutdown(self, params: dict) -> dict:
+        """Stop the service. ``timeout``, when given, is how many seconds it
+        waits for its running downloads to finish (section 6.1 of
+        ARCHITECTURE.md)."""
+        timeout = params.get("timeout")
+        if timeout is not None and not _seconds(timeout):
+            return {
+                "error": {
+                    "code": 400,
+                    "message": "timeout must be a number of seconds, 0 or more",
+                }
+            }
         logger.info("Shutdown requested by a client")
-        self._shutdown_event.set()
+        self._shutdown.request(timeout)
         return {"status": "shutdown_initiated"}
 
 
-async def run_service(lifecycle: ServiceLifecycle, download_service: DownloadService, 
-                      shutdown_event: asyncio.Event) -> None:
+async def run_service(
+    lifecycle: ServiceLifecycle, download_service: DownloadService, shutdown: Shutdown
+) -> None:
     """Run the main service loop."""
     socket_path = lifecycle.get_socket_path()
 
     # Create IPC server
     def handler_factory():
-        return ServiceHandler(download_service, shutdown_event)
+        return ServiceHandler(download_service, shutdown)
 
     # A connection that sends SUBSCRIBE gets the service's event stream: a
     # snapshot of every download, then every change.
@@ -104,13 +147,13 @@ async def run_service(lifecycle: ServiceLifecycle, download_service: DownloadSer
     logger.info("Download service running on %s", socket_path)
 
     # Wait for shutdown signal
-    await shutdown_event.wait()
+    await shutdown.event.wait()
     logger.info("Shutdown initiated")
 
     # Shut the downloads down gracefully. A failure there still stops the
     # server and cleans the runtime files up.
     try:
-        await download_service.shutdown()
+        await download_service.shutdown(timeout=shutdown.timeout)
     except Exception:
         logger.exception("Error during shutdown")
 
@@ -174,11 +217,11 @@ def main() -> None:
     except OSError as e:
         logger.warning("Could not write PID file %s: %s", lifecycle.pid_path, e)
 
-    shutdown_event = asyncio.Event()
+    shutdown = Shutdown()
 
     def handle_signal(sig: signal.Signals):
         logger.info("Received %s: shutting down", sig.name)
-        shutdown_event.set()
+        shutdown.request()
 
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
@@ -196,7 +239,7 @@ def main() -> None:
         loop.run_until_complete(download_service.initialize())
 
         loop.run_until_complete(
-            run_service(lifecycle, download_service, shutdown_event)
+            run_service(lifecycle, download_service, shutdown)
         )
 
     except KeyboardInterrupt:

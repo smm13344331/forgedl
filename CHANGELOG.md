@@ -124,5 +124,12 @@ is made.
 - `cancel` of a running download leaves it cancelled, with `Cancelled by user`, and
   `retry` starts it again; its task ended by writing it paused, over the cancel, and
   `retry` then refused it (#38).
+- `service stop` and `service restart` succeed while a download runs: their
+  `--timeout` goes to the service, which lets running downloads finish that long
+  (5 s by default for `stop`, 10 s for `restart`), then pauses the rest and exits,
+  and the CLI waits for it that long and a little more. The service waited 30 s
+  whatever the timeout, so the CLI gave up first, exited 1 and left `status`
+  saying `UNRESPONSIVE`, and `restart` started no service. A paused download goes
+  on with `forgedl resume ID`, and a stop on a signal waits 5 s too (#39).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

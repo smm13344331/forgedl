@@ -46,6 +46,13 @@ SERVICE_ERROR_PREFIX = "[Service] Error:"
 # How much of the service's log a failed start reads back.
 _START_LOG_READ_LIMIT = 64 * 1024
 
+# How long a stop gives the running downloads to finish before the service
+# pauses the rest and exits: ``service stop``'s default ``--timeout``.
+SHUTDOWN_TIMEOUT = 5.0
+# How long a client waits for the answer to ``SHUTDOWN``: the service answers
+# at once, then stops.
+SHUTDOWN_REPLY_TIMEOUT = 5.0
+
 
 def socket_path_fits(path: Path) -> bool:
     """Return True if a Unix socket can be bound at path (it is short enough)."""
@@ -549,11 +556,12 @@ class ServiceLifecycle:
         except OSError:
             pass
 
-    def send_shutdown(self, timeout: float = 5.0) -> bool:
+    def send_shutdown(self, timeout: float = SHUTDOWN_TIMEOUT) -> bool:
         """Send shutdown request to the service.
 
         Args:
-            timeout: Seconds to wait for shutdown.
+            timeout: Seconds the service waits for its running downloads to
+                finish; it then pauses the rest and exits.
 
         Returns:
             True if shutdown acknowledged, False otherwise.
@@ -565,8 +573,8 @@ class ServiceLifecycle:
         # and response validation
         success, response, error = self.send_ipc_request(
             "SHUTDOWN",
-            {"graceful": True},
-            timeout=timeout
+            {"graceful": True, "timeout": timeout},
+            timeout=SHUTDOWN_REPLY_TIMEOUT,
         )
 
         # A successful shutdown means the service accepted the request
@@ -584,7 +592,7 @@ class ServiceLifecycle:
 
         return False
 
-    def stop_service(self, timeout: float = 5.0) -> bool:
+    def stop_service(self, timeout: float = SHUTDOWN_TIMEOUT) -> bool:
         """Stop the service gracefully by sending SHUTDOWN request.
 
         NOTE: This client-side method only sends the shutdown request.
@@ -593,7 +601,8 @@ class ServiceLifecycle:
         or clean up runtime files.
 
         Args:
-            timeout: Seconds to wait for shutdown.
+            timeout: Seconds the service waits for its running downloads, as
+                for :meth:`send_shutdown`.
 
         Returns:
             True if shutdown request was acknowledged, False otherwise.
