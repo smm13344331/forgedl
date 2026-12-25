@@ -1027,6 +1027,46 @@ class TestServiceStatus:
         assert "PID" in result.output
         assert "CLI version" in result.output  # Status now includes version
 
+    @pytest.mark.parametrize(
+        ("reply", "wait"),
+        [
+            ({"stopping": True, "stop_in": 27.2}, "  Waiting for them, up to 28 s more,"),
+            ({}, "  Waiting for them, then pausing the rest"),
+        ],
+    )
+    def test_a_stopping_service_says_so(
+        self, monkeypatch: pytest.MonkeyPatch, reply: dict, wait: str
+    ) -> None:
+        """#69: a service whose stop waits for its downloads is STOPPING,
+        not UNRESPONSIVE; one that does not say how long shows no seconds."""
+        health = {"running": False, "pid": 4321, "lock_fd": True, "active_downloads": 2}
+
+        class MockLifecycle:
+            socket_path = Path("/tmp/test.sock")
+
+            def is_service_running(self):
+                return True
+
+        monkeypatch.setattr(api, "get_lifecycle", MockLifecycle)
+        monkeypatch.setattr(
+            api,
+            "send_ipc_request",
+            lambda method, params: (True, {**health, **reply}, None),
+        )
+
+        result = CliRunner().invoke(cli.app, ["service", "status"])
+
+        assert result.exit_code == 0, result.output
+        lines = result.output.splitlines()
+        assert lines[0] == "Service status: STOPPING"
+        assert "  PID: 4321" in lines
+        assert "  Active downloads: 2" in lines
+        assert any(line.startswith(wait) for line in lines), result.output
+        assert "  To pause them now: forgedl service stop -t 0" in lines
+        assert "UNRESPONSIVE" not in result.output
+        assert "IPC error" not in result.output
+        assert "Socket exists" not in result.output
+
 
 class TestIpcEventHandling:
     """Tests for IPC event handling during request/response."""

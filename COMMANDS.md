@@ -453,9 +453,13 @@ Say whether the service runs:
 
 - `RUNNING`, with its process ID, whether it holds its lock, how many downloads it is
   running, and that it answered;
+- `STOPPING`, while a `service stop` or `service restart` waits for its running
+  downloads: its process ID, how many downloads it is running, how many seconds
+  more it waits for them before it pauses the rest, and that
+  `forgedl service stop -t 0` pauses them now;
 - `STOPPED`, when nothing listens on its socket;
 - `UNRESPONSIVE`, when its socket accepts a connection but the service does not
-  answer that it runs, with the error and whether the socket file exists.
+  answer, with the error and whether the socket file exists.
 
 Each ends with the `CLI version` line, the installed version, as `forgedl --version`
 prints it.

@@ -1532,13 +1532,23 @@ def service_status() -> None:
             console.print("  IPC health: Connected")
             console.print(f"  CLI version: {cli_version}")
         else:
-            # IPC succeeded but service reports not running - this means
-            # the socket exists but service has stopped or is unhealthy
-            console.print("[red]Service status: UNRESPONSIVE[/]")
-            console.print("  IPC health: Not responding")
-            if status.socket_exists:
-                console.print("  Socket exists: True (stale or unresponsive)")
-            console.print("  IPC error: Service reports not running")
+            # It answers, but a stop has begun: it waits for its running
+            # downloads, then pauses the rest and exits. A later stop with a
+            # shorter --timeout ends that wait sooner.
+            console.print("[yellow]Service status: STOPPING[/]")
+            console.print(f"  PID: {health.pid}")
+            console.print(f"  Active downloads: {health.active_downloads}")
+            if health.active_downloads:
+                left = (
+                    ""
+                    if health.stop_in is None
+                    else f", up to {math.ceil(health.stop_in)} s more"
+                )
+                console.print(f"  Waiting for them{left}, then pausing the rest")
+                console.print(
+                    "  To pause them now: [cyan]forgedl service stop -t 0[/]"
+                )
+            console.print("  IPC health: Connected")
             console.print(f"  CLI version: {cli_version}")
     else:
         # IPC request failed - determine if socket exists

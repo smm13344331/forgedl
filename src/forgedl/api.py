@@ -334,20 +334,32 @@ class BulkResult:
 
 @dataclass(frozen=True)
 class Health:
-    """The service's answer to ``HEALTH``."""
+    """The service's answer to ``HEALTH``.
+
+    ``running`` is False only while a stop waits for the running downloads:
+    ``stopping`` then, with ``stop_in`` the seconds left before it pauses the
+    rest (None from a service that does not say).
+    """
 
     running: bool = False
     pid: int | None = None
     lock_held: bool = False
     active_downloads: int = 0
+    stop_in: float | None = None
+
+    @property
+    def stopping(self) -> bool:
+        return not self.running
 
     @classmethod
     def from_dict(cls, data: Mapping) -> Health:
+        stop_in = data.get("stop_in")
         return cls(
             running=data.get("running", False),
             pid=data.get("pid"),
             lock_held=bool(data.get("lock_fd", False)),
             active_downloads=data.get("active_downloads", 0),
+            stop_in=float(stop_in) if isinstance(stop_in, (int, float)) else None,
         )
 
 
@@ -356,8 +368,9 @@ class ServiceStatus:
     """What ``service status`` reports.
 
     ``running`` says whether the socket accepts a connection. When it does,
-    ``health`` is the service's answer to ``HEALTH``, or None with ``error``
-    saying why none came; ``socket_exists`` is given when it is not healthy.
+    ``health`` is the service's answer to ``HEALTH`` (one that is stopping
+    says so: :attr:`Health.stopping`), or None with ``error`` saying why none
+    came; ``socket_exists`` is given when none came.
     """
 
     running: bool
@@ -494,7 +507,7 @@ def service_status(lifecycle: _lifecycle.ServiceLifecycle | None = None) -> Serv
     except UnexpectedReply:
         pass  # a reply, but no health in it
     socket_exists = None
-    if health is None or not health.running:
+    if health is None:
         socket_exists = lifecycle.socket_path.exists()
     return ServiceStatus(
         running=True,

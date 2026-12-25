@@ -248,5 +248,11 @@ is made.
   kept as running: `service status` showed `Active downloads: 1` with nothing running,
   and `retry --all` and `resume --all` skipped it as `already active` until a single
   `retry`, `resume` or a restart (#69).
+- `service status` while a `service stop` or `service restart` waits for running
+  downloads says `STOPPING`, with the process ID, the downloads it waits for, the
+  seconds left before it pauses them, and that `forgedl service stop -t 0` pauses them
+  now. It said `UNRESPONSIVE`, `Socket exists: True (stale or unresponsive)` and
+  `IPC error: Service reports not running`, though the service still answered and
+  took a shorter stop (#69).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

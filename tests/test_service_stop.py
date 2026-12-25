@@ -143,6 +143,31 @@ class TestTheServicesWait:
         assert 0.3 <= waited < 2.0
         assert running.cancelled()
 
+    async def test_health_says_it_is_stopping_while_it_waits(self, tmp_path) -> None:
+        """#69: HEALTH in the wait is a stop's, with the seconds it has left,
+        which a later stop brings closer."""
+        service = DownloadService(ServiceLifecycle(str(tmp_path / "run")))
+        running = asyncio.create_task(asyncio.sleep(60))
+        service.download_tasks[1] = running
+        before = service.health({})
+        deadline = StopDeadline(30)
+        stopping = asyncio.create_task(service.shutdown(deadline=deadline))
+        await asyncio.sleep(0.05)
+
+        waiting = service.health({})
+        deadline.advance(1)
+        sooner = service.health({})
+        deadline.advance(0)
+        await stopping
+
+        assert before["running"] and not before["stopping"]
+        assert before["stop_in"] is None
+        assert not waiting["running"] and waiting["stopping"]
+        assert waiting["active_downloads"] == 1
+        assert 29.0 < waiting["stop_in"] <= 30.0
+        assert 0.0 < sooner["stop_in"] <= 1.0
+        assert running.cancelled()
+
     async def test_a_later_stop_never_makes_it_longer(self, tmp_path) -> None:
         service = DownloadService(ServiceLifecycle(str(tmp_path / "run")))
         running = asyncio.create_task(asyncio.sleep(60))
@@ -349,3 +374,28 @@ def test_a_shorter_stop_sent_while_a_stop_waits_stops_the_service_now(
     assert not api.is_running()
     _run("service", "start")
     assert api.ServiceAPI().info(download_id).status == "paused"
+
+
+def test_status_while_a_stop_waits_says_stopping(slow_server, service, tmp_path):
+    """#69: ``service status`` while ``service stop -t 30`` waits for a
+    download says the service is stopping, how long it waits and how to end
+    the wait; it said ``UNRESPONSIVE`` and ``Service reports not running``."""
+    _start_download(slow_server, service, tmp_path)
+    first: list = []
+    waiting = threading.Thread(target=lambda: first.append(api.stop_service(30)))
+    waiting.start()
+    _until(lambda: not api.ServiceAPI().health().running, "stopping")
+
+    status = _run("service", "status")
+    stopped = _run("service", "stop", "-t", "0")
+    waiting.join(timeout=5)
+
+    assert status.exit_code == 0, status.output
+    assert "Service status: STOPPING" in status.output
+    assert "Active downloads: 1" in status.output
+    assert "up to " in status.output and " s more" in status.output
+    assert "forgedl service stop -t 0" in status.output
+    for wrong in ("UNRESPONSIVE", "stale", "IPC error", "not running"):
+        assert wrong not in status.output, status.output
+    assert stopped.exit_code == 0, stopped.output
+    assert first == [True]

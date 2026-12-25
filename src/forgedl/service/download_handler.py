@@ -156,8 +156,10 @@ class DownloadService:
         # Configuration
         self.config: DownloadConfig | None = None
 
-        # Running flag
+        # Running flag: False once a stop began, while it waits for the running
+        # downloads until ``stop_deadline``.
         self.running = True
+        self.stop_deadline: StopDeadline | None = None
 
     async def initialize(self) -> None:
         """Initialize the service components.
@@ -508,9 +510,17 @@ class DownloadService:
                 self.lifecycle.release_database_lock()
 
     def health(self, params: dict) -> dict:
-        """Handle HEALTH request."""
+        """Handle HEALTH request.
+
+        While a stop waits for the running downloads, ``running`` is False,
+        ``stopping`` True and ``stop_in`` the seconds left until it pauses the
+        rest; a later stop can bring that closer (:class:`StopDeadline`).
+        """
+        deadline = self.stop_deadline
         return {
             "running": self.running,
+            "stopping": not self.running,
+            "stop_in": None if deadline is None else deadline.remaining(),
             "pid": os.getpid(),
             "lock_fd": self.lifecycle.get_lock_fd() is not None,
             "active_downloads": len(self.download_tasks),
@@ -1063,6 +1073,7 @@ class DownloadService:
             deadline.remaining(),
         )
 
+        self.stop_deadline = deadline
         self.running = False
 
         # Wait for active downloads.

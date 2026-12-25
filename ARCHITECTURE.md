@@ -308,7 +308,9 @@ service does not use it.
    listening; and removes the socket and pid files (`DownloadService.shutdown`). The
    first request or signal sets the wait's deadline (`Shutdown`, `StopDeadline`); a
    later one can bring it closer, never put it off, so a `service stop -t 0` sent
-   while a `service stop -t 30` waits stops the service at once.
+   while a `service stop -t 30` waits stops the service at once. While it waits it
+   still answers: `HEALTH` says `running: false`, `stopping: true` and `stop_in`, the
+   seconds left until it pauses the rest, and `service status` says `STOPPING`.
 
 A start that fails logs its error and traceback, removes the socket and pid files and
 exits 1 (section 11.5).
@@ -321,7 +323,7 @@ lower-cased, names the `ServiceHandler` method that answers it, which hands it t
 
 | Method | What it does | Sent by |
 |--------|--------------|---------|
-| `HEALTH` | Running, pid, lock held, how many downloads run | `service status` |
+| `HEALTH` | Running, or stopping and the seconds its stop still waits; pid, lock held, how many downloads run | `service status` |
 | `LIST_DOWNLOADS` | Every download record, or those of some states; a running download's with its live numbers | `list`, `flush --all`, the app's `list` and `flush` |
 | `GET_DOWNLOAD` | One download record; a running download's with its live numbers | `info`, the app's `info` |
 | `ADD_DOWNLOAD` | Record a download and start it; an optional `site` (section 8, "The browser extension") | `download`, the app's `download`, the browser extension's helper |
@@ -891,7 +893,9 @@ its lock.
 
 - The front ends ask whether the socket accepts a connection
   (`ServiceLifecycle.is_service_running`, `socket_accepts`).
-- `service status` then sends `HEALTH`, and says `UNRESPONSIVE` when no reply comes.
+- `service status` then sends `HEALTH`: it says `STOPPING` when the service's stop
+  waits for its running downloads (section 6.1), and `UNRESPONSIVE` when no reply
+  comes.
 - The service's lock (`forgedl-service.lock`, `flock`) makes sure only one runs: a
   second one exits at once.
 

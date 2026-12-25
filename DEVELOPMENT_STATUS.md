@@ -68,7 +68,8 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
 - `service stop` and `service restart` succeed while downloads run: the service lets
   them finish for the command's `--timeout` (5 s for `stop`, 10 s for `restart`),
   pauses the rest and exits, and the command waits for it; `resume` goes on with a
-  paused one (#39).
+  paused one (#39). Meanwhile `service status` says `STOPPING` and how long the wait
+  has left (#69).
 - `pause`, `resume`, `cancel` and `retry` refuse a download in a state that does not
   allow them, and change nothing (#15).
 - `cancel` of a running download leaves it cancelled, with `Cancelled by user`, and
