@@ -597,6 +597,22 @@ class TestAFailedVerificationExits1:
         assert "Download 1 verified successfully." in result.output
 
 
+def test_verify_help_says_an_expected_sha256_is_kept() -> None:
+    """#59: verify --help said a verify without --expected-sha256 compares the
+    file with its last passing verify's SHA-256, but the download keeps one
+    given to an earlier verify, even a failed one, and compares with it."""
+    text = " ".join(_help(["verify"]).replace("│", " ").split())
+
+    assert (
+        "Use --expected-sha256 to give the SHA-256 the file must have. The download "
+        "keeps it, even when that verify fails: a later verify without one compares "
+        "the file with it, until another is given. With none given to this or an "
+        "earlier verify, the file is compared with the SHA-256 of its last passing "
+        "verify."
+    ) in text
+    assert "the download keeps it for later verifies." in text
+
+
 class TestVerifyAllNamesEachFailure:
     """#36: verify --all passed truncated and changed files and exited 0
     whatever failed. It names each failure and why, and exits 1 when one

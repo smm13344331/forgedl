@@ -13,8 +13,8 @@ that runs the downloads and a live terminal app to watch and manage them.
   server's file has not changed (by its ETag or Last-Modified)
 - Retries with a growing wait between them
 - Verification: a file's size and SHA-256, checked against its download's size and
-  an expected SHA-256 when given, or else the one its last passing verify recorded; a
-  failed verification exits 1
+  an expected SHA-256 given to this or an earlier verify, or else the one its last
+  passing verify recorded; a failed verification exits 1
 - A SQLite record of every download
 - An interactive terminal app, and `download --watch`, that show progress live
 - TOML configuration
