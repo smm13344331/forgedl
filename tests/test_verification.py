@@ -6,6 +6,7 @@ files, and runtime directories. They are appended and never modify the
 existing test files.
 """
 
+import asyncio
 import hashlib
 import time
 from pathlib import Path
@@ -18,7 +19,7 @@ from forgedl.downloader import DownloadManager
 from forgedl.interactive.app import CommandExecutor, InteractiveDashboard
 from forgedl.interactive.app_state import AppState
 from forgedl.interactive.command_interface import ParsedCommand
-from forgedl.models import Download, DownloadStatus
+from forgedl.models import Download, DownloadConfig, DownloadStatus
 from forgedl.service.download_handler import DownloadService
 from forgedl.service.lifecycle import ServiceLifecycle
 from forgedl.utils import format_time
@@ -56,13 +57,15 @@ def _make_download(
     create_file: bool = True,
     extra_output: Path | None = None,
     download_id: int = 1,
+    total_bytes: int | None = -1,
 ) -> Download:
     """Create a destination file plus a download record.
 
     ``payload=None`` with ``create_file=False`` leaves the destination absent;
     an empty ``payload`` creates a zero-byte file. The original download failure
     reason is recorded in ``error`` so the caller can verify it is preserved
-    separately from any verification result.
+    separately from any verification result. ``total_bytes`` is the record's
+    (None: unknown); by default it is the payload's size.
     """
     target = (extra_output or service.database.db_path.parent) / name
     if create_file:
@@ -73,7 +76,7 @@ def _make_download(
         id=download_id,
         url="https://example.com/test.bin",
         output_path=target,
-        total_bytes=size,
+        total_bytes=size if total_bytes == -1 else total_bytes,
         downloaded_bytes=size,
         status=status,
         error=error,
@@ -146,17 +149,121 @@ def test_verify_missing_destination(svc):
 # ---------------------------------------------------------------------------
 # 3. Verification when the destination is empty.
 # ---------------------------------------------------------------------------
-def test_verify_empty_destination(svc):
-    """An empty file is not a valid partial; we must not treat it as verified."""
-    _make_download(svc, "empty.bin", payload=b"", status=DownloadStatus.FAILED)
+@pytest.mark.parametrize("total", [1000, None], ids=["known-total", "unknown-total"])
+def test_verify_empty_destination(svc, total):
+    """An empty file is not a valid partial; we must not treat it as verified:
+    the server said the file has 1,000 bytes, or gave no size, and closed."""
+    _make_download(
+        svc, "empty.bin", payload=b"", status=DownloadStatus.FAILED, total_bytes=total
+    )
 
     result = svc.verify_download({"download_id": 1})
 
     assert result.get("verified") is False
-    assert "empty" in result["verification_error"].lower()
+    assert result["verification_error"] == "Destination file is empty"
     reloaded = svc.database.get_download(1)
     assert reloaded.status == DownloadStatus.FAILED
     assert reloaded.actual_size is None
+
+
+@pytest.mark.parametrize(
+    ("status", "error"),
+    [
+        (DownloadStatus.COMPLETED, None),
+        # The record an earlier verify failed as 'Destination file is empty'.
+        (DownloadStatus.FAILED, "Destination file is empty"),
+    ],
+    ids=["completed", "failed-by-an-earlier-verify"],
+)
+def test_verify_an_empty_file_of_a_download_of_0_bytes(
+    svc, monkeypatch, status, error
+):
+    """#77: a 200 with Content-Length 0 completes with an empty file, its total
+    0 bytes, and verify failed it as 'Destination file is empty', exited 1 and
+    marked it failed. That file is the download's, and passes; its recorded
+    size, 0, is read back as 0, so a second verify writes nothing."""
+    monkeypatch.setattr(time, "time", lambda: 1_767_000_000.0)
+    download = _make_download(svc, "empty.bin", b"", status=status)
+    download.verification_error = error
+    svc.database.update_download(download)
+
+    result = svc.verify_download({"download_id": 1})
+
+    assert result["verified"] is True, result
+    assert (result["sha256"], result["actual_size"]) == (EMPTY_SHA, 0)
+    reloaded = svc.database.get_download(1)
+    assert reloaded.status == DownloadStatus.VERIFIED
+    assert (reloaded.sha256, reloaded.actual_size) == (EMPTY_SHA, 0)
+    assert reloaded.verification_error is None
+
+    writes = []
+    svc.database.update_download = writes.append
+    assert svc.verify_download({"download_id": 1})["verified"] is True
+    assert writes == []
+
+
+def test_an_empty_file_of_0_bytes_with_another_expected_sha256_fails(svc):
+    """An expected SHA-256 is still checked for an empty file of 0 bytes."""
+    _make_download(svc, "empty.bin", b"", status=DownloadStatus.COMPLETED)
+
+    result = svc.verify_download({"download_id": 1, "expected_sha256": _sha(b"x")})
+
+    assert result["verified"] is False
+    assert result["checksum_mismatch"] is True
+    assert result["verification_error"] == "SHA-256 checksum mismatch"
+    assert svc.database.get_download(1).status == DownloadStatus.FAILED
+
+
+def test_verify_a_destination_that_is_a_folder(svc):
+    """#77: verify of a download refused as a folder said 'Cannot read
+    destination file for verification: [Errno 21] Is a directory' and gave
+    the folder's own size, 4,096 bytes, as the file's, where verify --all says
+    'its destination is not a file'. It says so too, with no size."""
+    folder = svc.database.db_path.parent / "a.bin"
+    folder.mkdir()
+    _make_download(
+        svc,
+        "a.bin",
+        b"",
+        error=f"Destination is a folder, not a file: {folder}",
+        create_file=False,
+        total_bytes=None,
+    )
+
+    result = svc.verify_download({"download_id": 1})
+
+    assert result == {
+        "verified": False,
+        "verification_error": f"Destination is not a file: {folder}",
+        "existing_download_error": f"Destination is a folder, not a file: {folder}",
+        "download_id": 1,
+    }
+    reloaded = svc.database.get_download(1)
+    assert reloaded.status == DownloadStatus.FAILED
+    assert reloaded.verification_error == f"Destination is not a file: {folder}"
+    assert reloaded.error == f"Destination is a folder, not a file: {folder}"
+    assert reloaded.actual_size is None
+    assert folder.is_dir()
+
+
+def test_verify_all_names_a_completed_download_s_folder_as_not_a_file(svc):
+    """A completed download whose destination became a folder is an error in
+    verify --all, named as verify names it, never 'Is a directory'."""
+    _make_download(svc, "a.bin", b"x" * 100, status=DownloadStatus.COMPLETED)
+    folder = svc.database.db_path.parent / "a.bin"
+    folder.unlink()
+    folder.mkdir()
+
+    outcome = svc.bulk_verify_downloads({})
+
+    assert outcome["results"] == [
+        {
+            "download_id": 1,
+            "verified": False,
+            "error": f"Destination is not a file: {folder}",
+        }
+    ]
+    assert outcome["summary"]["errors"] == 1
 
 
 # ---------------------------------------------------------------------------
@@ -990,7 +1097,7 @@ def test_verify_all_skips_a_failed_download_whose_path_is_a_folder_or_empty(svc)
     'Cannot read file: [Errno 21] Is a directory', and the empty file a server
     that closed before the first byte leaves was 'Destination file is empty'.
     Both are skipped, say why and are left as they were; a completed download
-    with an empty file is still an error."""
+    whose file was emptied after is still an error."""
     folder = svc.database.db_path.parent / "folder.bin"
     folder.mkdir()
     _make_download(
@@ -1002,13 +1109,28 @@ def test_verify_all_skips_a_failed_download_whose_path_is_a_folder_or_empty(svc)
         download_id=1,
     )
     _make_download(
-        svc, "empty.bin", b"", error="Connection closed", download_id=2
+        svc,
+        "empty.bin",
+        b"",
+        error="Connection closed",
+        download_id=2,
+        total_bytes=1000,
     )
     _make_download(
-        svc, "cut.bin", b"", status=DownloadStatus.CANCELLED, download_id=3
+        svc,
+        "cut.bin",
+        b"",
+        status=DownloadStatus.CANCELLED,
+        download_id=3,
+        total_bytes=None,
     )
     _make_download(
-        svc, "done.bin", b"", status=DownloadStatus.COMPLETED, download_id=4
+        svc,
+        "done.bin",
+        b"",
+        status=DownloadStatus.COMPLETED,
+        download_id=4,
+        total_bytes=1000,
     )
 
     outcome = svc.bulk_verify_downloads({})
@@ -1041,6 +1163,29 @@ def test_verify_all_skips_a_failed_download_whose_path_is_a_folder_or_empty(svc)
         assert skipped.status == status
         assert skipped.verification_error is None
         assert skipped.verified_at is None
+
+
+def test_verify_all_passes_an_empty_file_of_a_download_of_0_bytes(svc):
+    """#77: verify --all listed a completed download of an empty file, its
+    total 0 bytes, as 'Error — Destination file is empty' and exited 1, and
+    skipped it as 'the download failed and its file is empty' once verify had
+    failed it. Its file is the download's: both are checked, and pass."""
+    _make_download(svc, "done.bin", b"", status=DownloadStatus.COMPLETED)
+    failed = _make_download(svc, "failed.bin", b"", download_id=2)
+    failed.verification_error = "Destination file is empty"
+    svc.database.update_download(failed)
+
+    outcome = svc.bulk_verify_downloads({})
+
+    for result in outcome["results"]:
+        assert result["verified"] is True, result
+        assert (result["sha256"], result["size"]) == (EMPTY_SHA, 0)
+    assert outcome["summary"]["verified"] == 2
+    assert outcome["summary"]["skipped"] == outcome["summary"]["errors"] == 0
+    for download_id in (1, 2):
+        record = svc.database.get_download(download_id)
+        assert record.status == DownloadStatus.VERIFIED
+        assert record.verification_error is None
 
 
 @pytest.fixture
@@ -1396,3 +1541,72 @@ async def test_the_app_s_info_shows_the_expected_sha256_a_failed_verify_kept(svc
         "    Verification error: SHA-256 checksum mismatch",
         f"    Expected SHA-256: {mistyped}",
     ]
+
+
+# ---------------------------------------------------------------------------
+# 19. The issue's steps against the service's own downloads (#77).
+# ---------------------------------------------------------------------------
+@pytest.fixture
+async def downloading(svc, monkeypatch):
+    """``svc`` made and configured as the service's start makes it, so the
+    CLI's downloads run in it; waits for them when the test ends."""
+    from forgedl import api
+
+    svc.config = DownloadConfig(retry_attempts=0)
+    svc.download_manager = DownloadManager(
+        progress_callback=svc._create_progress_callbacks(), database=svc.database
+    )
+    svc._configure_download_manager()
+    monkeypatch.setattr(api, "get_lifecycle", lambda: None)
+    monkeypatch.setattr(api, "ensure_service", lambda *args, **kwargs: True)
+    yield svc
+    await asyncio.gather(*svc.download_tasks.values(), return_exceptions=True)
+
+
+async def _finished(service: DownloadService, download_id: int) -> Download:
+    task = service.download_tasks.get(download_id)
+    if task is not None:
+        await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 10)
+    return service.database.get_download(download_id)
+
+
+async def test_cli_verify_of_a_download_of_an_empty_file(
+    downloading, cli_on, tmp_path
+):
+    """#77: download a 0-byte URL; forgedl verify 1. A 200 with Content-Length
+    0 completes with a 0-byte file, but verify --all listed it as 'Error —
+    Destination file is empty' and exited 1, verify 1 said the same, exited 1
+    and marked it failed, and verify --all then skipped it. It passes both."""
+    from .browser_server import FileServer
+
+    server = FileServer({"/empty.bin": b""}).start()
+    target = tmp_path / "empty.bin"
+    try:
+        code, added = cli_on("download", server.url("/empty.bin"), "-o", str(target))
+        record = await _finished(downloading, 1)
+    finally:
+        server.stop()
+    assert code == 0, added
+    assert record.status == DownloadStatus.COMPLETED, record.error
+    assert record.total_bytes == 0
+    assert target.read_bytes() == b""
+
+    verified_line = f"ID 1: Verified (SHA-256: {EMPTY_SHA}, Size: 0 bytes)"
+    code, every = cli_on("verify", "--all", "--yes")
+    assert code == 0, every
+    assert verified_line in every
+    assert "  Errors: 0" in every
+
+    code, one = cli_on("verify", "1")
+    assert code == 0, one
+    assert one[:3] == [
+        "✓ Download 1 verified successfully.",
+        f"  SHA-256: {EMPTY_SHA}",
+        "  Size: 0 bytes",
+    ]
+    assert downloading.database.get_download(1).status == DownloadStatus.VERIFIED
+
+    code, again = cli_on("verify", "--all", "--yes")
+    assert code == 0, again
+    assert verified_line in again
+    assert "  Skipped (no file): 0" in again

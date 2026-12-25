@@ -186,5 +186,17 @@ is made.
   interactive app's `download` refuses it (`Destination is a folder, not a file`). The
   CLI sent the URL's file name as the destination, which the service read as a folder
   to save in; it now sends none, as the app does (#77).
+- `verify` and `verify --all` pass the empty file of a download of 0 bytes: a 200
+  with `Content-Length: 0` completed with a 0-byte file, but `verify --all` listed it
+  as `Error — Destination file is empty` and exited 1, and `verify 1` said the same,
+  exited 1 and marked it failed. An empty file still fails when the download has more
+  bytes or an unknown size. A verified size of 0 is read back as 0, not as unknown
+  (#77).
+- `verify` of a download refused as a folder says
+  `Destination is not a file: PATH` and gives no size: it printed
+  `Cannot read destination file for verification: [Errno 21] Is a directory: ...` and
+  `Actual size: 4,096 bytes`, the folder's own size, where `verify --all` says
+  `its destination is not a file`. `verify --all` names a completed download whose
+  destination became a folder the same way (#77).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

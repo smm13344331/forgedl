@@ -208,6 +208,48 @@ async def test_verify_all_skips_a_download_refused_as_a_folder(
     assert "Errno 21" not in checked.output
 
 
+async def test_verify_names_a_download_refused_as_a_folder_as_not_a_file(
+    service, server, tmp_path, monkeypatch
+) -> None:
+    # #77: mkdir -p d/a.bin; forgedl download URL/a.bin -o d; forgedl verify 1.
+    # verify printed 'Cannot read destination file for verification: [Errno 21]
+    # Is a directory: ...' and 'Actual size: 4,096 bytes', the folder's own
+    # size, while verify --all says 'its destination is not a file'. verify
+    # says so too, gives no size and exits 1; verify --all still skips it.
+    folder = tmp_path / "d"
+    (folder / "a.bin").mkdir(parents=True)
+    url = server.url("/files/a.bin")
+
+    def send(method: str, params: dict):
+        return True, getattr(service, method.lower())(params), None
+
+    monkeypatch.setattr(cli, "console", Console(width=400, color_system=None))
+    monkeypatch.setattr(cli, "client", api.ServiceAPI(send))
+    monkeypatch.setattr(api, "get_lifecycle", lambda: None)
+    monkeypatch.setattr(api, "ensure_service", lambda *args, **kwargs: True)
+    monkeypatch.setattr(api, "is_running", lambda *args: True)
+
+    added = CliRunner().invoke(cli.app, ["download", url, "-o", str(folder)])
+    record = await _finished(service, 1)
+    verified = CliRunner().invoke(cli.app, ["verify", "1"])
+    checked = CliRunner().invoke(cli.app, ["verify", "--all", "--yes"])
+
+    assert added.exit_code == 0, added.output
+    assert record.status == DownloadStatus.FAILED
+    assert verified.exit_code == 1, verified.output
+    assert verified.output.splitlines() == [
+        "✗ Download 1 verification failed: Destination is not a file: "
+        f"{folder / 'a.bin'}"
+    ]
+    assert service.database.get_download(1).verification_error == (
+        f"Destination is not a file: {folder / 'a.bin'}"
+    )
+    assert checked.exit_code == 0, checked.output
+    assert (
+        "ID 1: Skipped — the download failed and its destination is not a file"
+    ) in checked.output.splitlines()
+
+
 @pytest.mark.parametrize("from_file", [False, True], ids=["url", "input-file"])
 async def test_the_cli_without_o_never_saves_in_a_folder_of_the_urls_name(
     service, tmp_path, monkeypatch, from_file

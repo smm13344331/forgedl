@@ -154,7 +154,9 @@ def _handler(server: FileServer):
             start, end = 0, len(data) - 1
             ranged = self.headers.get("Range", "")
             status = 200
-            if ranged.startswith("bytes="):
+            # An empty file has no byte a range could name: as servers do, the
+            # Range is ignored and the answer is a 200 of 0 bytes.
+            if ranged.startswith("bytes=") and data:
                 first, _, last = ranged[len("bytes="):].partition("-")
                 start = int(first) if first else 0
                 end = min(int(last), len(data) - 1) if last else len(data) - 1

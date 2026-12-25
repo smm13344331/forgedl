@@ -256,7 +256,11 @@ forgedl verify [OPTIONS] [DOWNLOAD_ID]
 Check a download's file and record the result. The download must not be pending,
 downloading or verifying. The check:
 
-1. the file exists, can be read and is not empty;
+1. the file exists, is a file (a folder, such as one refused as the destination, is
+   `Destination is not a file: PATH`, with no size), can be read and is not empty,
+   unless the download's file has 0 bytes (a server's 200 with `Content-Length: 0`):
+   such an empty file is the download's, and is checked as any other
+   (`Destination file is empty` otherwise);
 2. its SHA-256 is computed;
 3. its size is the download's size, when that is known, or else the size its last
    passing verify recorded;
@@ -292,8 +296,10 @@ verify compares with the ones the last passing verify recorded. The reasons:
   with nothing there, such as a 404 or one cancelled before it wrote a file, one whose
   destination is a folder (`... and its destination is not a file`) and one that left
   an empty file, as when the server closed before the first byte
-  (`... and its file is empty`). A completed or verified download whose file is gone
-  is a missing file, and fails, and one whose file is empty is an error. Its summary counts the verified, the
+  (`... and its file is empty`); a download of 0 bytes is checked, and its empty file
+  passes. A completed or verified download whose file is gone is a missing file, and
+  fails, and one whose file is empty (when the download has more than 0 bytes) is an
+  error. Its summary counts the verified, the
   checksum mismatches (an expected or a stored SHA-256), the size mismatches, the
   missing files, the files that cannot be read, the ineligible downloads, the
   skipped ones with no file and the errors.

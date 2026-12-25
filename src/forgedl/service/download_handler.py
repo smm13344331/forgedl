@@ -18,6 +18,7 @@ import asyncio
 import hashlib
 import logging
 import os
+import stat
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -1070,7 +1071,24 @@ class DownloadService:
                 "download_id": download_id,
             }
 
-        if size == 0:
+        # A folder (one refused as the destination) or anything else that is
+        # not a file has no file to check: reading it failed with 'Is a
+        # directory' and gave the folder's own size as the file's (#77).
+        if not stat.S_ISREG(stat_result.st_mode):
+            download.verification_error = f"Destination is not a file: {destination}"
+            download.status = DownloadStatus.FAILED
+            self._persist_verification(download)
+            return {
+                "verified": False,
+                "verification_error": download.verification_error,
+                "existing_download_error": original_error,
+                "download_id": download_id,
+            }
+
+        # An empty file is the download's own when its record says the file
+        # has 0 bytes (a 200 with Content-Length 0), and is checked as any
+        # other; else it is what a server that closed at once leaves (#77).
+        if size == 0 and _expected_size(download) != 0:
             download.verification_error = "Destination file is empty"
             download.status = DownloadStatus.FAILED
             self._persist_verification(download)
@@ -1545,8 +1563,14 @@ class DownloadService:
                 "error": str(e),
             }
 
-        # Check if file is empty
-        if size == 0:
+        # Something that is not a file, and an empty file unless the download's
+        # file has 0 bytes, fail as verify fails them.
+        if not stat.S_ISREG(stat_result.st_mode):
+            return {
+                "verified": False,
+                "error": f"Destination is not a file: {destination}",
+            }
+        if size == 0 and _expected_size(download) != 0:
             return {
                 "verified": False,
                 "error": "Destination file is empty",
@@ -1602,15 +1626,16 @@ def _no_file_reason(download: Download) -> str | None:
     A failed or cancelled download with no file of its own at its destination
     has nothing to check: nothing there (a 404, one cancelled before it wrote a
     file), something that is not a file (a folder refused as the destination),
-    or an empty file (a server that closed before the first byte). A completed
-    or verified one whose file is gone is checked, and is a missing file.
+    or an empty file (a server that closed before the first byte) when the
+    download's file has more than 0 bytes or an unknown size. A completed or
+    verified one whose file is gone is checked, and is a missing file.
     """
     if download.status not in (DownloadStatus.FAILED, DownloadStatus.CANCELLED):
         return None
     path = Path(download.output_path)
     try:
         if path.is_file():
-            if path.stat().st_size > 0:
+            if path.stat().st_size > 0 or _expected_size(download) == 0:
                 return None
             why = "its file is empty"
         elif path.exists():
@@ -1638,6 +1663,14 @@ def _verification_values(download: Download) -> tuple:
     )
 
 
+def _expected_size(download: Download) -> int | None:
+    """The size the download's file must have: its ``total_bytes``, else the
+    size its last passing verify recorded, else None (unknown)."""
+    if download.total_bytes is not None:
+        return download.total_bytes
+    return download.actual_size
+
+
 def _integrity_failure(download: Download, size: int, sha256: str) -> dict | None:
     """Why a file of ``size`` bytes with this SHA-256 is not the download's,
     or None when it matches every reference the record holds.
@@ -1649,9 +1682,7 @@ def _integrity_failure(download: Download, size: int, sha256: str) -> dict | Non
     flag: ``size_mismatch``, ``checksum_mismatch`` (the expected SHA-256) or
     ``sha256_changed`` (the recorded one, given as ``stored_sha256``).
     """
-    expected_size = download.total_bytes
-    if expected_size is None:
-        expected_size = download.actual_size
+    expected_size = _expected_size(download)
     if expected_size is not None and size != expected_size:
         return {
             "size_mismatch": True,
