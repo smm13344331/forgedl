@@ -215,7 +215,8 @@ class DownloadDatabase:
             created_at=row["created_at"],
             updated_at=row["updated_at"],
             chunks=chunks if chunks is not None else [],
-            actual_size=row["actual_size"] if "actual_size" in row.keys() and row["actual_size"] else None,
+            # 0 is the size of a verified empty file, so it is kept (#77).
+            actual_size=row["actual_size"] if "actual_size" in row.keys() else None,
             verified_size=row["verified_size"] if "verified_size" in row.keys() and row["verified_size"] else None,
             sha256=row["sha256"] if "sha256" in row.keys() else None,
             expected_sha256=row["expected_sha256"] if "expected_sha256" in row.keys() else None,
