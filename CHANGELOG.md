@@ -261,5 +261,12 @@ is made.
   download URL` does: each failed at once with `File already exists and cannot be
   safely resumed: .`, since the service recorded a request with no destination, or
   an empty one, as `.`, its own folder (#53).
+- `verify --all` records every failure as `verify` does: a verified download whose
+  file was then deleted, emptied, made unreadable or replaced by a folder was named
+  as failed, but kept `verified ✓` in `list` and `Status: VERIFIED` with the old
+  SHA-256 and size in `info`, and `info` of a completed one showed
+  `Verification: Not performed`. Each is now `failed ✗`, and `info` says
+  `Status: FAILED` with the reason. A later `verify --all` checks such a download
+  again, so a file still gone is still a missing file, not skipped (#65).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD
