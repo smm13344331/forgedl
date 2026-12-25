@@ -408,6 +408,85 @@ async def test_the_cli_cancels_a_running_download_and_retries_it(
     assert service.downloader.started == [1, 1]
 
 
+# -- a task stopped before it first ran (#69) --------------------------------
+
+# A command that starts a task, then one that stops it, both in one turn of the
+# service's loop, as two requests sent in one write on one connection: the
+# download's state first, the two methods, its state after and the --all that
+# then takes it again, with the status its result gives.
+STARTED_AND_STOPPED = {
+    "retry-cancel": (
+        S.FAILED, "retry_download", "cancel_download", S.CANCELLED,
+        "bulk_retry_downloads", "submitted",
+    ),
+    "resume-pause": (
+        S.PAUSED, "resume_download", "pause_download", S.PAUSED,
+        "bulk_resume_downloads", "resumed",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", STARTED_AND_STOPPED)
+async def test_a_task_stopped_before_it_first_ran_is_not_kept(service, case) -> None:
+    # The task never entered _run_download, so its finally never dropped it:
+    # 'Active downloads: 1' with nothing running, and retry --all and resume
+    # --all skipped the download as 'already active'.
+    status, start, stop, after, every, taken = STARTED_AND_STOPPED[case]
+    service.add(status)
+
+    getattr(service.service, start)({"download_id": 1})
+    task = service.service.download_tasks[1]
+    getattr(service.service, stop)({"download_id": 1})
+    await asyncio.gather(task, return_exceptions=True)
+    await asyncio.sleep(0)
+
+    assert task.cancelled()
+    assert service.downloader.started == []
+    assert service.service.download_tasks == {}
+    assert service.service.health({})["active_downloads"] == 0
+    assert service.record().status == after
+    reply = getattr(service.service, every)({})
+    assert reply["results"] == [{"download_id": 1, "status": taken}]
+
+
+async def test_retry_then_cancel_in_one_write_leaves_no_active_download(
+    service,
+) -> None:
+    # The line's steps over the socket: RETRY then CANCEL in one write.
+    from forgedl.service.framing import decode_payload, encode_frame, read_frame_async
+    from forgedl.service.ipc import IPC_TYPE_REQUEST, IPCServer
+
+    service.add(S.FAILED)
+    socket_path = service.service.lifecycle.get_socket_path()
+    ipc = IPCServer(socket_path, lambda: service.service, stream=service.service.stream)
+    await ipc.start()
+    reader, writer = await asyncio.open_unix_connection(str(socket_path))
+    try:
+        writer.write(
+            b"".join(
+                encode_frame(
+                    IPC_TYPE_REQUEST,
+                    {"id": method, "method": method, "params": {"download_id": 1}},
+                )
+                for method in ("RETRY_DOWNLOAD", "CANCEL_DOWNLOAD")
+            )
+        )
+        await writer.drain()
+        replies = [decode_payload((await read_frame_async(reader))[1]) for _ in "rc"]
+        await asyncio.sleep(0.05)  # the cancelled task ends
+    finally:
+        writer.close()
+        ipc.stop()
+
+    assert [r["result"] for r in replies] == [
+        {"status": "scheduled"},
+        {"status": "cancelled"},
+    ]
+    assert service.service.download_tasks == {}
+    assert service.service.health({})["active_downloads"] == 0
+    assert service.record().status == S.CANCELLED
+
+
 # -- retry and the file at the destination (#69) -----------------------------
 
 RETRIES = {

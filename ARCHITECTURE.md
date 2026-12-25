@@ -368,6 +368,11 @@ folder to save in, so its path's parent is always the service's folder (#84).
 - Every task runs one coroutine, `_run_download`, whichever command started it. A task
   that a newer one has replaced in `download_tasks` (a `retry` given while it was
   still ending) records nothing when it ends.
+- A task leaves `download_tasks` when it ends, unless a newer one has replaced it. One
+  cancelled before it first ran, as a `cancel` or `pause` handled in the same turn of
+  the loop as the `retry` or `resume` that started it (two requests in one write),
+  never enters `_run_download`; its done callback (`_forget_task`) drops it, so it is
+  not counted as active nor skipped by `--all` as `already active` (#69).
 
 The destination is used as the client sent it: the service resolves a relative path
 against its own working folder, the folder it was started from (#37).

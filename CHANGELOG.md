@@ -235,5 +235,10 @@ is made.
   resumed`, exit 1) though the partial file is the download's own, and only deleting
   the file let it run. A file the download did not write is still never overwritten
   (#69).
+- A download whose retry or resume is followed at once by a cancel or a pause, both
+  handled in one turn of the service's loop (two requests in one write), is no longer
+  kept as running: `service status` showed `Active downloads: 1` with nothing running,
+  and `retry --all` and `resume --all` skipped it as `already active` until a single
+  `retry`, `resume` or a restart (#69).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

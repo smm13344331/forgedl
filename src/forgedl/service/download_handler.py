@@ -596,10 +596,22 @@ class DownloadService:
     # -- a download's task -------------------------------------------------------
     def _start_task(self, download: Download, config: DownloadConfig) -> asyncio.Task:
         """Run ``download`` in a task of its own, held in :attr:`download_tasks`
-        until it ends."""
+        until it ends.
+
+        A task cancelled before it first runs (a cancel or a pause handled in
+        the same turn of the loop as the retry or resume that started it)
+        never enters :meth:`_run_download`, so its ``finally`` never drops
+        it; its done callback does (#69)."""
         task = asyncio.create_task(self._run_download(download, config))
         self.download_tasks[download.id] = task
+        task.add_done_callback(lambda ended: self._forget_task(download.id, ended))
         return task
+
+    def _forget_task(self, download_id: int, task: asyncio.Task) -> None:
+        """Drop ``task``, which ended, from :attr:`download_tasks`, unless
+        another has replaced it there."""
+        if self.download_tasks.get(download_id) is task:
+            del self.download_tasks[download_id]
 
     def _holds_current_task(self, download_id: int) -> bool:
         """Whether the running task is the one :attr:`download_tasks` holds for

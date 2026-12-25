@@ -68,7 +68,8 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
 - `cancel` of a running download leaves it cancelled, with `Cancelled by user`, and
   `retry` starts it again; `pause` of one leaves it paused, to resume (#38). From a
   server with no byte ranges and no ETag or Last-Modified, `retry` starts its partial
-  file over (#69).
+  file over (#69). A cancel or pause handled in the same turn of the loop as the retry
+  or resume it follows leaves no download counted as active (#69).
 
 ### The event stream
 
