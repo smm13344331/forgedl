@@ -5,7 +5,6 @@ and print what it returns.
 """
 
 import logging
-import time
 from pathlib import Path
 from typing import NoReturn
 
@@ -27,7 +26,7 @@ from .downloader import DownloadManager  # noqa: F401  (tests patch cli.Download
 from .markup import escape as _escape
 from .models import ChunkStatus
 from .progress import DownloadProgress
-from .utils import is_http_url, read_url_file
+from .utils import format_time, is_http_url, read_url_file
 
 
 def _hide_flag_types() -> None:
@@ -93,16 +92,6 @@ def _forgedl(
     ),
 ) -> None:
     """A simple and reliable command-line download manager."""
-
-
-def _when(timestamp: float | None) -> str:
-    """Return a Unix time as the local date and time: ``2026-12-24 14:05:29``.
-
-    A time the service did not send is ``Unknown``.
-    """
-    if timestamp is None:
-        return "Unknown"
-    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(timestamp))
 
 
 def _fail(exc: api.ServiceError) -> NoReturn:
@@ -743,8 +732,8 @@ def info(
         console.print("[bold]Total:[/] Unknown")
 
     console.print(f"[bold]Error:[/] {_escape(item.error or 'None')}")
-    console.print(f"[bold]Created:[/] {_when(item.created_at)}")
-    console.print(f"[bold]Updated:[/] {_when(item.updated_at)}")
+    console.print(f"[bold]Created:[/] {format_time(item.created_at)}")
+    console.print(f"[bold]Updated:[/] {format_time(item.updated_at)}")
 
     # Verification info: a verify that failed shows why, never VERIFIED, even
     # when an earlier one passed.
@@ -753,11 +742,11 @@ def info(
         console.print("  Status: [red]FAILED[/]")
         console.print(f"  Verification error: {_escape(str(item.verification_error))}")
         if item.verified_at:
-            console.print(f"  Last passed: {_when(item.verified_at)}")
+            console.print(f"  Last passed: {format_time(item.verified_at)}")
     elif item.verified_at:
         console.print("\n[bold]Verification:[/]")
         console.print("  Status: [green]VERIFIED[/]")
-        console.print(f"  Verified at: {_when(item.verified_at)}")
+        console.print(f"  Verified at: {format_time(item.verified_at)}")
 
         if item.sha256:
             console.print(f"  SHA-256: {_escape(item.sha256)}")
@@ -1129,7 +1118,7 @@ def verify(
             if result.actual_size is not None:
                 console.print(f"  Size: {result.actual_size:,} bytes")
             if result.verified_at:
-                console.print(f"  Verified at: {_when(result.verified_at)}")
+                console.print(f"  Verified at: {format_time(result.verified_at)}")
             if result.existing_download_error:
                 console.print(
                     "  [dim]Original download failure: "

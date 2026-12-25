@@ -12,11 +12,16 @@ from pathlib import Path
 
 import pytest
 
+from forgedl.api import AsyncServiceAPI
 from forgedl.database import DownloadDatabase
 from forgedl.downloader import DownloadManager
+from forgedl.interactive.app import CommandExecutor, InteractiveDashboard
+from forgedl.interactive.app_state import AppState
+from forgedl.interactive.command_interface import ParsedCommand
 from forgedl.models import Download, DownloadStatus
 from forgedl.service.download_handler import DownloadService
 from forgedl.service.lifecycle import ServiceLifecycle
+from forgedl.utils import format_time
 
 # SHA-256 of the empty input, used as a clearly-wrong checksum in tests.
 EMPTY_SHA = hashlib.sha256(b"").hexdigest()
@@ -1138,3 +1143,111 @@ def test_cli_verify_all_with_a_download_that_got_404(tmp_path, monkeypatch):
     finally:
         api.stop_service()
         server.stop()
+
+
+# ---------------------------------------------------------------------------
+# 17. The interactive app's verify and info say why a verify failed (#66).
+# ---------------------------------------------------------------------------
+class _AppProducer:
+    """The app's producer, its requests answered by ``service``'s handlers."""
+
+    def __init__(self, service: DownloadService) -> None:
+        handlers = {
+            "VERIFY_DOWNLOAD": service.verify_download,
+            "GET_DOWNLOAD": service.get_download,
+        }
+
+        async def send(method: str, params: dict):
+            return True, handlers[method](params), None
+
+        self.api = AsyncServiceAPI(send)
+
+
+async def _app_shows(service: DownloadService, text: str) -> list[str]:
+    """The lines the app's output area shows for the command ``text``."""
+    dashboard = InteractiveDashboard(app_state=AppState())
+    command, *args = text.split()
+    parsed = ParsedCommand(raw=text, command=command, args=args)
+    executor = CommandExecutor(_AppProducer(service))
+    dashboard._emit_feedback(await executor.execute(parsed, None))
+    drawn = dashboard._render(dashboard.state.snapshot).plain.splitlines()
+    return drawn[drawn.index("Output:") + 1 :]
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        (
+            lambda path: path.write_bytes(b"x" * 5000),
+            "Size mismatch: expected 10240 bytes, the file has 5000",
+        ),
+        (
+            lambda path: path.write_bytes(b"y" * 10240),
+            "SHA-256 changed since the last verify",
+        ),
+        (lambda path: path.unlink(), "Destination file does not exist: {path}"),
+    ],
+    ids=["truncated", "changed", "missing"],
+)
+async def test_the_app_says_why_a_verify_failed(svc, change, reason):
+    """#66: the app's verify of a file that fails printed
+    ``Error verify download #1: None`` and its info no verification; both
+    now give the reason, as the CLI's verify and info do."""
+    download = _make_download(
+        svc, "kept.bin", b"x" * 10240, status=DownloadStatus.COMPLETED
+    )
+    assert svc.verify_download({"download_id": 1})["verified"] is True
+    passed = format_time(svc.database.get_download(1).verified_at)
+    change(download.output_path)
+    reason = reason.format(path=download.output_path)
+
+    verified = await _app_shows(svc, "verify 1")
+    info = await _app_shows(svc, "info 1")
+
+    assert verified[0] == f"Download #1 verification failed: {reason}"
+    assert info[-4:] == [
+        "  Verification:",
+        "    Status: FAILED",
+        f"    Verification error: {reason}",
+        f"    Last passed: {passed}",
+    ]
+    assert not any("None" in line for line in verified + info)
+
+
+async def test_the_app_gives_a_failed_file_s_size_and_sha256(svc):
+    """#66: as the CLI's verify, the app gives the size and the SHA-256 of a
+    file that failed, and the SHA-256 it was compared with."""
+    payload = b"original-content-of-the-file"
+    download = _make_download(svc, "text.txt", payload, status=DownloadStatus.COMPLETED)
+    assert svc.verify_download({"download_id": 1})["verified"] is True
+    changed = b"X" + payload[1:]
+    download.output_path.write_bytes(changed)
+
+    shown = await _app_shows(svc, "verify 1")
+
+    assert shown == [
+        "Download #1 verification failed: SHA-256 changed since the last verify",
+        f"  Actual size: {len(changed)} bytes",
+        f"  Calculated SHA-256: {_sha(changed)}",
+        f"  Stored SHA-256:     {_sha(payload)}",
+    ]
+
+
+async def test_the_app_s_info_of_a_verified_and_an_unverified_download(svc):
+    """#66: the app's info shows a download's verification as the CLI's does."""
+    payload = b"verified-content"
+    _make_download(svc, "good.bin", payload, status=DownloadStatus.COMPLETED)
+
+    assert (await _app_shows(svc, "info 1"))[-1] == "  Verification: Not performed"
+
+    assert await _app_shows(svc, "verify 1") == [
+        f"Verified download #1: SHA-256={_sha(payload)}"
+    ]
+    verified_at = format_time(svc.database.get_download(1).verified_at)
+    assert (await _app_shows(svc, "info 1"))[-5:] == [
+        "  Verification:",
+        "    Status: VERIFIED",
+        f"    Verified at: {verified_at}",
+        f"    SHA-256: {_sha(payload)}",
+        f"    Actual size: {len(payload)} bytes",
+    ]

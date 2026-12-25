@@ -124,6 +124,12 @@ is made.
 - `cancel` of a running download leaves it cancelled, with `Cancelled by user`, and
   `retry` starts it again; its task ended by writing it paused, over the cancel, and
   `retry` then refused it (#38).
+- The interactive app's `clear` empties the output area, as Ctrl+L does: it left the
+  answers there and added `Output cleared.` under them (#66).
+- The interactive app's `verify` of a file that fails says why, with the file's size
+  and SHA-256, and its `info` shows the download's verification, as the CLI's `verify`
+  and `info` do: a truncated, changed or missing file printed
+  `Error verify download #N: None` (#66).
 - `service stop` and `service restart` succeed while a download runs: their
   `--timeout` goes to the service, which lets running downloads finish that long
   (5 s by default for `stop`, 10 s for `restart`), then pauses the rest and exits,

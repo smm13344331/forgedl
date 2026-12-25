@@ -3,12 +3,13 @@
 
 The CLI, the interactive app and the service share these, so none of them
 imports another's front end: where the database lives, the next download id,
-a URL's file name and reading a file of URLs.
+a URL's file name, reading a file of URLs and how a time is shown.
 """
 
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -30,6 +31,16 @@ def format_bytes(size: int | None) -> str:
         size /= 1024
 
     return f"{size:.1f} PB"
+
+
+def format_time(timestamp: float | None) -> str:
+    """Return a Unix time as the local date and time: ``2026-12-24 14:05:29``.
+
+    A time the service did not send is ``Unknown``.
+    """
+    if timestamp is None:
+        return "Unknown"
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(timestamp))
 
 
 def calculate_progress(total: int | None, downloaded: int) -> float:
