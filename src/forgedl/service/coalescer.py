@@ -12,10 +12,11 @@ download that changed, carrying the chunks that changed in it.
   chunks change.
 - Nothing changes, nothing is sent: no timer runs while no change waits.
 - A download whose last update had a speed gets one more once it has been
-  quiet for a speed window (the telemetry's ``SPEED_WINDOW``): its bytes have
-  stopped, and that update carries a speed of nothing. A stall sends no
-  report, so without it a client kept the last speed for as long as the stall
-  lasted.
+  quiet for a speed window (the telemetry's ``SPEED_WINDOW``), and another
+  each window after while that update still has one (the telemetry keeps the
+  speed of bytes that come in bursts further apart). Once its bytes have
+  stopped, that update carries a speed of nothing. A stall sends no report,
+  so without it a client kept the last speed for as long as the stall lasted.
 
 The coalescer keeps no numbers of its own. When it sends, it asks the service
 to build each update (:meth:`DownloadService._progress_update`) from the live
@@ -57,7 +58,7 @@ class ProgressCoalescer:
     :param interval: Seconds between two updates of a download.
     :param quiet: Seconds after an update with a speed that a download which
         changed no more gets its next one, so a stalled download's speed falls
-        to nothing.
+        to nothing once the telemetry drops it.
     :param clock: The time in seconds; the event loop's clock by default.
     :param schedule: Runs a callback after a delay; the event loop's
         ``call_later`` by default. A test gives a clock and a schedule of its

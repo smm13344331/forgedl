@@ -45,6 +45,9 @@ SLICE = 64 * 1024
 PAUSE = 0.02  # seconds between two slices: about 0.7 s for the file
 CUT = 300_000  # bytes the first transfer of /cut/ sends before it drops
 HELD = 1024 * 1024  # bytes a transfer of /held/ sends before it holds
+BURST = 16 * 1024  # bytes a transfer of /bursts/ sends at once, BURSTS times,
+BURSTS = 3
+BURST_GAP = 1.5  # seconds apart: longer than the service's speed window
 ETAG = '"one-stream"'
 LAST_MODIFIED = "Wed, 21 Oct 2026 07:28:00 GMT"
 
@@ -66,7 +69,9 @@ class OneStreamServer:
     - ``cut-plain``: as ``cut``, with no ETag and no Last-Modified date;
     - ``held``: as ``norange``, but each transfer stops after :data:`HELD`
       bytes and holds its connection open, sending nothing, until
-      :attr:`released` is set.
+      :attr:`released` is set;
+    - ``bursts``: as ``norange``, but each transfer sends :data:`BURST` bytes
+      :data:`BURSTS` times, :data:`BURST_GAP` apart, before the rest.
 
     A kind in :attr:`gone` answers 404, as a link that no longer serves.
     """
@@ -110,7 +115,7 @@ class OneStreamServer:
             headers["Content-Length"] = str(len(body))
         if kind == "gzip":
             headers["Content-Encoding"] = "gzip"
-        if kind in ("norange", "cut", "held"):
+        if kind in ("norange", "cut", "held", "bursts"):
             headers["ETag"] = ETAG
             headers["Last-Modified"] = LAST_MODIFIED
 
@@ -129,7 +134,11 @@ class OneStreamServer:
 
         sent = 0
         try:
-            for offset in range(0, len(body), SLICE):
+            while kind == "bursts" and transfer and sent < BURSTS * BURST:
+                await response.write(body[sent : sent + BURST])
+                sent += BURST
+                await asyncio.sleep(BURST_GAP)
+            for offset in range(sent, len(body), SLICE):
                 piece = body[offset : offset + SLICE]
                 if kind == "held" and transfer and offset == HELD:
                     await self.released.wait()
@@ -303,15 +312,10 @@ async def test_the_watch_bar_moves_and_ends_on_the_file(
     assert task.completed == task.total == len(PAYLOAD)
 
 
-async def test_the_watch_bar_shows_no_speed_while_the_stream_holds(
-    service, server, tmp_path
-):
-    """#90: a download in one stream whose server stops after 1 MiB and holds
-    the connection. ``download --watch``'s bar showed the last speed it had
-    (255.7 kB/s) for as long as the hold lasted, since a stall sends no
-    report. About a second after the last bytes it shows ``0 bytes/s`` at
-    1 MiB; once the server sends again the bar ends on the file."""
-    dl_id = await _add_download(service, server.url("held"), tmp_path, "held.bin")
+def _speed_watch(service, dl_id: int):
+    """``download --watch``'s handler for one download; the list it fills
+    with (when, the bar's bytes, its speed) at each message it handles; and
+    its watch loop, run off the service's loop until the download ends."""
     handler = WatchProgressHandler(Console(file=io.StringIO()), service.get_socket_path())
     handler.EVENT_WAIT = 0.2
     [speed_column] = [
@@ -345,6 +349,19 @@ async def test_the_watch_bar_shows_no_speed_while_the_stream_holds(
         finally:
             handler.stop()
 
+    return handler, seen, watch
+
+
+async def test_the_watch_bar_shows_no_speed_while_the_stream_holds(
+    service, server, tmp_path
+):
+    """#90: a download in one stream whose server stops after 1 MiB and holds
+    the connection. ``download --watch``'s bar showed the last speed it had
+    (255.7 kB/s) for as long as the hold lasted, since a stall sends no
+    report. About a second after the last bytes it shows ``0 bytes/s`` at
+    1 MiB; once the server sends again the bar ends on the file."""
+    dl_id = await _add_download(service, server.url("held"), tmp_path, "held.bin")
+    handler, seen, watch = _speed_watch(service, dl_id)
     watching = asyncio.ensure_future(asyncio.to_thread(watch))
     deadline = time.monotonic() + 20
     while not (seen and seen[-1][1:] == (HELD, "0 bytes/s")):
@@ -360,6 +377,29 @@ async def test_the_watch_bar_shows_no_speed_while_the_stream_holds(
     task = handler.progress.tasks[0]
     assert task.completed == task.total == len(PAYLOAD)
     assert (tmp_path / "held.bin").read_bytes() == PAYLOAD
+
+
+async def test_the_watch_bar_keeps_the_speed_of_bytes_in_bursts(
+    service, server, tmp_path
+):
+    """#90: a server that sends 16 KiB at a time, 1.5 s apart, longer than
+    the speed window. ``download --watch``'s speed fell to ``0 bytes/s`` a
+    second after each burst and came back at the next; from the second burst
+    on it keeps their speed between them, and the bar ends on the file."""
+    dl_id = await _add_download(service, server.url("bursts"), tmp_path, "bursts.bin")
+    handler, seen, watch = _speed_watch(service, dl_id)
+    await asyncio.to_thread(watch)
+
+    assert dl_id in handler.completed_downloads
+    between = [
+        (round(at - seen[0][0], 2), done, speed)
+        for at, done, speed in seen
+        if 2 * BURST <= done <= BURSTS * BURST
+    ]
+    # Each burst's update and the one a second after it, with its speed.
+    assert len(between) >= 2 * (BURSTS - 1), seen
+    assert all(speed not in ("?", "0 bytes/s") for *_, speed in between), between
+    assert (tmp_path / "bursts.bin").read_bytes() == PAYLOAD
 
 
 @pytest.mark.parametrize("kind", ["cut", "cut-plain"])

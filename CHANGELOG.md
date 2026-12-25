@@ -396,5 +396,12 @@ is made.
   Verification, as every other verified download shows its size and as `verify`
   printed `Size: 0 bytes`: it took a size of 0 for none and showed no line. The
   interactive app's `info` does the same (#90).
+- `download --watch` keeps the speed of a download whose bytes come in bursts
+  seconds apart between them: from a server sending 16 KiB every 2 s it read
+  `8.2 kB/s`, `0 bytes/s`, `8.2 kB/s`... as the speed fell to nothing a second
+  after each burst, and the app's speed came and went too. A download keeps its
+  speed until it has reported nothing for twice the longest wait between its
+  recent reports, and a stalled stream still shows `0 bytes/s` a second after its
+  last bytes (#90).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

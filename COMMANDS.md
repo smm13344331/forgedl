@@ -125,7 +125,9 @@ download completes, fails, is cancelled or is removed. A download in chunks move
 bar as its chunks write, not only when one ends, and its speed is the one the service
 measures over the last second, shown from the first bytes (#42). A download whose
 bytes stop, as when its server holds the connection and sends nothing, shows
-`0 bytes/s` about a second after its last bytes (#90). A download in one
+`0 bytes/s` about a second after its last bytes (#90); one whose bytes come in
+bursts seconds apart keeps their speed between them, until twice the longest wait
+between them has passed with none. A download in one
 stream (a server without byte ranges, a compressed or a chunked answer) moves the bar
 as it arrives too, with no total until it completes when the server gave no size; a
 completed download's bar ends on its file's size. A download that fails, or whose

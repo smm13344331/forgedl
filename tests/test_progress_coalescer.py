@@ -232,7 +232,8 @@ class TestCoalescer:
 
     def test_a_quiet_update_that_still_has_a_speed_waits_again(self) -> None:
         """A quiet update that still carries a speed (its timer fired a hair
-        early) asks for one more, a ``quiet`` later."""
+        early, or the telemetry keeps the speed of bytes that come in bursts
+        seconds apart) asks for one more, a ``quiet`` later."""
         fake, sent = FakeTime(), []
         speeds = iter([5000.0, 5000.0, 0.0])
 
