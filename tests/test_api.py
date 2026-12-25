@@ -188,6 +188,11 @@ class TestRequests:
         assert result.size_mismatch is False
         larger = api.Verification.from_reply(4, {"verified": False, "size_mismatch": True})
         assert larger.size_mismatch is True
+        assert (result.sha256_changed, result.stored_sha256) == (False, None)
+        changed = api.Verification.from_reply(
+            4, {"verified": False, "sha256_changed": True, "stored_sha256": "ee"}
+        )
+        assert (changed.sha256_changed, changed.stored_sha256) == (True, "ee")
         queued = api.Verification.from_reply(4, {"verification_in_progress": True})
         assert queued.in_progress and queued.verified is None
         assert api.Verification.from_reply(4, None).verified is None
@@ -209,6 +214,43 @@ class TestRequests:
         assert outcome.items[1].reason == "unknown"
         assert (outcome.summary.paused, outcome.summary.failed) == (1, 0)
         assert api.BulkResult.from_reply(None) == api.BulkResult()
+
+    def test_a_bulk_verify_names_each_failure(self) -> None:
+        """#36: verify --all's size and stored SHA-256 failures, and their count."""
+        wire = Wire(
+            BULK_VERIFY_DOWNLOADS=ok(
+                {
+                    "results": [
+                        {
+                            "download_id": 1,
+                            "verified": False,
+                            "size_mismatch": True,
+                            "expected_size": 10,
+                            "size": 6,
+                            "error": "Size mismatch: expected 10 bytes, the file has 6",
+                        },
+                        {
+                            "download_id": 2,
+                            "verified": False,
+                            "sha256_changed": True,
+                            "sha256": "aa",
+                            "stored_sha256": "bb",
+                        },
+                    ],
+                    "summary": {"size_mismatches": 1, "invalid_checksums": 1},
+                }
+            )
+        )
+        outcome = api.ServiceAPI(wire).verify_all()
+        size, changed = outcome.items
+        assert (size.size_mismatch, size.expected_size, size.size) == (True, 10, 6)
+        assert size.error == "Size mismatch: expected 10 bytes, the file has 6"
+        assert (changed.sha256_changed, changed.stored_sha256) == (True, "bb")
+        assert not (size.sha256_changed or changed.size_mismatch)
+        assert (outcome.summary.size_mismatches, outcome.summary.invalid_checksums) == (
+            1,
+            1,
+        )
 
     def test_flush_finds_and_deletes(self) -> None:
         wire = Wire(

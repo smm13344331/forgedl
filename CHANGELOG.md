@@ -97,6 +97,13 @@ is made.
   than its total is read capped at its total, with a warning, so it blocks no other,
   and `flush` reports a list it could not read as an error, not as
   `No downloads to delete.` (#35).
+- `verify` and `verify --all` fail a file smaller than its download with a size
+  mismatch, and, with no expected SHA-256, a file whose SHA-256 changed since its last
+  passing verify; both passed, and wrote the file's size and SHA-256 into the record.
+  A failed verification no longer writes them, `verify --all` names each failure and
+  why and marks the download failed as `verify` does, and every failed verification
+  exits 1: a checksum mismatch exited 0. `list` and `info` show a download whose last
+  verify failed as failed (`✗`), not verified (#36).
 - The browser extension's popup counts every download being fetched, and adds up
   their speed, also those its list leaves out: with 3,600 downloading at once it said
   `3600 downloads · 3428 active`. Its list fits those being fetched before those

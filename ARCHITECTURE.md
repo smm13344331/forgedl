@@ -354,20 +354,31 @@ destination file at once, on the service's loop:
 
 1. the file exists, can be read and is not empty;
 2. its SHA-256 (read 8 KiB at a time);
-3. when the download's `total_bytes` is known, that the file is not larger: a larger
-   one fails with `size_mismatch` in the answer (the CLI then exits 1), and its size
-   is not written as the download's `downloaded_bytes`, which never exceeds
-   `total_bytes` (#35);
-4. when an expected SHA-256 is given (and recorded), that it matches.
+3. that its size is the download's `total_bytes`, or when that is unknown the
+   `actual_size` its last passing verify recorded: another fails with
+   `size_mismatch` in the answer (#35, #36);
+4. when an expected SHA-256 is given (and recorded), that it matches
+   (`checksum_mismatch`); when none is, that it is the `sha256` its last passing
+   verify recorded, if any (`sha256_changed`, with that one as `stored_sha256`) (#36).
 
+Steps 3 and 4 are one function, `_integrity_failure`, that both verify requests use.
 A file that passes makes the download verified, with its size, SHA-256 and time; one
 that fails makes it failed, with `verification_error`, and keeps its original `error`.
-Either is published (`verified` or `error`). A smaller file is not caught, so a
-truncated file passes (#36).
+Either is published (`verified` or `error`). A failure writes no size or SHA-256 of
+the file into the record: `actual_size` and `sha256` stay the last pass's, the
+reference of the next verify, and `downloaded_bytes` never exceeds `total_bytes`
+(#35). A verify that passes is written unless it changes no verification value. The
+CLI exits 1 on any failed verification.
 
 `BULK_VERIFY_DOWNLOADS` checks every completed, verified, failed and cancelled
-download's file the same way, without step 3, and reports one result for each, and a
-summary.
+download's file the same way and reports one result for each, its flag and `error`
+saying why one failed, and a summary (`size_mismatches` among its counts). A pass and
+a failed size or SHA-256 check are written as verify writes them; a missing, empty or
+unreadable file is only reported. The CLI exits 1 when any failed.
+
+`verified_at` stays the time of the last pass after a failure, so the CLI's `list` and
+`info` show a download with a `verification_error` as failed (`✗`, `FAILED`), never
+as verified.
 
 ### 6.5 The database's locks
 

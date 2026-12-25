@@ -191,7 +191,9 @@ class Verification:
 
     ``verified`` is None when the reply said neither yes nor no; with
     ``in_progress`` the result comes later (``info``). ``size_mismatch``: the
-    file is larger than the download's known size.
+    file's size is not the download's known size. ``sha256_changed``: with no
+    expected SHA-256, the file's is not ``stored_sha256``, the one its last
+    passing verify recorded.
     """
 
     download_id: int
@@ -199,6 +201,8 @@ class Verification:
     already_verified: bool = False
     verified: bool | None = None
     size_mismatch: bool = False
+    sha256_changed: bool = False
+    stored_sha256: str | None = None
     sha256: str | None = None
     expected_sha256: str | None = None
     actual_size: int | None = None
@@ -215,6 +219,8 @@ class Verification:
             already_verified=reply.get("already_verified") is not None,
             verified=bool(reply["verified"]) if "verified" in reply else None,
             size_mismatch=bool(reply.get("size_mismatch")),
+            sha256_changed=bool(reply.get("sha256_changed")),
+            stored_sha256=reply.get("stored_sha256"),
             sha256=reply.get("sha256"),
             expected_sha256=reply.get("expected_sha256"),
             actual_size=reply.get("actual_size"),
@@ -229,7 +235,9 @@ class BulkItem:
     """One download in the answer to an ``--all`` operation.
 
     ``status`` is what was done to it (``paused``, ``resumed``, ``submitted``,
-    ``skipped``, ``failed``); a verify gives ``verified`` and the flags instead.
+    ``skipped``, ``failed``); a verify gives ``verified`` and the flags instead
+    (as :class:`Verification`'s; ``expected_size`` with ``size_mismatch``),
+    and ``error`` says why one failed.
     """
 
     download_id: int | None
@@ -238,10 +246,14 @@ class BulkItem:
     verified: bool = False
     sha256: str | None = None
     expected_sha256: str | None = None
+    stored_sha256: str | None = None
     size: int | None = None
+    expected_size: int | None = None
     missing_file: bool = False
     inaccessible: bool = False
     checksum_mismatch: bool = False
+    size_mismatch: bool = False
+    sha256_changed: bool = False
     error: str | None = None
 
     @classmethod
@@ -253,10 +265,14 @@ class BulkItem:
             verified=bool(data.get("verified")),
             sha256=data.get("sha256"),
             expected_sha256=data.get("expected_sha256"),
+            stored_sha256=data.get("stored_sha256"),
             size=data.get("size"),
+            expected_size=data.get("expected_size"),
             missing_file=bool(data.get("missing_file")),
             inaccessible=bool(data.get("inaccessible")),
             checksum_mismatch=bool(data.get("checksum_mismatch")),
+            size_mismatch=bool(data.get("size_mismatch")),
+            sha256_changed=bool(data.get("sha256_changed")),
             error=data.get("error"),
         )
 
@@ -273,6 +289,7 @@ class BulkSummary:
     failed: int = 0
     verified: int = 0
     invalid_checksums: int = 0
+    size_mismatches: int = 0
     missing_files: int = 0
     inaccessible: int = 0
     ineligible: int = 0
