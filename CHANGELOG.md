@@ -109,5 +109,9 @@ is made.
   `3600 downloads · 3428 active`. Its list fits those being fetched before those
   waiting for a free slot, so a few running ahead of thousands queued are no longer
   pushed out by the newest queued (#61).
+- `verify --all` skips a failed or cancelled download with no file, such as a 404,
+  and names it `Skipped`, not `Missing file`: such a download made it exit 1 although
+  every file it checked passed. A completed download whose file is gone still fails
+  (#59).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD
