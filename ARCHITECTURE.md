@@ -149,7 +149,8 @@ with aiohttp. The service makes one for its lifetime.
    folder, not a file`), and one that holds a non-empty file, unless the download has
    a validator (ETag or Last-Modified) to resume it with: `FileExistsError`, `File
    already exists and cannot be safely resumed`. A file the caller says is the
-   download's own (`owns_partial_file`, a retry's, section 6.3) is not refused: with no
+   download's own (`owns_partial_file`, a retry's or a resume's, section 6.3) is not
+   refused: with no
    validator it is written over from byte 0 only once the server answers 200 (chunks:
    once they are assembled), so a link that no longer serves leaves it as it was (#69);
 3. with `max_concurrent_chunks` above 1, downloads in chunks
@@ -307,10 +308,18 @@ service does not use it.
 7. stops: waits for the running downloads to finish, up to the `SHUTDOWN` request's
    `timeout` (5 seconds when it gives none, and on a signal: `SHUTDOWN_TIMEOUT`), then
    cancels the rest, which leaves them paused; closes the event stream; stops
-   listening; and removes the socket and pid files (`DownloadService.shutdown`). The
+   listening; and removes the socket and pid files (`DownloadService.shutdown`). To
+   stop listening (`IPCServer.close`) it removes the socket's file first, so no client
+   connects from then on, takes the connections already waiting, then closes the
+   server and waits up to 1 s for every connection to close: asyncio makes a
+   connection's transport a turn of the loop after accepting it, and one made after
+   the close was left half made, which on Python 3.13 printed a `TypeError` from
+   `Server._wakeup` in `service.log` (#69). The
    first request or signal sets the wait's deadline (`Shutdown`, `StopDeadline`); a
    later one can bring it closer, never put it off, so a `service stop -t 0` sent
-   while a `service stop -t 30` waits stops the service at once.
+   while a `service stop -t 30` waits stops the service at once. While it waits it
+   still answers: `HEALTH` says `running: false`, `stopping: true` and `stop_in`, the
+   seconds left until it pauses the rest, and `service status` says `STOPPING`.
 
 A start that fails logs its error and traceback, removes the socket and pid files and
 exits 1 (section 11.5).
@@ -323,7 +332,7 @@ lower-cased, names the `ServiceHandler` method that answers it, which hands it t
 
 | Method | What it does | Sent by |
 |--------|--------------|---------|
-| `HEALTH` | Running, pid, lock held, how many downloads run | `service status` |
+| `HEALTH` | Running, or stopping and the seconds its stop still waits; pid, lock held, how many downloads run | `service status` |
 | `LIST_DOWNLOADS` | Every download record, or those of some states; a running download's with its live numbers | `list`, `flush --all`, the app's `list` and `flush` |
 | `GET_DOWNLOAD` | One download record; a running download's with its live numbers | `info`, the app's `info` |
 | `ADD_DOWNLOAD` | Record a download and start it; an optional `site` (section 8, "The browser extension") | `download`, the app's `download`, the browser extension's helper |
@@ -383,7 +392,9 @@ section 5.1 says.
   retry leaves the file to the downloader (`owns_partial_file`, section 5.1), which
   writes over it only once the server sends the file: a retry whose link no longer
   serves fails and leaves the file, as it does with a validator. `retry --all` skips
-  what `retry` refuses. Both refuse
+  what `retry` refuses. `resume` and `resume --all` tell the downloader the same of a
+  paused download's own partial file, as a pause in one stream leaves it, so it starts
+  over too; any other file they leave to the downloader, which refuses it. Both refuse
   (409) a destination another download holds, and their `--all` forms skip such a
   download, naming the other (#41).
 - A task that ends records the download as completed (with the bytes and total the
@@ -434,8 +445,9 @@ that fails makes it failed, with `verification_error`, and keeps its original `e
 Either is published (`verified` or `error`). A failure writes no size or SHA-256 of
 the file into the record: `actual_size` and `sha256` stay the last pass's, the
 reference of the next verify, and `downloaded_bytes` never exceeds `total_bytes`
-(#35). A verify that passes is written unless it changes no verification value. The
-CLI exits 1 on any failed verification. A retry, which downloads the file again,
+(#35). A verify that passes is written unless it changes no verification value, and
+a verify that changes one sets the record's `updated_at` (#69). The CLI exits 1 on
+any failed verification. A retry, which downloads the file again,
 clears `verification_error`, `verified_at`, `sha256` and `actual_size`
 (`_clear_verification`), so the new file shows as not verified and is not compared
 with the old one's SHA-256 or size; it keeps `expected_sha256` (#69).
@@ -904,7 +916,9 @@ its lock.
 
 - The front ends ask whether the socket accepts a connection
   (`ServiceLifecycle.is_service_running`, `socket_accepts`).
-- `service status` then sends `HEALTH`, and says `UNRESPONSIVE` when no reply comes.
+- `service status` then sends `HEALTH`: it says `STOPPING` when the service's stop
+  waits for its running downloads (section 6.1), and `UNRESPONSIVE` when no reply
+  comes.
 - The service's lock (`forgedl-service.lock`, `flock`) makes sure only one runs: a
   second one exits at once.
 

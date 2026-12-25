@@ -253,6 +253,26 @@ is made.
   kept as running: `service status` showed `Active downloads: 1` with nothing running,
   and `retry --all` and `resume --all` skipped it as `already active` until a single
   `retry`, `resume` or a restart (#69).
+- `service status` while a `service stop` or `service restart` waits for running
+  downloads says `STOPPING`, with the process ID, the downloads it waits for, the
+  seconds left before it pauses them, and that `forgedl service stop -t 0` pauses them
+  now. It said `UNRESPONSIVE`, `Socket exists: True (stale or unresponsive)` and
+  `IPC error: Service reports not running`, though the service still answered and
+  took a shorter stop (#69).
+- `resume` and `resume --all` start over a download paused while it ran from a server
+  that sends no byte ranges and no ETag or Last-Modified, as `retry` does: the resume
+  failed it with `File already exists and cannot be safely resumed: NAME`, though the
+  partial file is the download's own, and only a `retry` then started it over (#69).
+- `info`'s Updated moves when a verify changes the download's verification, as the
+  first verify of a file or one that fails a changed file: it kept showing the
+  download's own time. A verify that changes nothing leaves it (#69).
+- A stop or a restart while clients connect, as `service restart -t 1` with many
+  downloads running, no longer ends the service with
+  `Exception ignored in: <function _SelectorTransport.__del__>` and
+  `TypeError: 'NoneType' object is not iterable` in `service.log`: a connection
+  accepted just before the service stopped listening was left half made. The service
+  now takes the waiting connections before it closes its socket, and closes each
+  (#69).
 - A download in chunks shows its bytes, percentage and speed moving as data arrives,
   in `download --watch`, the app, `list` and `info`: it reported its bytes only when a
   chunk ended, so `--watch` showed `0.0/41.9 MB ? 0%` for 21 seconds and then jumped

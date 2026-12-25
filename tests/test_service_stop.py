@@ -10,15 +10,19 @@ that sends the file slowly, and use the commands as a user does.
 from __future__ import annotations
 
 import asyncio
+import gc
+import socket
+import sys
 import threading
 import time
+import warnings
 
 import pytest
 from typer.testing import CliRunner
 
 import forgedl.cli as cli
 from forgedl import api
-from forgedl.service.__main__ import ServiceHandler, Shutdown
+from forgedl.service.__main__ import ServiceHandler, Shutdown, run_service
 from forgedl.service.download_handler import DownloadService, StopDeadline
 from forgedl.service.lifecycle import (
     SHUTDOWN_REPLY_TIMEOUT,
@@ -143,6 +147,31 @@ class TestTheServicesWait:
         assert 0.3 <= waited < 2.0
         assert running.cancelled()
 
+    async def test_health_says_it_is_stopping_while_it_waits(self, tmp_path) -> None:
+        """#69: HEALTH in the wait is a stop's, with the seconds it has left,
+        which a later stop brings closer."""
+        service = DownloadService(ServiceLifecycle(str(tmp_path / "run")))
+        running = asyncio.create_task(asyncio.sleep(60))
+        service.download_tasks[1] = running
+        before = service.health({})
+        deadline = StopDeadline(30)
+        stopping = asyncio.create_task(service.shutdown(deadline=deadline))
+        await asyncio.sleep(0.05)
+
+        waiting = service.health({})
+        deadline.advance(1)
+        sooner = service.health({})
+        deadline.advance(0)
+        await stopping
+
+        assert before["running"] and not before["stopping"]
+        assert before["stop_in"] is None
+        assert not waiting["running"] and waiting["stopping"]
+        assert waiting["active_downloads"] == 1
+        assert 29.0 < waiting["stop_in"] <= 30.0
+        assert 0.0 < sooner["stop_in"] <= 1.0
+        assert running.cancelled()
+
     async def test_a_later_stop_never_makes_it_longer(self, tmp_path) -> None:
         service = DownloadService(ServiceLifecycle(str(tmp_path / "run")))
         running = asyncio.create_task(asyncio.sleep(60))
@@ -156,6 +185,75 @@ class TestTheServicesWait:
 
         assert 0.5 <= waited < 2.0
         assert running.cancelled()
+
+
+# -- the connections at the stop --------------------------------------------
+class _QuietService:
+    """Stands in for the DownloadService: no stream, and a stop that takes
+    ``turns`` turns of the loop, as one pausing downloads takes some."""
+
+    stream = None
+
+    def __init__(self, turns: int) -> None:
+        self.turns = turns
+
+    async def shutdown(self, timeout=None, deadline=None) -> dict:
+        for _ in range(self.turns):
+            await asyncio.sleep(0)
+        return {"status": "shutdown_complete"}
+
+
+@pytest.mark.parametrize("turns", [0, 1, 2, 3])
+def test_a_stop_while_clients_connect_leaves_no_transport_open(tmp_path, turns):
+    """#69: a stop that paused many downloads often ended the service with
+    'Exception ignored in: <function _SelectorTransport.__del__>' and
+    'TypeError: NoneType object is not iterable' (asyncio's Server._wakeup)
+    in its log. Clients connect as the stop comes (``service stop`` and
+    ``restart`` ask whether it still runs, again and again): a connection
+    accepted just before the server closed got its transport after the
+    close, half made, and its collection raised that (Python 3.13). The
+    service runs as ``main`` runs it, on a loop of its own that it closes;
+    no transport may be left for the collector."""
+    lifecycle = ServiceLifecycle(str(tmp_path / "run"))
+    shutdown = Shutdown()
+    clients: list[socket.socket] = []
+
+    async def serve_then_stop() -> None:
+        service = asyncio.ensure_future(
+            run_service(lifecycle, _QuietService(turns), shutdown)
+        )
+        path = lifecycle.get_socket_path()
+        while not path.exists():
+            await asyncio.sleep(0.01)
+        for _ in range(8):
+            client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            client.connect(str(path))
+            clients.append(client)
+        shutdown.request(0)
+        await service
+
+    unraisable: list = []
+    hook = sys.unraisablehook
+    sys.unraisablehook = unraisable.append
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            loop = asyncio.new_event_loop()
+            try:
+                loop.run_until_complete(serve_then_stop())
+                loop.run_until_complete(loop.shutdown_asyncgens())
+            finally:
+                loop.close()
+            del loop
+            gc.collect()
+    finally:
+        sys.unraisablehook = hook
+        for client in clients:
+            client.close()
+
+    assert [str(u.exc_value) for u in unraisable] == []
+    assert [str(w.message) for w in caught if "unclosed transport" in str(w.message)] == []
+    assert not lifecycle.get_socket_path().exists()
 
 
 # -- end to end ----------------------------------------------------------
@@ -349,3 +447,57 @@ def test_a_shorter_stop_sent_while_a_stop_waits_stops_the_service_now(
     assert not api.is_running()
     _run("service", "start")
     assert api.ServiceAPI().info(download_id).status == "paused"
+
+
+def test_a_restart_that_pauses_many_downloads_logs_no_error(
+    slow_server, service, tmp_path
+):
+    """#69: nine slow downloads, then ``service restart -t 1``: the old
+    service's output in ``service.log`` (the runtime folder's) often ended
+    with 'Exception ignored in: <function _SelectorTransport.__del__>' and
+    a TypeError, from connections the restart's polling opened."""
+    log = api.get_lifecycle().runtime_dir / "service.log"
+    ids = [
+        service.add(slow_server.url("/slow.bin"), tmp_path / f"slow{n}.bin").download_id
+        for n in range(9)
+    ]
+    _until(
+        lambda: all(service.info(i).status == "downloading" for i in ids),
+        "downloading",
+    )
+    before = log.stat().st_size
+
+    restarted = _run("service", "restart", "-t", "1")
+
+    assert restarted.exit_code == 0, restarted.output
+    with log.open("rb") as file:
+        file.seek(before)
+        written = file.read().decode(errors="replace")
+    for wrong in ("Exception ignored", "Traceback", "TypeError"):
+        assert wrong not in written, written
+    assert {service.info(i).status for i in ids} == {"paused"}
+
+
+def test_status_while_a_stop_waits_says_stopping(slow_server, service, tmp_path):
+    """#69: ``service status`` while ``service stop -t 30`` waits for a
+    download says the service is stopping, how long it waits and how to end
+    the wait; it said ``UNRESPONSIVE`` and ``Service reports not running``."""
+    _start_download(slow_server, service, tmp_path)
+    first: list = []
+    waiting = threading.Thread(target=lambda: first.append(api.stop_service(30)))
+    waiting.start()
+    _until(lambda: not api.ServiceAPI().health().running, "stopping")
+
+    status = _run("service", "status")
+    stopped = _run("service", "stop", "-t", "0")
+    waiting.join(timeout=5)
+
+    assert status.exit_code == 0, status.output
+    assert "Service status: STOPPING" in status.output
+    assert "Active downloads: 1" in status.output
+    assert "up to " in status.output and " s more" in status.output
+    assert "forgedl service stop -t 0" in status.output
+    for wrong in ("UNRESPONSIVE", "stale", "IPC error", "not running"):
+        assert wrong not in status.output, status.output
+    assert stopped.exit_code == 0, stopped.output
+    assert first == [True]
