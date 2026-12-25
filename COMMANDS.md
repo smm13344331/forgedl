@@ -60,13 +60,14 @@ service when it is not running, and returns once the service has taken the downl
 | Argument or option | What it does |
 |--------------------|--------------|
 | `URL` | The HTTP or HTTPS URL to download. |
-| `-o`, `--output PATH` | The file to save it to. Only with a single URL. |
+| `-o`, `--output PATH` | The file to save it to, or a folder that exists to save it in. Only with a single URL. |
 | `-i`, `--input-file PATH` | A text file of URLs, one per line. Empty lines and lines starting with `#` are skipped. |
 | `-w`, `--watch` | Show each download's progress until every one has finished. |
 
 ```bash
 forgedl download https://example.com/file.zip
 forgedl download https://example.com/file.zip -o ~/Downloads/file.zip
+forgedl download https://example.com/file.zip -o ~/Downloads
 forgedl download -i urls.txt
 forgedl download https://example.com/file.zip --watch
 ```
@@ -85,6 +86,10 @@ forgedl download https://example.com/file.zip --watch
 - A destination that already holds a non-empty file is not overwritten: unless the
   download can resume that file (it has the server's ETag or Last-Modified), it fails
   with `File already exists and cannot be safely resumed: PATH`, which `info` shows.
+- An `--output` that names a folder that exists saves the file in it, under the name
+  it would get without `--output`: `-o ~/Downloads` saves `~/Downloads/file.zip`, and
+  the `Submitted` line, `list` and `info` name that file. A file of that name already
+  in the folder is treated as above (#54).
 
 With `--watch` (`-w`), Ctrl+C stops watching and the downloads go on in the
 background. If the service closes the connection, the watch stops and says so. The

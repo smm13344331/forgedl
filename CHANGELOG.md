@@ -137,6 +137,17 @@ is made.
   whatever the timeout, so the CLI gave up first, exited 1 and left `status`
   saying `UNRESPONSIVE`, and `restart` started no service. A paused download goes
   on with `forgedl resume ID`, and a stop on a signal waits 5 s too (#39).
+- `download URL -o DIR`, DIR a folder that exists, saves the file in it under the
+  URL's file name, and the `Submitted` line and `info` name that file; it failed at
+  once with `File already exists and cannot be safely resumed: DIR`, which never
+  said DIR was a folder. A destination that is a folder when its download starts
+  fails with `Destination is a folder, not a file`. The interactive app's `download`
+  without `-o` no longer fails at once: the service named its file `.` (#53, #54).
+- A download paused with its chunk files under the home folder and resumed with
+  `XDG_DATA_HOME` set elsewhere removes `~/.local/share/forgedl/chunks`, and the
+  `forgedl` folder above it, when it leaves them empty; both stayed for good. One
+  that still holds something, such as another paused download's chunks, is kept
+  (#54).
 - A `service stop -t 0` sent while a `service stop -t 30` waits for a download stops
   the service at once: a later stop can shorten the service's wait, never lengthen
   it. The service kept the first timeout, so the second command gave up after 2 s
