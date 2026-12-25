@@ -618,7 +618,7 @@ class DownloadService:
     ) -> asyncio.Task:
         """Run ``download`` in a task of its own, held in :attr:`download_tasks`
         until it ends (``owns_partial_file``: as the downloader's, the file at
-        its destination being its own, as a retry finds it).
+        its destination being its own, as a retry or a resume finds it).
 
         A task cancelled before it first runs (a cancel or a pause handled in
         the same turn of the loop as the retry or resume that started it)
@@ -875,7 +875,12 @@ class DownloadService:
         if site is not None:
             self._sites[download.id] = site
 
-        self._start_task(download, self.config or DownloadConfig())
+        # A download paused in one stream with no ETag or Last-Modified keeps
+        # its own partial file at its destination, which it starts over (#69).
+        _, own = _unresumable_file(download)
+        self._start_task(
+            download, self.config or DownloadConfig(), owns_partial_file=own
+        )
 
         download.status = DOWNLOAD_COMMANDS[DownloadCommand.RESUME].target
         self.database.update_download(download)
@@ -1518,9 +1523,12 @@ class DownloadService:
                     skipped += 1
                     continue
 
-            # Try to schedule resume
+            # Try to schedule resume; its own partial file, as resume_download.
             try:
-                self._start_task(download, self.config or DownloadConfig())
+                _, own = _unresumable_file(download)
+                self._start_task(
+                    download, self.config or DownloadConfig(), owns_partial_file=own
+                )
 
                 download.status = DOWNLOAD_COMMANDS[DownloadCommand.RESUME].target
                 self.database.update_download(download)
@@ -1843,17 +1851,17 @@ def _no_file_reason(download: Download) -> str | None:
 
 
 def _unresumable_file(download: Download) -> tuple[Path | None, bool]:
-    """The file with bytes at ``download``'s destination that a retry cannot
-    resume, the download having no ETag or Last-Modified to check it with,
-    and whether it is the download's own partial file; ``(None, False)`` when
-    there is no such file.
+    """The file with bytes at ``download``'s destination that a retry or a
+    resume cannot resume, the download having no ETag or Last-Modified to
+    check it with, and whether it is the download's own partial file;
+    ``(None, False)`` when there is no such file.
 
     The download's own is the one its record's downloaded bytes say it
-    wrote, as a transfer cancelled or cut part-way leaves it: the retry
-    starts the file over, as it would have done with no file there, and the
-    downloader writes over it only once the server sends the file, so a link
-    that no longer serves leaves it as it was (#69). Any other, as a file of
-    the user's, is never overwritten.
+    wrote, as a transfer cancelled, paused or cut part-way leaves it: the
+    retry or the resume starts the file over, as it would have done with no
+    file there, and the downloader writes over it only once the server sends
+    the file, so a link that no longer serves leaves it as it was (#69). Any
+    other, as a file of the user's, is never overwritten.
     """
     path = download.output_path
     if not path or download.etag or download.last_modified or not path.exists():

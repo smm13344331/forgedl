@@ -222,7 +222,9 @@ forgedl resume [OPTIONS] [DOWNLOAD_ID]
 
 Resume a paused download. The chunks it finished are kept, and an unfinished chunk
 goes on after the bytes it kept, when the server's file has not changed (see
-[ARCHITECTURE.md](ARCHITECTURE.md#55-resuming-a-download)).
+[ARCHITECTURE.md](ARCHITECTURE.md#55-resuming-a-download)). A download paused in one
+stream from a server with no byte ranges and no ETag or Last-Modified starts over, as
+`retry` starts it: its partial file is written over once the server sends the file.
 
 A download whose destination another pending, downloading or paused download saves to
 is not resumed: `Cannot resume: PATH is already the destination of download 4

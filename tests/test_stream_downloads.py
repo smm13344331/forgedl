@@ -357,6 +357,46 @@ async def test_retry_of_a_cancelled_stream_with_no_validator_starts_it_over(
 
 
 @pytest.mark.parametrize(
+    "method", ["RESUME_DOWNLOAD", "BULK_RESUME_DOWNLOADS"], ids=["resume", "resume-all"]
+)
+async def test_resume_of_a_paused_stream_with_no_validator_starts_it_over(
+    service, server, tmp_path, method
+):
+    """#69: download from a server that sends no byte ranges and no ETag or
+    Last-Modified, pause it while it runs, resume it. The resume failed it
+    with 'File already exists and cannot be safely resumed' (its own partial
+    file), and only a retry started it over. It starts the file over and
+    completes it."""
+    path = tmp_path / "plain.bin"
+    dl_id = await _add_download(service, server.url("plain"), tmp_path, "plain.bin")
+    for _ in range(400):
+        if path.exists() and path.stat().st_size > 0:
+            break
+        await asyncio.sleep(0.01)
+    paused = await _request(service, "p", "PAUSE_DOWNLOAD", {"download_id": dl_id})
+    assert paused["result"] == {"status": "paused"}, paused
+    for _ in range(400):
+        health = await _request(service, "h", "HEALTH", {})
+        if health["result"]["active_downloads"] == 0:
+            break
+        await asyncio.sleep(0.05)
+    record = await _record(service, dl_id)
+    assert record["status"] == "paused"
+    assert 0 < path.stat().st_size < len(PAYLOAD)
+    assert record["downloaded_bytes"] == path.stat().st_size
+
+    resumed = await _request(service, "r", method, {"download_id": dl_id})
+
+    assert resumed["error"] is None and resumed["result"], resumed
+    record = await _until_record(
+        service, dl_id, lambda r: r["status"] not in ("pending", "downloading")
+    )
+    assert record["error"] is None, record
+    _assert_holds_the_file(record, path)
+    assert server.transfers["plain"] == 2
+
+
+@pytest.mark.parametrize(
     "method", ["RETRY_DOWNLOAD", "BULK_RETRY_DOWNLOADS"], ids=["retry", "retry-all"]
 )
 async def test_a_retry_whose_link_no_longer_serves_keeps_the_file(

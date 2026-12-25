@@ -254,5 +254,9 @@ is made.
   now. It said `UNRESPONSIVE`, `Socket exists: True (stale or unresponsive)` and
   `IPC error: Service reports not running`, though the service still answered and
   took a shorter stop (#69).
+- `resume` and `resume --all` start over a download paused while it ran from a server
+  that sends no byte ranges and no ETag or Last-Modified, as `retry` does: the resume
+  failed it with `File already exists and cannot be safely resumed: NAME`, though the
+  partial file is the download's own, and only a `retry` then started it over (#69).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

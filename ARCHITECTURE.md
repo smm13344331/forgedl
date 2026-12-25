@@ -149,7 +149,8 @@ with aiohttp. The service makes one for its lifetime.
    folder, not a file`), and one that holds a non-empty file, unless the download has
    a validator (ETag or Last-Modified) to resume it with: `FileExistsError`, `File
    already exists and cannot be safely resumed`. A file the caller says is the
-   download's own (`owns_partial_file`, a retry's, section 6.3) is not refused: with no
+   download's own (`owns_partial_file`, a retry's or a resume's, section 6.3) is not
+   refused: with no
    validator it is written over from byte 0 only once the server answers 200 (chunks:
    once they are assembled), so a link that no longer serves leaves it as it was (#69);
 3. with `max_concurrent_chunks` above 1, downloads in chunks
@@ -383,7 +384,9 @@ section 5.1 says.
   retry leaves the file to the downloader (`owns_partial_file`, section 5.1), which
   writes over it only once the server sends the file: a retry whose link no longer
   serves fails and leaves the file, as it does with a validator. `retry --all` skips
-  what `retry` refuses. Both refuse
+  what `retry` refuses. `resume` and `resume --all` tell the downloader the same of a
+  paused download's own partial file, as a pause in one stream leaves it, so it starts
+  over too; any other file they leave to the downloader, which refuses it. Both refuse
   (409) a destination another download holds, and their `--all` forms skip such a
   download, naming the other (#41).
 - A task that ends records the download as completed (with the bytes and total the

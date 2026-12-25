@@ -242,7 +242,7 @@ class DownloadManager:
         and user agent), sent with each of its requests.
 
         ``owns_partial_file`` says the file at the destination is the
-        download's own, as a retry finds it (#69): with no ETag or
+        download's own, as a retry or a resume finds it (#69): with no ETag or
         Last-Modified to resume it, it is downloaded again over that file
         once the server sends the file, never before, so a link that no
         longer serves (a 404) leaves the file as it was. Any other file with
