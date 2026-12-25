@@ -331,13 +331,14 @@ class TestBracketedText:
         assert row.startswith(f"  #1    {self.NAME} downloading ")
         assert "50.0%" in row
 
-    def test_a_download_row_ending_in_a_backslash(self) -> None:
+    @pytest.mark.parametrize("name", ["back\\", "back\\\\"])
+    def test_a_download_row_ending_in_a_backslash(self, name: str) -> None:
         """The closing tag after the name stays a tag."""
-        dashboard = self.with_download("/downloads/back\\")
+        dashboard = self.with_download(f"/downloads/{name}")
 
         row = next(line for line in self.screen(dashboard) if line.startswith("  #1"))
 
-        assert row.startswith("  #1    back\\ downloading ")
+        assert row.startswith(f"  #1    {name} downloading ")
         assert "[/]" not in row
 
     async def test_a_list_line(self, run) -> None:
@@ -392,16 +393,17 @@ class TestBracketedText:
     async def test_an_invalid_id(self, run) -> None:
         assert await run("pause [x]") == ["Invalid download ID '[x]'"]
 
-    async def test_a_note_ending_in_a_backslash(self, run) -> None:
+    @pytest.mark.parametrize("note", ["saved as [hd] b\\", "saved as [hd] b\\\\"])
+    async def test_a_note_ending_in_a_backslash(self, run, note: str) -> None:
         """The note is yellow to its end, then its closing tag."""
-        added = {"download_id": 2, "status": "pending", "note": "saved as [hd] b\\"}
+        added = {"download_id": 2, "status": "pending", "note": note}
 
         shown = await run(
             "download http://127.0.0.1:9/b",
             answers={"ADD_DOWNLOAD": (True, added, None)},
         )
 
-        assert shown == ["Added 1 download(s).", "saved as [hd] b\\"]
+        assert shown == ["Added 1 download(s).", note]
 
     def test_a_typed_unknown_command(self) -> None:
         dashboard = InteractiveDashboard(app_state=AppState())

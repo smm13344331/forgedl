@@ -673,10 +673,10 @@ encoded slash (`%2F`) never names a file outside its folder or at an absolute pa
 (#84). The CLI and the app put a file name, a URL, a path, a status, an error text
 or a typed argument into Rich markup through `markup.escape`, so a `[hd]` in it is
 kept and a backslash at its end prints once (#17, #44, #58, #48). Where a closing
-tag follows the value, as in the app's download row, it goes through
-`rich.markup.escape` itself, which doubles that backslash so the tag stays a tag;
-brackets meant as text, as around the status in the app's `list`, are escaped
-(#48). The hint after `download` prints with Rich's highlighter
+tag follows the value, as in the app's download row, the backslashes at its end are
+doubled too, so the tag stays a tag (`_styled` in `interactive/app.py`):
+`rich.markup.escape` alone doubles none on Rich 13.0 and only a single one later.
+Brackets meant as text, as around the status in the app's `list`, are escaped (#48). The hint after `download` prints with Rich's highlighter
 off: it reads the text from the first `<` to the last `>` as one tag, and bolded
 parts of each `<ID>` (#59).
 

@@ -46,7 +46,6 @@ from prompt_toolkit.layout.containers import (
 from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
 from prompt_toolkit.layout.layout import Layout
 from rich.console import Console
-from rich.markup import escape as escape_before_tag
 from rich.text import Text
 
 from ..api import (
@@ -88,11 +87,16 @@ def _text_rich(text: str, style: str | None = None) -> Text:
 def _styled(value: str, style: str) -> str:
     """``value`` in ``style``, as markup that prints it as written (#48).
 
-    A tag follows the value here, so it is escaped as ``rich.markup.escape``
-    escapes it: a backslash at its end is doubled, and the closing tag stays a
-    tag. Before plain text or at the end of a line, :func:`escape` is the one.
+    The value goes through :func:`escape` (``rich.markup.escape``). Rich reads
+    the backslashes before a tag as escapes, two for each one it shows, so the
+    backslashes at the value's end, before the closing tag, are doubled: the
+    tag stays a tag. ``rich.markup.escape`` alone does not do it on every
+    version: 13.0's doubles none, later ones only a single one.
     """
-    return f"[{style}]{escape_before_tag(value)}[/]"
+    escaped = escape(value)
+    body = escaped.rstrip("\\")
+    ending = "\\" * (2 * (len(escaped) - len(body)))
+    return f"[{style}]{body}{ending}[/]"
 
 
 # ---------------------------------------------------------------------------
