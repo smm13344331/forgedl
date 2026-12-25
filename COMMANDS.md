@@ -316,7 +316,9 @@ check:
    that one; without, it must be the one its last passing verify recorded, if any.
 
 A file that passes makes the download verified, with its SHA-256, its size and the
-time; `info` and `list` show them. One that fails makes the download failed, with the
+time; `info` and `list` show them. A pass that finds the file as the last pass
+recorded it changes nothing: `info`'s Verified at and Updated stay that pass's.
+One that fails makes the download failed, with the
 reason in its verification error, prints the file's size and SHA-256 when it could
 read them, and exits 1. That failure replaces an earlier pass: `list` shows `✗` and
 `info` `Status: FAILED` with the reason (see [`list`](#forgedl-list) and
@@ -445,6 +447,10 @@ Ask the service to stop, and wait for it to go.
   gone. A stop sent while another one waits can shorten the service's wait, never
   lengthen it: `forgedl service stop -t 0` stops a service that a
   `service stop -t 30` still waits on at once.
+
+While the service waits it starts no download: `download`, `resume`, `retry` and
+their `--all` forms are refused with `The service is stopping and starts no download;
+try again once it has stopped`. `pause` and `cancel` still work.
 
 A download the stop paused goes on with `forgedl resume ID` once a service runs
 again; the service does not resume it by itself. When the service is still running

@@ -78,7 +78,8 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
   pauses the rest and exits, and the command waits for it; `resume` goes on with a
   paused one (#39). Meanwhile `service status` says `STOPPING` and how long the wait
   has left (#69). The command gives the pause up to 30 s, which on a busy machine
-  takes seconds (#69).
+  takes seconds (#69). While it waits the service starts no download: `download`,
+  `resume` and `retry` are refused (#69).
 - `pause`, `resume`, `cancel` and `retry` refuse a download in a state that does not
   allow them, and change nothing (#15).
 - `cancel` of a running download leaves it cancelled, with `Cancelled by user`, and

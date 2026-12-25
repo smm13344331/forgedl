@@ -23,7 +23,7 @@ from typer.testing import CliRunner
 import forgedl.cli as cli
 from forgedl import api
 from forgedl.service.__main__ import ServiceHandler, Shutdown, run_service
-from forgedl.service.download_handler import DownloadService, StopDeadline
+from forgedl.service.download_handler import STOPPING, DownloadService, StopDeadline
 from forgedl.service.lifecycle import (
     SHUTDOWN_REPLY_TIMEOUT,
     SHUTDOWN_TIMEOUT,
@@ -171,6 +171,32 @@ class TestTheServicesWait:
         assert 29.0 < waiting["stop_in"] <= 30.0
         assert 0.0 < sooner["stop_in"] <= 1.0
         assert running.cancelled()
+
+    async def test_it_starts_no_download_while_it_waits(self, tmp_path) -> None:
+        """#69: a download added, resumed or retried in the wait ran on past
+        it, since the stop waits only for the downloads running when it
+        began; each request that would start one is refused."""
+        service = DownloadService(ServiceLifecycle(str(tmp_path / "run")))
+        running = asyncio.create_task(asyncio.sleep(60))
+        service.download_tasks[1] = running
+        deadline = StopDeadline(30)
+        stopping = asyncio.create_task(service.shutdown(deadline=deadline))
+        await asyncio.sleep(0.05)
+
+        replies = [
+            service.add_download({"url": "http://127.0.0.1/file.bin"}),
+            service.resume_download({"download_id": 2}),
+            service.retry_download({"download_id": 2}),
+            service.bulk_resume_downloads({}),
+            service.bulk_retry_downloads({}),
+        ]
+        tasks = dict(service.download_tasks)
+        deadline.advance(0)
+        await stopping
+
+        assert [reply["error"]["code"] for reply in replies] == [503] * 5
+        assert {reply["error"]["message"] for reply in replies} == {STOPPING}
+        assert tasks == {1: running}
 
     async def test_a_later_stop_never_makes_it_longer(self, tmp_path) -> None:
         service = DownloadService(ServiceLifecycle(str(tmp_path / "run")))
@@ -501,6 +527,49 @@ def test_status_while_a_stop_waits_says_stopping(slow_server, service, tmp_path)
         assert wrong not in status.output, status.output
     assert stopped.exit_code == 0, stopped.output
     assert first == [True]
+
+
+def test_a_download_sent_while_a_stop_waits_is_refused(slow_server, service, tmp_path):
+    """#69: a download added or resumed while ``service stop -t 30`` waited for
+    a short one was accepted and ran, and ``service status`` counted it, but
+    the stop waited only for the downloads running when it began: once the
+    short one ended the service exited under it, 'Task was destroyed but it
+    is pending!' in its log, the record left downloading. A stopping service
+    starts no download, and the stop ends when the short one does."""
+    log = api.get_lifecycle().runtime_dir / "service.log"
+    slow_server.files["/short.bin"] = DATA[: 3 * RATE]  # 3 s
+    paused = _start_download(slow_server, service, tmp_path)
+    service.pause(paused)
+    short = service.add(slow_server.url("/short.bin"), tmp_path / "short.bin")
+    _until(lambda: service.info(short.download_id).status == "downloading", "short")
+    before = log.stat().st_size
+    first: list = []
+    waiting = threading.Thread(target=lambda: first.append(api.stop_service(30)))
+    started = time.monotonic()
+    waiting.start()
+    _until(lambda: not api.ServiceAPI().health().running, "stopping")
+
+    added = _run("download", slow_server.url("/slow.bin"), "-o", str(tmp_path / "new.bin"))
+    resumed = _run("resume", str(paused))
+    status = _run("service", "status")
+    waiting.join(timeout=40)
+    took = time.monotonic() - started
+
+    assert "Failed" in added.output and "stopping" in added.output, added.output
+    assert "Submitted:" not in added.output, added.output
+    assert resumed.exit_code == 1, resumed.output
+    assert "stopping" in resumed.output, resumed.output
+    assert "Active downloads: 1" in status.output, status.output
+    assert first == [True]
+    assert took < 20, took  # the short one's 3 s, not the stop's 30
+    with log.open("rb") as file:
+        file.seek(before)
+        written = file.read().decode(errors="replace")
+    for wrong in ("destroyed", "GeneratorExit", "Exception ignored", "Traceback"):
+        assert wrong not in written, written
+    _run("service", "start")
+    records = {d.id: d.status for d in api.ServiceAPI().list_downloads()}
+    assert records == {paused: "paused", short.download_id: "completed"}
 
 
 # -- a service slow to pause its downloads ----------------------------------

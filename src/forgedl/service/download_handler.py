@@ -68,6 +68,9 @@ _STATUS_EVENTS = {
     DownloadStatus.FAILED: EventType.ERROR,
 }
 
+# The refusal of a request that would start a download while a stop waits.
+STOPPING = "The service is stopping and starts no download; try again once it has stopped"
+
 
 class StopDeadline:
     """When a stop ends its wait for the running downloads and pauses the rest.
@@ -157,7 +160,8 @@ class DownloadService:
         self.config: DownloadConfig | None = None
 
         # Running flag: False once a stop began, while it waits for the running
-        # downloads until ``stop_deadline``.
+        # downloads until ``stop_deadline``; no download starts then
+        # (``_stopping``).
         self.running = True
         self.stop_deadline: StopDeadline | None = None
 
@@ -626,6 +630,17 @@ class DownloadService:
         except ValueError as e:
             return None, {"error": {"code": 400, "message": str(e)}}
 
+    def _stopping(self) -> dict | None:
+        """The reply refusing to start a download while a stop waits (503,
+        :data:`STOPPING`); None while the service runs.
+
+        The stop waits for the downloads running when it began, then exits:
+        one started in its wait ran on until the service exited under it,
+        and its record was left downloading (#69)."""
+        if self.running:
+            return None
+        return {"error": {"code": 503, "message": STOPPING}}
+
     # -- a download's task -------------------------------------------------------
     def _start_task(
         self,
@@ -736,7 +751,13 @@ class DownloadService:
         that download). A URL's file name another holds is saved under the
         first free numbered name (``setup (1).bin``), and the reply's
         ``note`` says so.
+
+        While a stop waits it is refused (503, :meth:`_stopping`).
         """
+        refused = self._stopping()
+        if refused is not None:
+            return refused
+
         url = params.get("url")
         if not url:
             return {"error": {"code": 400, "message": "Missing URL"}}
@@ -878,8 +899,11 @@ class DownloadService:
 
         A ``site`` (as :meth:`add_download`) replaces the one the download
         had; without one it resumes with the one it had, if the service
-        still holds it.
+        still holds it. While a stop waits it is refused (503).
         """
+        refused = self._stopping()
+        if refused is not None:
+            return refused
         site, refused = self._site(params)
         if refused is not None:
             return refused
@@ -928,7 +952,11 @@ class DownloadService:
 
     def retry_download(self, params: dict) -> dict:
         """Handle RETRY_DOWNLOAD request: start a failed or cancelled download
-        again, from pending (``site``: as :meth:`resume_download`)."""
+        again, from pending (``site``: as :meth:`resume_download`). While a
+        stop waits it is refused (503)."""
+        refused = self._stopping()
+        if refused is not None:
+            return refused
         site, refused = self._site(params)
         if refused is not None:
             return refused
@@ -1354,26 +1382,33 @@ class DownloadService:
         timestamp is bumped only when a verification value actually changes
         (``info``'s Updated, #69), so repeated verifications of an
         already-verified file are idempotent reads rather than redundant writes.
+
+        A pass that finds the file as the last pass recorded it changes
+        nothing: ``download`` takes that pass's ``verified_at`` back, and the
+        record, its Verified at and Updated, is not written. Its own time,
+        set before this compares, is no change: counted as one, it moved both
+        a second or more after the last pass (#69).
         """
         if not self.database:
             return
 
         current = self.database.get_download(download.id)
-        changed = current is None or _verification_values(
+        same = current is not None and _verification_values(
             current
-        ) != _verification_values(download)
+        ) == _verification_values(download)
 
-        # Avoid redundant writes when re-verifying an already verified file:
-        # only when no verification value changed, so a pass in the same second
-        # as an earlier one still replaces a failure recorded between them.
+        # Only when no other verification value changed, so a pass in the same
+        # second as an earlier one still replaces a failure recorded between
+        # them.
         if (
-            not changed
+            same
             and download.status == DownloadStatus.VERIFIED
-            and download.verified_at is not None
+            and current.verified_at is not None
         ):
+            download.verified_at = current.verified_at
             return
 
-        if changed:
+        if not same or download.verified_at != current.verified_at:
             download.updated_at = int(time.time())
         self._with_shared_lock(lambda: self.database.update_download(download))
         event_type = _STATUS_EVENTS.get(download.status)
@@ -1395,7 +1430,11 @@ class DownloadService:
 
         Retry all eligible failed/cancelled downloads that have valid source info.
         Does NOT start downloads without url or with missing destination conflicts.
+        While a stop waits it is refused (503).
         """
+        refused = self._stopping()
+        if refused is not None:
+            return refused
         if not self.database:
             return {"error": {"code": 500, "message": "Database not initialized"}}
 
@@ -1498,7 +1537,11 @@ class DownloadService:
         """Handle BULK_RESUME_DOWNLOADS request.
 
         Resume all eligible PAUSED downloads that have valid resume state.
+        While a stop waits it is refused (503).
         """
+        refused = self._stopping()
+        if refused is not None:
+            return refused
         if not self.database:
             return {"error": {"code": 500, "message": "Database not initialized"}}
 
@@ -1939,10 +1982,10 @@ def _clear_verification(download: Download) -> None:
 
 
 def _verification_values(download: Download) -> tuple:
-    """The values a verification writes into a download's record."""
+    """The values a verification writes into a download's record, the time of
+    its pass (``verified_at``) aside."""
     return (
         download.status,
-        download.verified_at,
         download.sha256,
         download.expected_sha256,
         download.actual_size,
