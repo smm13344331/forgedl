@@ -156,5 +156,11 @@ is made.
 - In a colour terminal, `download`'s `Submitting 1 download(s) to background
   service.` shows only its count in cyan: Rich's highlighter read `download(s)` as a
   call and showed `download` in bold magenta and its brackets in bold (#77).
+- `info`, in the CLI and the interactive app, shows the expected SHA-256 a download
+  keeps after a failed verify: after `verify 1 -e 000...0` failed it showed only
+  `SHA-256 checksum mismatch`, so a mistyped one was seen only by running `verify`
+  again. A bad `--expected-sha256` is refused as
+  `must be 64 hexadecimal characters`, not `64 lowercase hex characters`: upper case
+  is accepted, as the help says (#77).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

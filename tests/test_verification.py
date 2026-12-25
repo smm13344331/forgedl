@@ -1310,3 +1310,89 @@ async def test_the_app_s_info_of_a_verified_and_an_unverified_download(svc):
         f"    SHA-256: {_sha(payload)}",
         f"    Actual size: {len(payload)} bytes",
     ]
+
+
+# ---------------------------------------------------------------------------
+# 18. info shows the expected SHA-256 a download keeps (#77).
+# ---------------------------------------------------------------------------
+@pytest.fixture
+def cli_on(svc, monkeypatch):
+    """The CLI, its requests answered by ``svc``'s handlers; returns a function
+    that runs one command and gives its exit code and lines."""
+    from rich.console import Console
+    from typer.testing import CliRunner
+
+    from forgedl import api, cli
+
+    def send(method: str, params: dict):
+        return True, getattr(svc, method.lower())(params), None
+
+    monkeypatch.setattr(cli, "console", Console(width=300, color_system=None))
+    monkeypatch.setattr(cli, "client", api.ServiceAPI(send))
+    monkeypatch.setattr(api, "is_running", lambda *args: True)
+
+    def run(*args: str) -> tuple[int, list[str]]:
+        result = CliRunner().invoke(cli.app, list(args))
+        return result.exit_code, result.output.splitlines()
+
+    return run
+
+
+def test_info_shows_the_expected_sha256_a_failed_verify_kept(svc, cli_on):
+    """#77: verify --help says the download keeps an --expected-sha256 and a
+    later verify compares with it, but after verify 1 -e 000...0 failed, info 1
+    showed only 'Verification error: SHA-256 checksum mismatch', so a mistyped
+    one was seen only by running verify again. info now shows it."""
+    _make_download(svc, "kept.bin", b"k" * 100, status=DownloadStatus.COMPLETED)
+    mistyped = "0" * 64
+
+    code, verified = cli_on("verify", "1", "-e", mistyped)
+    assert code == 1, verified
+    assert verified[0] == (
+        "✗ Download 1 verification failed: SHA-256 checksum mismatch"
+    )
+
+    code, info = cli_on("info", "1")
+    assert code == 0, info
+    assert info[info.index("Verification:") :] == [
+        "Verification:",
+        "  Status: FAILED",
+        "  Verification error: SHA-256 checksum mismatch",
+        f"  Expected SHA-256: {mistyped}",
+    ]
+
+
+def test_an_upper_case_expected_sha256_is_kept_and_a_bad_one_named_hexadecimal(
+    svc, cli_on
+):
+    """#77: a bad -e was refused as 'must be 64 lowercase hex characters',
+    though upper case is accepted and the help says hexadecimal."""
+    payload = b"u" * 100
+    _make_download(svc, "upper.bin", payload, status=DownloadStatus.COMPLETED)
+
+    code, refused = cli_on("verify", "1", "-e", "xyz")
+    assert code == 1, refused
+    assert refused == [
+        "Verification Error: Invalid expected SHA-256: must be 64 hexadecimal "
+        "characters"
+    ]
+
+    code, verified = cli_on("verify", "1", "-e", _sha(payload).upper())
+    assert code == 0, verified
+    assert svc.database.get_download(1).expected_sha256 == _sha(payload)
+
+
+async def test_the_app_s_info_shows_the_expected_sha256_a_failed_verify_kept(svc):
+    """#77: the app's info shows the kept expected SHA-256 as the CLI's does."""
+    _make_download(svc, "kept.bin", b"k" * 100, status=DownloadStatus.COMPLETED)
+    mistyped = "0" * 64
+    assert svc.verify_download({"download_id": 1, "expected_sha256": mistyped})[
+        "verified"
+    ] is False
+
+    assert (await _app_shows(svc, "info 1"))[-4:] == [
+        "  Verification:",
+        "    Status: FAILED",
+        "    Verification error: SHA-256 checksum mismatch",
+        f"    Expected SHA-256: {mistyped}",
+    ]

@@ -973,8 +973,9 @@ class DownloadService:
         expected = params.get("expected_sha256")
 
         # Reject malformed expected checksums early - a SHA-256 must be exactly
-        # 64 lowercase hex characters. Anything else is a caller error and must
-        # not overwrite the download's stored failure reason.
+        # 64 hexadecimal characters, in either case; it is kept in lower case.
+        # Anything else is a caller error and must not overwrite the download's
+        # stored failure reason.
         if expected is not None:
             expected_stripped = expected.strip().lower()
             if (
@@ -984,7 +985,10 @@ class DownloadService:
                 return {
                     "error": {
                         "code": 400,
-                        "message": "Invalid expected_sha256: must be 64 lowercase hex characters",
+                        "message": (
+                            "Invalid expected SHA-256: must be 64 hexadecimal "
+                            "characters"
+                        ),
                     }
                 }
             download.expected_sha256 = expected_stripped

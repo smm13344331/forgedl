@@ -122,7 +122,9 @@ Show one download: its ID, URL, destination, status, bytes downloaded, total
 it was created and last updated. A verified download also shows when it was verified,
 its SHA-256 and size, and whether it matched an expected checksum. One whose last
 verify failed shows `Status: FAILED` under `Verification:`, the verification error,
-and when a verify last passed, if one did. Another shows
+the expected SHA-256 the download keeps, if it has one (`Expected SHA-256: ...`, the
+one the next verify compares with, so a mistyped one shows here), and when a verify
+last passed, if one did. Another shows
 `Verification: Not performed`. The times are the local date and time, as
 `2026-12-24 18:05:29`, and `Unknown` when the service has none.
 
@@ -264,8 +266,10 @@ verify compares with the ones the last passing verify recorded. The reasons:
   one, verify it with its `--expected-sha256`.
 
 - `-e`, `--expected-sha256 TEXT`: the SHA-256 the file must have, 64 hexadecimal
-  characters. Another value is refused. The download keeps it, even when the verify
-  fails, and a later verify without one compares with it until another is given.
+  characters in upper or lower case. Another value is refused with
+  `Invalid expected SHA-256: must be 64 hexadecimal characters`. The download keeps
+  it, in lower case, even when the verify fails, and a later verify without one
+  compares with it until another is given; `info` shows it after a failed verify.
 - `-a`, `--all`: verify every download that is completed, verified, failed or
   cancelled, with the same checks. A download that passes is made verified, and one
   that fails a size or SHA-256 check is made failed with the reason, as above. It

@@ -742,11 +742,14 @@ def info(
     console.print(f"[bold]Updated:[/] {format_time(item.updated_at)}")
 
     # Verification info: a verify that failed shows why, never VERIFIED, even
-    # when an earlier one passed.
+    # when an earlier one passed, and the expected SHA-256 the download keeps,
+    # which the next verify compares with.
     if item.verification_error:
         console.print("\n[bold]Verification:[/]")
         console.print("  Status: [red]FAILED[/]")
         console.print(f"  Verification error: {_escape(str(item.verification_error))}")
+        if item.expected_sha256:
+            console.print(f"  Expected SHA-256: {_escape(item.expected_sha256)}")
         if item.verified_at:
             console.print(f"  Last passed: {format_time(item.verified_at)}")
     elif item.verified_at:
