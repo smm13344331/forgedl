@@ -1016,13 +1016,19 @@ These are apart:
 - Leaving the app (`exit`, `quit`, `q`, Ctrl+C) closes its connection and nothing
   more. The service and its downloads go on.
 - `forgedl service stop` sends `SHUTDOWN` with its `--timeout` (5 s), the service's
-  wait for running downloads (section 6.1), and waits for the socket to close: that
-  long and up to 30 seconds more (`STOP_GRACE`), so it never gives up while the
-  service still waits or pauses the rest, which takes seconds on a busy machine (nine
-  downloads took up to 7 s at a load of 11, #69). `service restart` does the same with
-  its own `--timeout` (10 s) before it starts a new service, whose start waits that
-  long too, and at least `START_TIMEOUT` (10 s, `service start`'s). A download the stop
-  paused stays paused until `forgedl resume` (#39).
+  wait for running downloads (section 6.1), and waits for the service to let its lock
+  go: that long and up to 30 seconds more (`STOP_GRACE`), so it never gives up while
+  the service still waits or pauses the rest, which takes seconds on a busy machine
+  (nine downloads took up to 7 s at a load of 11, #69). It tries a shared lock on
+  `forgedl-service.lock` and lets it go at once (`ServiceLifecycle.is_service_alive`),
+  and connects to the socket only once the lock is free: a service that accepts
+  nothing (stopped, or its loop busy) kept each connect in its socket's backlog of
+  100, and once that was full a connect timed out as if it had gone (#103). The
+  service closes its socket a moment before it lets its lock go, and a new one cannot
+  start before that. `service restart` does the same with its own `--timeout` (10 s)
+  before it starts a new service, whose start waits that long too, and at least
+  `START_TIMEOUT` (10 s, `service start`'s). A download the stop paused stays paused
+  until `forgedl resume` (#39).
 
 Only the service removes its runtime files. The pid file is for information only;
 nothing is killed by its pid.

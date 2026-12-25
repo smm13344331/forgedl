@@ -505,9 +505,10 @@ Ask the service to stop, and wait for it to go.
   negative number is). It then pauses the rest and exits. The command waits
   that long and up to 30 seconds more for the service to go, since pausing many
   downloads takes seconds on a busy machine; it ends as soon as the service has
-  gone. A stop sent while another one waits can shorten the service's wait, never
-  lengthen it: `forgedl service stop -t 0` stops a service that a
-  `service stop -t 30` still waits on at once.
+  gone, and a service that still runs but answers nothing, as one stopped with
+  `kill -STOP`, has not gone. A stop sent while another one waits can shorten the
+  service's wait, never lengthen it: `forgedl service stop -t 0` stops a service
+  that a `service stop -t 30` still waits on at once.
 
 While the service waits it starts no download: `download`, `resume`, `retry` and
 their `--all` forms are refused with `The service is stopping and starts no download;

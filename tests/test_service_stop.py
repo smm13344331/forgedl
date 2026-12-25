@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import os
+import signal
 import socket
 import sys
 import threading
@@ -32,6 +34,7 @@ from forgedl.service.lifecycle import (
 )
 
 from .browser_server import FileServer
+from .conftest import is_running
 
 # 2 MiB at 128 KiB a second: 16 seconds on its one connection (a file of 4 MiB
 # or less is one chunk), so it still runs when restart's 10 s wait ends.
@@ -725,3 +728,36 @@ def test_a_stop_ends_once_the_service_lets_its_lock_go(held, monkeypatch) -> Non
 
     assert time.monotonic() - started >= 0.5
     assert not lifecycle.service_holds_lock()
+
+
+# Seconds the end-to-end test keeps the service stopped (SIGSTOP): past the
+# 10 s in which the stop's polls, ten a second, filled its socket's backlog of
+# 100 connections.
+HELD_STOPPED = 12.0
+
+
+def test_a_stop_waits_for_a_service_held_stopped(slow_server, service, tmp_path):
+    """``kill -STOP`` the service a second into ``service stop -t 1``: at 11 s
+    the stop said 'Service stopped successfully.' and exited 0 while the
+    service still ran. It waits until the service, let go on, has gone."""
+    _start_download(slow_server, service, tmp_path)
+    pid = service.health().pid
+    stops: list = []
+    stopping = threading.Thread(
+        target=lambda: stops.append(_run("service", "stop", "-t", "1")), daemon=True
+    )
+    stopping.start()
+    _until(lambda: not api.ServiceAPI().health().running, "stopping")
+    os.kill(pid, signal.SIGSTOP)
+    try:
+        stopping.join(timeout=HELD_STOPPED)
+        said = stops[0].output if stops else ""
+    finally:
+        os.kill(pid, signal.SIGCONT)
+    stopping.join(timeout=api.STOP_GRACE)
+
+    assert said == "", f"the stop ended while the service was stopped: {said}"
+    assert stops and stops[0].exit_code == 0, stops
+    assert stops[0].output.strip() == "Service stopped successfully."
+    assert not api.is_running()
+    _until(lambda: not is_running(pid), "gone", 5)  # it lets its lock go, then exits

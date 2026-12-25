@@ -411,5 +411,13 @@ is made.
 - `download --watch` of a file of 0 bytes ends at `0/0 bytes` and 100%, as a 1 kB
   file ends at 100%: it ended at `0/0 bytes ? 0%` though it completed, since Rich
   gives a total of 0 a percentage of 0 (#90).
+- `service stop` and `service restart` no longer take a service that answers nothing
+  for gone: with the service stopped (`kill -STOP`) a second into `service stop -t 1`,
+  the stop said `Service stopped successfully.` and exited 0 at 11 s while it still
+  ran, and a restart started a service that exited with `Another instance is already
+  running`, leaving none. Each connect the stop polled with waited in the service's
+  socket backlog, and once its 100 places were full one timed out. The stop now waits
+  for the service to let its lock go, and says `Service did not stop within timeout.`
+  if it has not by the end of its wait (#103).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD
