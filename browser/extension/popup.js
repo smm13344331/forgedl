@@ -25,6 +25,11 @@ let downloads = [];
 // How many downloads ForgeDL holds: more than the rows when the oldest did not
 // fit in the helper's message.
 let total = 0;
+// How many are being fetched, and their bytes a second added up, counted by the
+// helper over every download, not only the rows that fit; null from a helper
+// that does not count them, and the rows are counted instead.
+let active = null;
+let speed = null;
 // The downloads whose Pause or Resume waits for its answer, and those requests.
 const waiting = new Set();
 const inflight = new Map();
@@ -67,6 +72,8 @@ function received(message) {
     service.textContent = "Service running";
     downloads = message.downloads;
     total = message.total ?? downloads.length;
+    active = message.active ?? null;
+    speed = message.speed ?? null;
     draw();
   } else if (message.event === "service") {
     service.textContent = "Service stopped";
@@ -133,10 +140,11 @@ function draw() {
       `${left} older download${left === 1 ? " is" : "s are"} not shown: forgedl list shows them all.`));
   }
   list.replaceChildren(...rows);
-  const active = downloads.filter((d) => d.status === "downloading");
-  const speed = active.reduce((sum, d) => sum + (d.speed || 0), 0);
-  const parts = [`${total} download${total === 1 ? "" : "s"}`, `${active.length} active`];
-  if (speed > 0) parts.push(`${formatBytes(speed)}/s`);
+  const fetching = downloads.filter((d) => d.status === "downloading");
+  const count = active ?? fetching.length;
+  const rate = speed ?? fetching.reduce((sum, d) => sum + (d.speed || 0), 0);
+  const parts = [`${total} download${total === 1 ? "" : "s"}`, `${count} active`];
+  if (rate > 0) parts.push(`${formatBytes(rate)}/s`);
   summary.textContent = parts.join(" · ");
 }
 

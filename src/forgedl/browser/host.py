@@ -26,13 +26,17 @@ true, ...}``, or ``{"id": N, "ok": false, "error": TEXT}``. The commands:
   ``resumed`` or ``active`` (it was running already).
 - ``pause``, ``resume``: one download (``download_id``); a resume of a failed
   or cancelled download retries it.
-- ``downloads``: the downloads, as the popup shows them, and their ``total``.
-  When they pass a message's 1 MiB, the oldest that are not being fetched are
-  left out (:func:`listing`).
+- ``downloads``: the downloads, as the popup shows them, their ``total``, how
+  many are being fetched (``active``) and their bytes a second added up
+  (``speed``). When the rows pass a message's 1 MiB, those that fit are sent:
+  the ones being fetched, then those waiting for a free slot, then the newest
+  (:func:`listing`); ``total``, ``active`` and ``speed`` still count every
+  download.
 - ``watch``: the same, then again each time they change (at most 5 times a
-  second), as ``{"event": "downloads", "downloads": [...], "total": N}``,
-  until the browser closes the connection. ``{"event": "service", "running":
-  false}`` says the service went; the helper starts it again.
+  second), as ``{"event": "downloads", "downloads": [...], "total": N,
+  "active": N, "speed": B}``, until the browser closes the connection.
+  ``{"event": "service", "running": false}`` says the service went; the
+  helper starts it again.
 - ``choose_folder``: the desktop's folder dialog (zenity or kdialog), from
   ``start``: ``{"folder": PATH}``, or ``{"cancelled": true}``.
 - ``withdraw``: the browser finished a download it handed over before ForgeDL
@@ -90,6 +94,9 @@ WATCH_RETRY = 1.0
 # running.
 RESUMABLE = ("paused", "failed", "cancelled")
 ACTIVE = ("pending", "downloading")
+# The order the popup's rows fit in a message (listing): those being fetched,
+# then those waiting for a free slot, then the rest.
+RANK = {"downloading": 0, "pending": 1}
 # What ``add`` did with a hand-over (its reply's ``result``).
 RESULTS = ("added", "resumed", "active")
 # The suffixes kept whole when a file name gets a number: "a (1).tar.gz".
@@ -290,17 +297,21 @@ def row(download) -> dict:
 
 def listing(downloads) -> dict:
     """The popup's rows of ``downloads`` that fit in one message
-    (``downloads``), and how many downloads there are (``total``).
+    (``downloads``), how many downloads there are (``total``), how many of
+    them are being fetched (``active``) and their bytes a second added up
+    (``speed``): the popup's summary.
 
     A browser takes no message over 1 MiB from its helper, which some 3,500
     rows pass. The rows go in this order until the message is full: those
-    being fetched (the popup's summary counts them and adds up their speed),
-    then the newest; the oldest are left out.
+    being fetched, those waiting for a free slot, then the rest; each of
+    these newest first. The oldest are left out, but the summary counts every
+    download, so thousands being fetched at once are all counted.
     """
     rows = sorted(
         (row(d) for d in downloads),
-        key=lambda r: (r["status"] not in ACTIVE, -r["id"]),
+        key=lambda r: (RANK.get(r["status"], len(RANK)), -r["id"]),
     )
+    fetching = [r for r in rows if r["status"] == "downloading"]
     room = MAX_MESSAGE - ENVELOPE - 2  # the list's brackets
     kept = []
     for one in rows:
@@ -308,7 +319,12 @@ def listing(downloads) -> dict:
         if size <= room:
             kept.append(one)
             room -= size
-    return {"downloads": kept, "total": len(rows)}
+    return {
+        "downloads": kept,
+        "total": len(rows),
+        "active": len(fetching),
+        "speed": sum(r["speed"] for r in fetching),
+    }
 
 
 class Host:

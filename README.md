@@ -189,7 +189,8 @@ extensions page.
   their progress, **Pause** and **Resume**, and the last hand-overs: added, or the error.
   With thousands of downloads (some 3,500, more than one message to the browser
   carries), it shows those being fetched and the newest, and says how many older ones
-  it leaves out; `forgedl list` shows them all.
+  it leaves out; `forgedl list` shows them all. Its summary counts every download
+  being fetched, and their speed, shown or not.
 - **Where files are saved.** In ForgeDL's folder, its `output-dir` setting (`download_dir`
   in `config.toml`, see [Configuration](#configuration); when it is not set, the desktop's
   Downloads folder). The settings page's other choice is **Ask each time**: a small
