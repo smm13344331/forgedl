@@ -258,5 +258,8 @@ is made.
   that sends no byte ranges and no ETag or Last-Modified, as `retry` does: the resume
   failed it with `File already exists and cannot be safely resumed: NAME`, though the
   partial file is the download's own, and only a `retry` then started it over (#69).
+- `info`'s Updated moves when a verify changes the download's verification, as the
+  first verify of a file or one that fails a changed file: it kept showing the
+  download's own time. A verify that changes nothing leaves it (#69).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

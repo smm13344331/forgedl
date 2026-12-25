@@ -141,7 +141,8 @@ forgedl info DOWNLOAD_ID
 Show one download: its ID, URL, destination, status, bytes downloaded (so far, while
 it runs), total (`Unknown` when the server did not say and the download has not
 completed; a completed download's total is its file's size), its error (`None` when
-it has none), and when it was created and last updated. A verified download also
+it has none), and when it was created and last updated (a verify that changed its
+result, as one that failed a changed file, updates it). A verified download also
 shows when it was verified, its SHA-256 and size, and whether it matched an expected
 checksum. One whose last verify failed shows `Status: FAILED` under `Verification:`,
 the verification error, the expected SHA-256 the download keeps, if it has one

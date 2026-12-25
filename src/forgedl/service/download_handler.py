@@ -1328,24 +1328,31 @@ class DownloadService:
         """Persist a download record, coalescing reads for repeat verification.
 
         The download record is the authoritative source of truth, so this is the
-        only place that writes verification results. The ``update_at`` timestamp
-        is bumped only when a verification value actually changes so repeated
-        verifications of an already-verified file are idempotent reads rather
-        than redundant writes.
+        only place that writes verification results. The ``updated_at``
+        timestamp is bumped only when a verification value actually changes
+        (``info``'s Updated, #69), so repeated verifications of an
+        already-verified file are idempotent reads rather than redundant writes.
         """
         if not self.database:
             return
 
+        current = self.database.get_download(download.id)
+        changed = current is None or _verification_values(
+            current
+        ) != _verification_values(download)
+
         # Avoid redundant writes when re-verifying an already verified file:
         # only when no verification value changed, so a pass in the same second
         # as an earlier one still replaces a failure recorded between them.
-        if download.status == DownloadStatus.VERIFIED and download.verified_at is not None:
-            current = self.database.get_download(download.id)
-            if current is not None and _verification_values(
-                current
-            ) == _verification_values(download):
-                return
+        if (
+            not changed
+            and download.status == DownloadStatus.VERIFIED
+            and download.verified_at is not None
+        ):
+            return
 
+        if changed:
+            download.updated_at = int(time.time())
         self._with_shared_lock(lambda: self.database.update_download(download))
         event_type = _STATUS_EVENTS.get(download.status)
         if event_type is not None:
