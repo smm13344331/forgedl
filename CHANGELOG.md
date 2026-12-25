@@ -141,8 +141,7 @@ is made.
   URL's file name, and the `Submitted` line and `info` name that file; it failed at
   once with `File already exists and cannot be safely resumed: DIR`, which never
   said DIR was a folder. A destination that is a folder when its download starts
-  fails with `Destination is a folder, not a file`. The interactive app's `download`
-  without `-o` no longer fails at once: the service named its file `.` (#53, #54).
+  fails with `Destination is a folder, not a file` (#54).
 - A download paused with its chunk files under the home folder and resumed with
   `XDG_DATA_HOME` set elsewhere removes `~/.local/share/forgedl/chunks`, and the
   `forgedl` folder above it, when it leaves them empty; both stayed for good. One
@@ -257,5 +256,10 @@ is made.
   measures a download's speed over its last second, so reports a few microseconds
   apart no longer read as hundreds of megabytes a second, and `--watch` shows that
   speed from the first bytes instead of `?` (#42).
+- In the interactive app, `download URL`, a pasted URL and each URL of
+  `download -i FILE`, without `-o`, save under the URL's file name, as `forgedl
+  download URL` does: each failed at once with `File already exists and cannot be
+  safely resumed: .`, since the service recorded a request with no destination, or
+  an empty one, as `.`, its own folder (#53).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD
