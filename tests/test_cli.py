@@ -877,8 +877,10 @@ class TestServiceStop:
             cli.app, ["service", command, "--timeout", value]
         )
 
-        assert result.exit_code == 2, result.output
-        assert "Invalid value for '--timeout'" in result.output
+        # Typer colours its error box where the environment asks (CI does).
+        output = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+        assert result.exit_code == 2, output
+        assert "Invalid value for '--timeout'" in output
         assert sent == []
 
 
