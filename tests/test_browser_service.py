@@ -184,7 +184,9 @@ class _Manager:
         self.sites: list[SiteRequest | None] = []
         self.release = asyncio.Event()
 
-    async def download(self, download, config, site=None) -> None:
+    async def download(
+        self, download, config, site=None, owns_partial_file=False
+    ) -> None:
         self.sites.append(site)
         await self.release.wait()
 

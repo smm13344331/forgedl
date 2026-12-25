@@ -251,14 +251,24 @@ forgedl retry [OPTIONS] [DOWNLOAD_ID]
 ```
 
 Start a failed or cancelled download again. It goes back to pending and is started at
-once.
+once. It downloads the file again, so it drops what a verify recorded of the file it
+had: a failed verify's error, and the time, SHA-256 and size of a passing one. `list`
+and `info` show the new file as not verified until a verify of it, and that verify
+does not compare it with the old file's SHA-256 or size, so a file the server changed
+passes. An expected SHA-256 given to `verify -e` stays, and the next verify compares
+with it.
 
 A destination that holds a non-empty file the download cannot resume (it has no ETag
 or Last-Modified from the server) is not overwritten: the retry is refused with
 `Cannot retry: destination file 'NAME' exists and cannot be safely resumed. Delete or
-rename the file to retry.`, and exits 1. So is one whose destination another pending,
-downloading or paused download saves to: `Cannot retry: PATH is already the
-destination of download 4 (pending)` (#41).
+rename the file to retry.`, and exits 1. The partial file the download wrote itself,
+as one cancelled or cut part-way leaves it (its size is the bytes the download
+recorded), is not refused: the retry starts the file over, writing over it once the
+server sends the file. Until then the file stays, so a retry whose link no longer
+serves (a 404) fails and leaves the file as it was. A retry
+whose destination another pending, downloading or paused download saves to is
+refused: `Cannot retry: PATH is already the destination of download 4 (pending)`
+(#41).
 
 - `-a`, `--all`: retry every failed or cancelled download. One with no URL fails, and
   one already running, whose destination cannot be resumed, or whose destination
@@ -272,7 +282,9 @@ forgedl verify [OPTIONS] [DOWNLOAD_ID]
 ```
 
 Check a download's file and record the result. The download must not be pending,
-downloading or verifying. The check:
+downloading, paused or verifying: such a one is refused with `Cannot verify download
+in paused state; ...` (naming its state), left as it was, and the command exits 1. The
+check:
 
 1. the file exists, is a file (a folder, such as one refused as the destination, is
    `Destination is not a file: PATH`, with no size), can be read and is not empty,

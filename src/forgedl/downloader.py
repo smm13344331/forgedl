@@ -178,9 +178,12 @@ class DownloadManager:
             raise ValueError("bandwidth_limit must be positive")
 
     @staticmethod
-    def _check_destination(download: Download, output_path: Path) -> None:
+    def _check_destination(
+        download: Download, output_path: Path, owns_partial_file: bool = False
+    ) -> None:
         """Refuse a destination that is a folder, or a file with bytes that
-        cannot be safely resumed: neither is ever overwritten."""
+        cannot be safely resumed and is not the download's own
+        (``owns_partial_file``): neither is ever overwritten."""
 
         if output_path.is_dir():
             raise IsADirectoryError(
@@ -188,7 +191,11 @@ class DownloadManager:
             )
 
         if output_path.exists() and output_path.stat().st_size > 0:
-            if not download.etag and not download.last_modified:
+            if (
+                not download.etag
+                and not download.last_modified
+                and not owns_partial_file
+            ):
                 raise FileExistsError(
                     "File already exists and cannot be safely resumed: "
                     f"{output_path}"
@@ -227,11 +234,19 @@ class DownloadManager:
         download: Download,
         config: DownloadConfig,
         site: SiteRequest | None = None,
+        owns_partial_file: bool = False,
     ) -> None:
         """Download one file with retries and safe resume support.
 
         ``site`` is what a browser handed over with it (its cookies, referer
         and user agent), sent with each of its requests.
+
+        ``owns_partial_file`` says the file at the destination is the
+        download's own, as a retry finds it (#69): with no ETag or
+        Last-Modified to resume it, it is downloaded again over that file
+        once the server sends the file, never before, so a link that no
+        longer serves (a 404) leaves the file as it was. Any other file with
+        bytes that cannot be resumed is refused.
         """
 
         self._validate_config(config)
@@ -245,7 +260,7 @@ class DownloadManager:
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
         # Never overwrite an existing file unless it can be safely resumed.
-        self._check_destination(download, output_path)
+        self._check_destination(download, output_path, owns_partial_file)
 
         # Dispatch to the parallel-chunk path when configured. ``download_parallel``
         # plans chunks, transfers them concurrently, and emits per-chunk
@@ -253,7 +268,7 @@ class DownloadManager:
         # planned), which is what broke live chunk telemetry. This keeps a single
         # public entrypoint for both the serial and parallel download strategies.
         if self._max_concurrent_chunks > 1:
-            await self.download_parallel(download, config, site)
+            await self.download_parallel(download, config, site, owns_partial_file)
             return
 
         timeout = aiohttp.ClientTimeout(
@@ -264,7 +279,6 @@ class DownloadManager:
 
         retry_count = 0
         backoff = min(1.0, config.retry_backoff_max)
-        owns_partial_file = False
 
         download.status = DownloadStatus.DOWNLOADING
         download.error = None
@@ -609,9 +623,11 @@ class DownloadManager:
         download: Download,
         config: DownloadConfig,
         site: SiteRequest | None = None,
+        owns_partial_file: bool = False,
     ) -> None:
-        """Download a file using parallel chunk downloads (``site``: as
-        :meth:`download`)."""
+        """Download a file using parallel chunk downloads (``site`` and
+        ``owns_partial_file``: as :meth:`download`; the chunks of a file the
+        download owns replace it only once they are all assembled)."""
 
         self._validate_config(config)
         self._ensure_http_semaphore(config.max_http_requests)
@@ -623,7 +639,7 @@ class DownloadManager:
         download.output_path = output_path
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
-        self._check_destination(download, output_path)
+        self._check_destination(download, output_path, owns_partial_file)
 
         timeout = aiohttp.ClientTimeout(
             total=None,
@@ -636,7 +652,6 @@ class DownloadManager:
         # A file at the output path after a failed attempt is the one stream's
         # (chunks are assembled elsewhere and moved there whole): with no
         # validator to resume it, the next attempt starts it over.
-        owns_partial_file = False
 
         download.status = DownloadStatus.DOWNLOADING
         download.error = None

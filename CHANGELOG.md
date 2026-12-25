@@ -224,5 +224,29 @@ is made.
   it holds (without `-o`, an `-o` folder, each URL of `download -i`) is saved under
   the first free numbered name, `setup (1).bin`, which `download` and the app say. A
   retry or a resume whose destination another download holds is refused (#41).
+- `retry` and `retry --all` drop a verify's result: after a verify that failed with
+  `Destination file does not exist`, a retry downloaded the file again, and `list`
+  still showed `completed ✗` and `info` `Verification: FAILED` for a file that is
+  there; after one that passed, a stale `✓` and `VERIFIED`. The retried file shows as
+  not verified until a verify of it (#69).
+- `verify` after a retry downloaded a file the server changed checks the new file: it
+  compared it with the size and SHA-256 of the old file's last passing verify, so it
+  failed with `SHA-256 changed since the last verify`, or, with no known total, with
+  `Size mismatch` even given the new file's `--expected-sha256`, and only `flush` and
+  a new download cleared it (#69).
+- `verify` refuses a paused download, as a pending or downloading one, and leaves it
+  paused: it failed it with `Destination file does not exist`, since its bytes are in
+  its chunk files, and `resume` then refused it as failed (#69).
+- `retry` and `retry --all` start over a cancelled download from a server that sends
+  no byte ranges and no ETag or Last-Modified: they refused it (`cannot be safely
+  resumed`, exit 1) though the partial file is the download's own, and only deleting
+  the file let it run. The file stays until the server sends the file again, so a
+  retry whose link no longer serves (a 404) fails and leaves it. A file the download
+  did not write is still never overwritten (#69).
+- A download whose retry or resume is followed at once by a cancel or a pause, both
+  handled in one turn of the service's loop (two requests in one write), is no longer
+  kept as running: `service status` showed `Active downloads: 1` with nothing running,
+  and `retry --all` and `resume --all` skipped it as `already active` until a single
+  `retry`, `resume` or a restart (#69).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

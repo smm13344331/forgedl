@@ -142,13 +142,16 @@ with aiohttp. The service makes one for its lifetime.
 
 ### 5.1 One stream or chunks
 
-`DownloadManager.download(download, config)`:
+`DownloadManager.download(download, config, site, owns_partial_file)`:
 
 1. refuses a URL that is not HTTP or HTTPS, and creates the destination's folder;
 2. refuses a destination that is a folder (`IsADirectoryError`, `Destination is a
    folder, not a file`), and one that holds a non-empty file, unless the download has
    a validator (ETag or Last-Modified) to resume it with: `FileExistsError`, `File
-   already exists and cannot be safely resumed`;
+   already exists and cannot be safely resumed`. A file the caller says is the
+   download's own (`owns_partial_file`, a retry's, section 6.3) is not refused: with no
+   validator it is written over from byte 0 only once the server answers 200 (chunks:
+   once they are assembled), so a link that no longer serves leaves it as it was (#69);
 3. with `max_concurrent_chunks` above 1, downloads in chunks
    (`download_parallel`); else in one stream. The service sets it from
    `max_concurrent_chunks_per_file` (4), so its downloads take the chunk path.
@@ -371,9 +374,16 @@ section 5.1 says.
 - `pause` cancels the download's task and records it as paused; `cancel` does the same
   and records it as cancelled, with the error `Cancelled by user`.
 - `resume` and `retry` start a new task for the download; `retry` first sets it back to
-  pending, and refuses (409) a destination that holds a non-empty file it cannot
-  resume. Both refuse (409) a destination another download holds, and their `--all`
-  forms skip such a download, naming the other (#41).
+  pending, with no verification result (section 6.4), and refuses (409) a destination
+  that holds a non-empty file it cannot resume (no ETag or Last-Modified), unless that
+  is the download's own partial file, its size the record's `downloaded_bytes`: that
+  one the download starts over, as with no file there (`_unresumable_file`, #69). The
+  retry leaves the file to the downloader (`owns_partial_file`, section 5.1), which
+  writes over it only once the server sends the file: a retry whose link no longer
+  serves fails and leaves the file, as it does with a validator. `retry --all` skips
+  what `retry` refuses. Both refuse
+  (409) a destination another download holds, and their `--all` forms skip such a
+  download, naming the other (#41).
 - A task that ends records the download as completed (with the bytes and total the
   downloader wrote, section 5.1) or failed (with its error), from the downloader's
   report, then publishes `completed` or `error`.
@@ -384,14 +394,21 @@ section 5.1 says.
 - Every task runs one coroutine, `_run_download`, whichever command started it. A task
   that a newer one has replaced in `download_tasks` (a `retry` given while it was
   still ending) records nothing when it ends.
+- A task leaves `download_tasks` when it ends, unless a newer one has replaced it. One
+  cancelled before it first ran, as a `cancel` or `pause` handled in the same turn of
+  the loop as the `retry` or `resume` that started it (two requests in one write),
+  never enters `_run_download`; its done callback (`_forget_task`) drops it, so it is
+  not counted as active nor skipped by `--all` as `already active` (#69).
 
 The destination is used as the client sent it: the service resolves a relative path
 against its own working folder, the folder it was started from (#37).
 
 ### 6.4 Verification
 
-`VERIFY_DOWNLOAD` refuses a download that is pending, downloading or verifying (400),
-and an expected SHA-256 that is not 64 hexadecimal characters. Otherwise it checks the
+`VERIFY_DOWNLOAD` refuses a download that is pending, downloading, paused or verifying
+(400), and an expected SHA-256 that is not 64 hexadecimal characters. A paused one's
+bytes are in its chunk files, not at its destination: it was failed as `Destination
+file does not exist`, and resume then refused it (#69). Otherwise it checks the
 destination file at once, on the service's loop:
 
 1. the file exists and is a regular file (anything else, as a folder refused as the
@@ -416,7 +433,10 @@ Either is published (`verified` or `error`). A failure writes no size or SHA-256
 the file into the record: `actual_size` and `sha256` stay the last pass's, the
 reference of the next verify, and `downloaded_bytes` never exceeds `total_bytes`
 (#35). A verify that passes is written unless it changes no verification value. The
-CLI exits 1 on any failed verification.
+CLI exits 1 on any failed verification. A retry, which downloads the file again,
+clears `verification_error`, `verified_at`, `sha256` and `actual_size`
+(`_clear_verification`), so the new file shows as not verified and is not compared
+with the old one's SHA-256 or size; it keeps `expected_sha256` (#69).
 
 `BULK_VERIFY_DOWNLOADS` checks every completed, verified, failed and cancelled
 download's file the same way and reports one result for each, its flag and `error`

@@ -72,7 +72,10 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
 - `pause`, `resume`, `cancel` and `retry` refuse a download in a state that does not
   allow them, and change nothing (#15).
 - `cancel` of a running download leaves it cancelled, with `Cancelled by user`, and
-  `retry` starts it again; `pause` of one leaves it paused, to resume (#38).
+  `retry` starts it again; `pause` of one leaves it paused, to resume (#38). From a
+  server with no byte ranges and no ETag or Last-Modified, `retry` starts its partial
+  file over (#69). A cancel or pause handled in the same turn of the loop as the retry
+  or resume it follows leaves no download counted as active (#69).
 
 ### The event stream
 
@@ -105,7 +108,10 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
   destination counts as no file (#77). An empty file passes `verify` and
   `verify --all` when the download has 0 bytes, as a 200 with `Content-Length: 0`
   (#77). `verify` and `verify --all` name a destination that is a folder
-  `Destination is not a file`, with no size (#77).
+  `Destination is not a file`, with no size (#77). A retry drops a verify's result,
+  so `list` and `info` show the file it downloads again as not verified, and the next
+  verify does not compare it with the old file's size and SHA-256 (#69). `verify`
+  refuses a paused download and leaves it paused, to resume (#69).
 - The CLI and the app share one client API, and the service imports nothing from the
   CLI (#6).
 

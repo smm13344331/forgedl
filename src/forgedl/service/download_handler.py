@@ -600,12 +600,32 @@ class DownloadService:
             return None, {"error": {"code": 400, "message": str(e)}}
 
     # -- a download's task -------------------------------------------------------
-    def _start_task(self, download: Download, config: DownloadConfig) -> asyncio.Task:
+    def _start_task(
+        self,
+        download: Download,
+        config: DownloadConfig,
+        owns_partial_file: bool = False,
+    ) -> asyncio.Task:
         """Run ``download`` in a task of its own, held in :attr:`download_tasks`
-        until it ends."""
-        task = asyncio.create_task(self._run_download(download, config))
+        until it ends (``owns_partial_file``: as the downloader's, the file at
+        its destination being its own, as a retry finds it).
+
+        A task cancelled before it first runs (a cancel or a pause handled in
+        the same turn of the loop as the retry or resume that started it)
+        never enters :meth:`_run_download`, so its ``finally`` never drops
+        it; its done callback does (#69)."""
+        task = asyncio.create_task(
+            self._run_download(download, config, owns_partial_file)
+        )
         self.download_tasks[download.id] = task
+        task.add_done_callback(lambda ended: self._forget_task(download.id, ended))
         return task
+
+    def _forget_task(self, download_id: int, task: asyncio.Task) -> None:
+        """Drop ``task``, which ended, from :attr:`download_tasks`, unless
+        another has replaced it there."""
+        if self.download_tasks.get(download_id) is task:
+            del self.download_tasks[download_id]
 
     def _holds_current_task(self, download_id: int) -> bool:
         """Whether the running task is the one :attr:`download_tasks` holds for
@@ -613,12 +633,20 @@ class DownloadService:
         ended) records nothing more."""
         return self.download_tasks.get(download_id) is asyncio.current_task()
 
-    async def _run_download(self, download: Download, config: DownloadConfig) -> None:
+    async def _run_download(
+        self,
+        download: Download,
+        config: DownloadConfig,
+        owns_partial_file: bool = False,
+    ) -> None:
         """Download ``download`` in its task, and record how the task ended:
         stopped (:meth:`_record_stopped`) or failed."""
         try:
             await self.download_manager.download(
-                download, config, self._sites.get(download.id)
+                download,
+                config,
+                self._sites.get(download.id),
+                owns_partial_file=owns_partial_file,
             )
         except asyncio.CancelledError:
             if self.database and self._holds_current_task(download.id):
@@ -880,28 +908,30 @@ class DownloadService:
             return {"error": {"code": 409, "message": f"Cannot retry: {clash}"}}
 
         # Check if destination file exists and cannot be safely resumed
-        # A download cannot be retried if:
-        # - The output file exists
-        # - The file is not empty
-        # - There is no etag or last_modified to validate against
-        if download.output_path and download.output_path.exists():
-            if download.output_path.stat().st_size > 0:
-                if not download.etag and not download.last_modified:
-                    return {
-                        "error": {
-                            "code": 409,  # Conflict
-                            "message": f"Cannot retry: destination file '{download.output_path.name}' exists and cannot be safely resumed. Delete or rename the file to retry."
-                        }
-                    }
+        # A download cannot be retried if the output file exists, is not
+        # empty, has no etag or last_modified to validate against, and is not
+        # the download's own partial file, which the retry starts over once
+        # the server sends the file (#69).
+        partial, own = _unresumable_file(download)
+        if partial is not None and not own:
+            return {
+                "error": {
+                    "code": 409,  # Conflict
+                    "message": f"Cannot retry: destination file '{download.output_path.name}' exists and cannot be safely resumed. Delete or rename the file to retry."
+                }
+            }
 
         # Reset status to allow retry
         download.status = DOWNLOAD_COMMANDS[DownloadCommand.RETRY].target
         download.error = None
+        _clear_verification(download)
         self.database.update_download(download)
         if site is not None:
             self._sites[download.id] = site
 
-        self._start_task(download, self.config or DownloadConfig())
+        self._start_task(
+            download, self.config or DownloadConfig(), owns_partial_file=own
+        )
         self._telemetry_collector.remove_download(download.id)
         self._publish_download(EventType.RESUMED, download.id)
 
@@ -1136,13 +1166,16 @@ class DownloadService:
 
         # Do not verify a download that is still in an active state. Verifying a
         # file that is mid-transfer would validate a partial and could mask a
-        # real failure. FAILED downloads are explicitly allowed: the destination
-        # file the user still holds on disk may be complete and verifiable even
-        # though the download itself failed.
+        # real failure. A paused one is not finished either: its bytes are in
+        # its chunk files, not at its destination, and failing it would leave
+        # it failed, which resume refuses (#69). FAILED downloads are explicitly
+        # allowed: the destination file the user still holds on disk may be
+        # complete and verifiable even though the download itself failed.
         if download.status in (
             DownloadStatus.PENDING,
             DownloadStatus.DOWNLOADING,
             DownloadStatus.VERIFYING,
+            DownloadStatus.PAUSED,
         ):
             return {
                 "error": {
@@ -1344,17 +1377,17 @@ class DownloadService:
                 failed += 1
                 continue
 
-            # Check if destination file exists and cannot be safely resumed
-            if download.output_path and download.output_path.exists():
-                if download.output_path.stat().st_size > 0:
-                    if not download.etag and not download.last_modified:
-                        results.append({
-                            "download_id": download.id,
-                            "status": "skipped",
-                            "reason": "destination file exists and cannot be safely resumed",
-                        })
-                        skipped += 1
-                        continue
+            # Check if destination file exists and cannot be safely resumed;
+            # the download's own partial file is started over (#69).
+            partial, own = _unresumable_file(download)
+            if partial is not None and not own:
+                results.append({
+                    "download_id": download.id,
+                    "status": "skipped",
+                    "reason": "destination file exists and cannot be safely resumed",
+                })
+                skipped += 1
+                continue
 
             # Try to schedule retry - check for active download first
             if download.id in self.download_tasks:
@@ -1382,9 +1415,12 @@ class DownloadService:
             try:
                 download.status = DOWNLOAD_COMMANDS[DownloadCommand.RETRY].target
                 download.error = None
+                _clear_verification(download)
                 self.database.update_download(download)
 
-                self._start_task(download, self.config or DownloadConfig())
+                self._start_task(
+                    download, self.config or DownloadConfig(), owns_partial_file=own
+                )
                 self._telemetry_collector.remove_download(download.id)
                 self._publish_download(EventType.RESUMED, download.id)
 
@@ -1793,6 +1829,42 @@ def _no_file_reason(download: Download) -> str | None:
     if download.status == DownloadStatus.FAILED:
         return f"the download failed and {why}"
     return f"the download was cancelled and {why}"
+
+
+def _unresumable_file(download: Download) -> tuple[Path | None, bool]:
+    """The file with bytes at ``download``'s destination that a retry cannot
+    resume, the download having no ETag or Last-Modified to check it with,
+    and whether it is the download's own partial file; ``(None, False)`` when
+    there is no such file.
+
+    The download's own is the one its record's downloaded bytes say it
+    wrote, as a transfer cancelled or cut part-way leaves it: the retry
+    starts the file over, as it would have done with no file there, and the
+    downloader writes over it only once the server sends the file, so a link
+    that no longer serves leaves it as it was (#69). Any other, as a file of
+    the user's, is never overwritten.
+    """
+    path = download.output_path
+    if not path or download.etag or download.last_modified or not path.exists():
+        return None, False
+    size = path.stat().st_size
+    if size == 0:
+        return None, False
+    return path, path.is_file() and size == download.downloaded_bytes
+
+
+def _clear_verification(download: Download) -> None:
+    """Drop what verifies recorded of ``download``'s file, as a retry
+    downloads it again: a failed verify's error, and the time, SHA-256 and
+    size of the last passing one, which would have shown the new file as
+    failed or verified before any verify of it, and been the SHA-256 and the
+    size (with no known total) the next verify compares it with, failing a
+    file the server changed (#69). The expected SHA-256 given to verify
+    stays: it is what the file must be."""
+    download.verification_error = None
+    download.verified_at = None
+    download.sha256 = None
+    download.actual_size = None
 
 
 def _verification_values(download: Download) -> tuple:

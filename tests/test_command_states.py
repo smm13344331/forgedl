@@ -92,13 +92,18 @@ def _refusal(command: DownloadCommand, status: DownloadStatus, download_id=1) ->
 
 class _Downloader:
     """Stands in for the DownloadManager: a download runs until it is cancelled,
-    and its copy of the record says paused then, as the real one's does."""
+    and its copy of the record says paused then, as the real one's does. It
+    records whether each was told the file at its destination is its own."""
 
     def __init__(self) -> None:
         self.started: list[int] = []
+        self.owned: list[bool] = []
 
-    async def download(self, download: Download, config, site=None) -> None:
+    async def download(
+        self, download: Download, config, site=None, owns_partial_file=False
+    ) -> None:
         self.started.append(download.id)
+        self.owned.append(owns_partial_file)
         download.status = DownloadStatus.DOWNLOADING
         download.error = None
         try:
@@ -406,6 +411,163 @@ async def test_the_cli_cancels_a_running_download_and_retries_it(
     assert "Scheduled retry for download 1" in retried.output
     await asyncio.sleep(0)
     assert service.downloader.started == [1, 1]
+
+
+# -- a task stopped before it first ran (#69) --------------------------------
+
+# A command that starts a task, then one that stops it, both in one turn of the
+# service's loop, as two requests sent in one write on one connection: the
+# download's state first, the two methods, its state after and the --all that
+# then takes it again, with the status its result gives.
+STARTED_AND_STOPPED = {
+    "retry-cancel": (
+        S.FAILED, "retry_download", "cancel_download", S.CANCELLED,
+        "bulk_retry_downloads", "submitted",
+    ),
+    "resume-pause": (
+        S.PAUSED, "resume_download", "pause_download", S.PAUSED,
+        "bulk_resume_downloads", "resumed",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", STARTED_AND_STOPPED)
+async def test_a_task_stopped_before_it_first_ran_is_not_kept(service, case) -> None:
+    # The task never entered _run_download, so its finally never dropped it:
+    # 'Active downloads: 1' with nothing running, and retry --all and resume
+    # --all skipped the download as 'already active'.
+    status, start, stop, after, every, taken = STARTED_AND_STOPPED[case]
+    service.add(status)
+
+    getattr(service.service, start)({"download_id": 1})
+    task = service.service.download_tasks[1]
+    getattr(service.service, stop)({"download_id": 1})
+    await asyncio.gather(task, return_exceptions=True)
+    await asyncio.sleep(0)
+
+    assert task.cancelled()
+    assert service.downloader.started == []
+    assert service.service.download_tasks == {}
+    assert service.service.health({})["active_downloads"] == 0
+    assert service.record().status == after
+    reply = getattr(service.service, every)({})
+    assert reply["results"] == [{"download_id": 1, "status": taken}]
+
+
+async def test_retry_then_cancel_in_one_write_leaves_no_active_download(
+    service,
+) -> None:
+    # The line's steps over the socket: RETRY then CANCEL in one write.
+    from forgedl.service.framing import decode_payload, encode_frame, read_frame_async
+    from forgedl.service.ipc import IPC_TYPE_REQUEST, IPCServer
+
+    service.add(S.FAILED)
+    socket_path = service.service.lifecycle.get_socket_path()
+    ipc = IPCServer(socket_path, lambda: service.service, stream=service.service.stream)
+    await ipc.start()
+    reader, writer = await asyncio.open_unix_connection(str(socket_path))
+    try:
+        writer.write(
+            b"".join(
+                encode_frame(
+                    IPC_TYPE_REQUEST,
+                    {"id": method, "method": method, "params": {"download_id": 1}},
+                )
+                for method in ("RETRY_DOWNLOAD", "CANCEL_DOWNLOAD")
+            )
+        )
+        await writer.drain()
+        replies = [decode_payload((await read_frame_async(reader))[1]) for _ in "rc"]
+        await asyncio.sleep(0.05)  # the cancelled task ends
+    finally:
+        writer.close()
+        ipc.stop()
+
+    assert [r["result"] for r in replies] == [
+        {"status": "scheduled"},
+        {"status": "cancelled"},
+    ]
+    assert service.service.download_tasks == {}
+    assert service.service.health({})["active_downloads"] == 0
+    assert service.record().status == S.CANCELLED
+
+
+# -- retry and the file at the destination (#69) -----------------------------
+
+RETRIES = {
+    "retry": ("retry_download", {"download_id": 1}),
+    "retry-all": ("bulk_retry_downloads", {}),
+}
+
+
+def _add_with_file(service, status: DownloadStatus, written: int, on_disk: bytes):
+    """Download 1, from a server with no ETag or Last-Modified, whose record
+    says it wrote ``written`` bytes, and ``on_disk`` at its destination."""
+    path = service.tmp_path / "file1"
+    path.write_bytes(on_disk)
+    service.database.add_download(
+        Download(
+            id=1,
+            url="http://127.0.0.1:9/file1",
+            output_path=path,
+            status=status,
+            downloaded_bytes=written,
+        )
+    )
+    return path
+
+
+@pytest.mark.parametrize("how", RETRIES)
+@pytest.mark.parametrize("status", [S.CANCELLED, S.FAILED])
+async def test_a_retry_starts_over_the_partial_file_its_download_wrote(
+    service, how, status
+) -> None:
+    # A download cancelled or cut part-way keeps the partial file it wrote,
+    # which it cannot resume with no validator: retry refused it as one that
+    # 'cannot be safely resumed', and only deleting the file let it run. The
+    # retry leaves the file to the downloader, told it is the download's own,
+    # which writes over it only once the server sends the file: a retry that
+    # removed it at once lost a whole file whose verify had failed, when the
+    # link no longer served.
+    path = _add_with_file(service, status, 5, b"12345")
+    method, params = RETRIES[how]
+
+    getattr(service.service, method)(params)
+    await asyncio.sleep(0)
+
+    assert path.read_bytes() == b"12345"
+    assert service.downloader.started == [1]
+    assert service.downloader.owned == [True]
+    assert service.record().status == S.PENDING
+
+
+@pytest.mark.parametrize("how", RETRIES)
+@pytest.mark.parametrize("written", [0, 3], ids=["wrote-nothing", "another-size"])
+async def test_a_retry_never_overwrites_a_file_its_download_did_not_write(
+    service, how, written
+) -> None:
+    # A file at the destination of a download that failed before its first
+    # byte, or one of another size than the bytes it wrote, is someone else's.
+    path = _add_with_file(service, S.FAILED, written, b"users")
+    method, params = RETRIES[how]
+
+    reply = getattr(service.service, method)(params)
+    await asyncio.sleep(0)
+
+    assert path.read_bytes() == b"users"
+    assert service.downloader.started == []
+    assert service.record().status == S.FAILED
+    if how == "retry":
+        assert reply["error"]["code"] == 409
+        assert "cannot be safely resumed" in reply["error"]["message"]
+    else:
+        assert reply["results"] == [
+            {
+                "download_id": 1,
+                "status": "skipped",
+                "reason": "destination file exists and cannot be safely resumed",
+            }
+        ]
 
 
 # -- every download (--all) --------------------------------------------------
