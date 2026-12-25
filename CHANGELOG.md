@@ -148,5 +148,13 @@ is made.
   `forgedl` folder above it, when it leaves them empty; both stayed for good. One
   that still holds something, such as another paused download's chunks, is kept
   (#54).
+- A download in one stream (a server without byte ranges, a compressed or a chunked
+  answer) shows its bytes growing in `list` and `info` while it runs, and once
+  complete records the file's size as its downloaded bytes and its total, which
+  `list`, `info` and the end of `--watch` show. Its record kept the numbers it had
+  before the stream began: `Downloaded 0`, `Total 0` or `Unknown`, and after a cut
+  and a start over, the bytes the cut transfer held. One cut part-way with no ETag
+  or Last-Modified starts over instead of failing with `Cannot safely resume
+  existing file` (#40).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD
