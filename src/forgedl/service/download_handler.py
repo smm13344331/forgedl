@@ -46,7 +46,7 @@ from .events import (
     Removed,
     Snapshot,
 )
-from .lifecycle import ServiceLifecycle
+from .lifecycle import SHUTDOWN_TIMEOUT, ServiceLifecycle
 from .stream import EventStream
 from .telemetry import ChunkTelemetry, TelemetryCollector
 
@@ -880,10 +880,14 @@ class DownloadService:
         self._publish_removed(existing)
         return {"deleted": deleted}
 
-    async def shutdown(self, timeout: float = 30.0) -> dict:
-        """Handle graceful shutdown."""
+    async def shutdown(self, timeout: float = SHUTDOWN_TIMEOUT) -> dict:
+        """Handle graceful shutdown: wait up to ``timeout`` seconds for the
+        running downloads to finish, then stop the rest, which leaves them
+        paused (:meth:`_record_stopped`)."""
         logger.info(
-            "Shutdown initiated, %d active downloads", len(self.download_tasks)
+            "Shutdown initiated, %d active downloads; waiting up to %g s for them",
+            len(self.download_tasks),
+            timeout,
         )
 
         self.running = False
@@ -895,16 +899,21 @@ class DownloadService:
         # operations (CLI flush, startup recovery) using the database's
         # exclusive lock.
         if self.download_tasks:
+            # The lock's wait counts in the timeout: the clients wait for the
+            # service to go only that long, and a little more.
+            deadline = time.monotonic() + timeout
             acquire_ok = True
             if self.database is not None and self.lifecycle is not None:
-                acquire_ok = self.lifecycle.acquire_database_exclusive_lock()
+                acquire_ok = self.lifecycle.acquire_database_exclusive_lock(
+                    timeout=timeout
+                )
 
             try:
                 try:
                     await asyncio.wait_for(
                         asyncio.gather(*list(self.download_tasks.values()),
                                        return_exceptions=True),
-                        timeout=timeout
+                        timeout=max(0.0, deadline - time.monotonic()),
                     )
                 except asyncio.TimeoutError:
                     logger.warning(

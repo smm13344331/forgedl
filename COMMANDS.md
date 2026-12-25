@@ -355,14 +355,14 @@ forgedl service stop [OPTIONS]
 
 Ask the service to stop, and wait for it to go.
 
-- `-t`, `--timeout FLOAT`: how many seconds to wait for the service to accept the
-  request (default 5). Once it has, the command waits that long and 2 seconds more
-  for the service to go.
+- `-t`, `--timeout FLOAT`: how many seconds the service lets its running downloads
+  finish (default 5, 0 or more). It then pauses the rest and exits. The command waits
+  that long and 2 seconds more for the service to go.
 
-The service waits up to 30 seconds for its running downloads to finish, then pauses
-the rest and exits. While a download runs, the command gives up first: it prints
-`Error: Service did not stop within timeout.` and exits 1 (#39). When the service is
-not running, it says so and exits 0.
+A download the stop paused goes on with `forgedl resume ID` once a service runs
+again; the service does not resume it by itself. When the service is still running
+at the end of the wait, the command prints `Error: Service did not stop within
+timeout.` and exits 1. When the service is not running, it says so and exits 0.
 
 ### `forgedl service restart`
 
@@ -373,12 +373,15 @@ forgedl service restart [OPTIONS]
 Stop the service if it runs, then start a new one. It never starts a second service
 while the first is still running.
 
-- `-t`, `--timeout FLOAT`: how many seconds to wait for each step (default 10).
+- `-t`, `--timeout FLOAT`: how many seconds to wait for each step (default 10): the
+  stop, as `service stop --timeout` (the command waits 3 seconds more for the service
+  to go), then the new service's start.
 - `--log-level LEVEL`: as for `service start`: `forgedl service restart --log-level
   debug` brings a running service back with a debug log.
 
-Like `service stop`, it fails while a download runs (#39). A restart is how a change
-to `config.toml` takes effect.
+As with `service stop`, a download still running when the stop's wait ends is
+paused, and `forgedl resume ID` goes on with it on the new service. A restart is how
+a change to `config.toml` takes effect.
 
 ### `forgedl service status`
 

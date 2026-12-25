@@ -12,6 +12,7 @@ import inspect
 import subprocess
 import sys
 import textwrap
+import time
 from importlib import metadata
 from pathlib import Path
 
@@ -369,6 +370,7 @@ class FakeLifecycle:
         self.stops = stops
         self.starts: list[dict] = []
         self.shutdowns = 0
+        self.shutdown_timeouts: list[float] = []
         self.socket_path = Path("/nonexistent/forgedl.sock")
 
     def is_service_running(self) -> bool:
@@ -381,6 +383,7 @@ class FakeLifecycle:
 
     def send_shutdown(self, timeout: float = 5.0) -> bool:
         self.shutdowns += 1
+        self.shutdown_timeouts.append(timeout)
         if self.stops:
             self.running = False
         return True
@@ -415,6 +418,31 @@ class TestTheService:
         assert lifecycle.shutdowns == 1
         with pytest.raises(api.StopTimeout):
             api.stop_service(0.0, FakeLifecycle(stops=False), grace=0.05)
+
+    def test_stop_service_sends_its_timeout_and_waits_it_out(self) -> None:
+        """#39: the timeout goes to the service, which waits that long for its
+        downloads; the stop waits for it that long and the grace more."""
+        lifecycle = FakeLifecycle()
+        api.stop_service(lifecycle=lifecycle)
+        assert lifecycle.shutdown_timeouts == [api.SHUTDOWN_TIMEOUT]
+
+        class Slow(FakeLifecycle):
+            """A service that goes 0.5 s after the shutdown: its wait of
+            0.4 s, then its own stop."""
+
+            def send_shutdown(self, timeout: float = 5.0) -> bool:
+                self.gone_at = time.monotonic() + timeout + 0.1
+                return super().send_shutdown(timeout)
+
+            def is_service_running(self) -> bool:
+                gone_at = getattr(self, "gone_at", None)
+                return gone_at is None or time.monotonic() < gone_at
+
+        slow = Slow(stops=False)
+        started = time.monotonic()
+        assert api.stop_service(0.4, slow, grace=0.5) is True
+        assert slow.shutdown_timeouts == [0.4]
+        assert time.monotonic() - started >= 0.5
 
     def test_a_refused_shutdown(self) -> None:
         lifecycle = FakeLifecycle()

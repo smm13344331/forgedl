@@ -1368,16 +1368,21 @@ def service_start(
 @service_app.command("stop")
 def service_stop(
     timeout: float = typer.Option(
-        5.0,
+        api.SHUTDOWN_TIMEOUT,
         "--timeout",
         "-t",
-        help="Seconds to wait for graceful shutdown.",
+        min=0.0,
+        help=(
+            "Seconds to wait for graceful shutdown: the service lets running "
+            "downloads finish that long, then pauses the rest."
+        ),
     ),
 ) -> None:
     """Stop the background download service gracefully.
 
-    Waits for active downloads to complete (up to the timeout) before
-    terminating.
+    Waits for active downloads to complete (up to the timeout), then pauses
+    the rest and stops; `forgedl resume ID` continues one once a service runs
+    again.
     """
     # Send shutdown request, then wait for service to actually stop
     try:
@@ -1406,7 +1411,11 @@ def service_restart(
         10.0,
         "--timeout",
         "-t",
-        help="Seconds to wait for each operation.",
+        min=0.0,
+        help=(
+            "Seconds to wait for each operation: the stop (as service stop's "
+            "--timeout), then the start."
+        ),
     ),
     log_level: str | None = typer.Option(
         None, "--log-level", help=LOG_LEVEL_HELP, callback=_log_level
@@ -1416,6 +1425,8 @@ def service_restart(
 
     Stops the existing service (if running) and starts a new instance.
     Never starts a second instance while the old one is still active.
+    Downloads still running when the stop's wait ends are paused; `forgedl
+    resume ID` continues one on the new service.
     """
     lifecycle = api.get_lifecycle()
 

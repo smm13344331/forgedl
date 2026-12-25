@@ -292,9 +292,11 @@ service does not use it.
    download that was downloading or verifying (and its chunks) as paused, reads
    `config.toml`, and makes its `DownloadManager` (`DownloadService.initialize`);
 6. listens on the socket (`IPCServer`) until SIGTERM, SIGINT or a `SHUTDOWN` request;
-7. stops: waits up to 30 seconds for the running downloads to finish, then cancels the
-   rest, which leaves them paused; closes the event stream; stops listening; and
-   removes the socket and pid files (`DownloadService.shutdown`).
+7. stops: waits for the running downloads to finish, up to the `SHUTDOWN` request's
+   `timeout` (5 seconds when it gives none, and on a signal: `SHUTDOWN_TIMEOUT`), then
+   cancels the rest, which leaves them paused; closes the event stream; stops
+   listening; and removes the socket and pid files (`DownloadService.shutdown`). The
+   first request or signal sets the timeout (`Shutdown`); a later one changes nothing.
 
 A start that fails logs its error and traceback, removes the socket and pid files and
 exits 1 (section 11.5).
@@ -318,7 +320,7 @@ lower-cased, names the `ServiceHandler` method that answers it, which hands it t
 | `DELETE_HISTORY` | Delete records by id; publishes `removed` | `flush` |
 | `GET_PROGRESS` | One download's numbers from its record | nothing |
 | `GET_CONFIG`, `SET_CONFIG` | Read the settings; check and save new ones, and apply `progress_interval_ms` at once. In a running service `SET_CONFIG` fails after saving, before it applies anything (see [DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md)) | nothing |
-| `SHUTDOWN` | Stop the service (section 6.1) | `service stop`, `service restart` |
+| `SHUTDOWN` | Stop the service (section 6.1); `timeout`, seconds (0 or more), bounds its wait for running downloads | `service stop`, `service restart` |
 | `SUBSCRIBE` | Subscribe the connection to the event stream (section 7) | the app, `download --watch` |
 
 A reply carries `result`, or `error` as `{"code": ..., "message": ...}`: 400 for a
@@ -405,8 +407,8 @@ today: the front ends go through the service):
   (`_with_shared_lock`);
 - the start's recovery and the stop's wait take it exclusive.
 
-Each waits up to 30 seconds. The database runs in WAL mode, so readers do not hold up
-its writer.
+Each waits up to 30 seconds, except the stop's, which counts in the stop's own
+timeout. The database runs in WAL mode, so readers do not hold up its writer.
 
 ## 7. IPC and the event stream
 
@@ -827,10 +829,12 @@ These are apart:
 
 - Leaving the app (`exit`, `quit`, `q`, Ctrl+C) closes its connection and nothing
   more. The service and its downloads go on.
-- `forgedl service stop` sends `SHUTDOWN` and waits for the socket to close: its
-  `--timeout` (5 s) for the reply, and that long and 2 seconds more for the service to
-  go. The service waits up to 30 s for running downloads to finish (section 6.1), so a
-  stop while a download runs gives up before the service has gone (#39).
+- `forgedl service stop` sends `SHUTDOWN` with its `--timeout` (5 s), the service's
+  wait for running downloads (section 6.1), and waits for the socket to close: that
+  long and 2 seconds more (`STOP_GRACE`), so it never gives up while the service still
+  waits. `service restart` does the same with its own `--timeout` (10 s) and 3 seconds
+  more (`RESTART_STOP_GRACE`) before it starts a new service. A download the stop
+  paused stays paused until `forgedl resume` (#39).
 
 Only the service removes its runtime files. The pid file is for information only;
 nothing is killed by its pid.
