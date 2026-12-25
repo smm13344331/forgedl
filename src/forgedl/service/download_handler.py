@@ -1308,8 +1308,10 @@ class DownloadService:
     def bulk_verify_downloads(self, params: dict) -> dict:
         """Handle BULK_VERIFY_DOWNLOADS request.
 
-        Verify all eligible downloads that have existing destination files
-        and are not actively downloading.
+        Verify the file of every completed, verified, failed or cancelled
+        download. A failed or cancelled one with no file at its destination
+        (a 404, one cancelled before it wrote a file) has nothing to check: it
+        is skipped, not failed, and left as it was.
         """
         if not self.database:
             return {"error": {"code": 500, "message": "Database not initialized"}}
@@ -1321,6 +1323,7 @@ class DownloadService:
         missing_files = 0
         inaccessible = 0
         ineligible = 0
+        skipped = 0
         errors = 0
 
         # Get all downloads that are completed, verified, failed, or cancelled
@@ -1346,6 +1349,17 @@ class DownloadService:
             # Skip if download is in an excluded state
             if download.status in excluded_statuses:
                 ineligible += 1
+                continue
+
+            reason = _no_file_reason(download)
+            if reason is not None:
+                skipped += 1
+                results.append({
+                    "download_id": download.id,
+                    "verified": False,
+                    "status": "skipped",
+                    "reason": reason,
+                })
                 continue
 
             result = self._verify_single_download(download)
@@ -1375,6 +1389,7 @@ class DownloadService:
                 "missing_files": missing_files,
                 "inaccessible": inaccessible,
                 "ineligible": ineligible,
+                "skipped": skipped,
                 "errors": errors,
             }
         }
@@ -1530,6 +1545,26 @@ class DownloadService:
             "sha256": sha256,
             "size": size,
         }
+
+
+def _no_file_reason(download: Download) -> str | None:
+    """Why verify --all skips this download, or None when it checks its file.
+
+    A failed or cancelled download with no file at its destination, such as a
+    404 or one cancelled before it wrote a file, has nothing to check. A
+    completed or verified one whose file is gone is checked, and is a missing
+    file.
+    """
+    if download.status not in (DownloadStatus.FAILED, DownloadStatus.CANCELLED):
+        return None
+    try:
+        if Path(download.output_path).exists():
+            return None
+    except OSError:
+        return None
+    if download.status == DownloadStatus.FAILED:
+        return "the download failed and has no file"
+    return "the download was cancelled and has no file"
 
 
 def _verification_values(download: Download) -> tuple:

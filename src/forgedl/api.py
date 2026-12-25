@@ -237,7 +237,8 @@ class BulkItem:
     ``status`` is what was done to it (``paused``, ``resumed``, ``submitted``,
     ``skipped``, ``failed``); a verify gives ``verified`` and the flags instead
     (as :class:`Verification`'s; ``expected_size`` with ``size_mismatch``),
-    and ``error`` says why one failed.
+    and ``error`` says why one failed, or ``skipped`` with its ``reason`` for a
+    failed or cancelled download with no file.
     """
 
     download_id: int | None
@@ -778,7 +779,8 @@ class ServiceAPI:
         return self._call(_bulk(BULK_RETRY_DOWNLOADS))
 
     def verify_all(self) -> BulkResult:
-        """Verify every download whose file exists."""
+        """Verify every finished download's file, skipping a failed or
+        cancelled one with no file."""
         return self._call(_bulk(BULK_VERIFY_DOWNLOADS))
 
     # -- the service ------------------------------------------------------
