@@ -270,12 +270,17 @@ class DownloadService:
         )
 
     def _live_numbers(
-        self, download: Download, downloaded_bytes: int
+        self, download: Download
     ) -> tuple[int, int | None, float, float]:
         """A download's downloaded bytes, total, percentage and speed: its
-        record's (``downloaded_bytes`` and its total), or a running download's
-        live ones from its telemetry. The record of a download sent in one
-        stream holds its bytes only once it ends."""
+        record's, or a running download's live ones from its telemetry.
+
+        A record's bytes are the sum of its chunks' when it has chunks: a
+        download in chunks writes its own bytes only once it completes, but
+        each chunk's record holds what its file holds once the chunk stops
+        (a pause, a failure). The record of a download sent in one stream
+        holds its bytes only once it ends."""
+        downloaded_bytes = download.total_downloaded_bytes
         total_bytes = download.total_bytes
         progress = download.progress
         speed = 0.0
@@ -296,9 +301,7 @@ class DownloadService:
         """A download's record for the stream: the database's, with the live
         numbers of a running download laid over it."""
         status = download.status.value
-        downloaded_bytes, total_bytes, progress, speed = self._live_numbers(
-            download, download.total_downloaded_bytes
-        )
+        downloaded_bytes, total_bytes, progress, speed = self._live_numbers(download)
         live_chunks = {}
         if self._running(download):
             live_chunks = self._telemetry_collector.chunks(download.id)
@@ -546,10 +549,9 @@ class DownloadService:
     def _download_to_dict(self, download: Download) -> dict:
         """Convert a Download to dictionary for IPC response: a running
         download's with its live bytes, total and percentage, and its chunks'
-        live bytes, as the stream shows them."""
-        downloaded_bytes, total_bytes, progress, _ = self._live_numbers(
-            download, download.downloaded_bytes
-        )
+        live bytes, as the stream shows them; a stopped one's with the bytes
+        its chunks hold."""
+        downloaded_bytes, total_bytes, progress, _ = self._live_numbers(download)
         live_chunks = {}
         if self._running(download):
             live_chunks = self._telemetry_collector.chunks(download.id)
@@ -979,7 +981,7 @@ class DownloadService:
                 progress = {
                     "download_id": download.id,
                     "status": download.status.value,
-                    "downloaded_bytes": download.downloaded_bytes,
+                    "downloaded_bytes": download.total_downloaded_bytes,
                     "total_bytes": download.total_bytes,
                     "percentage": download.progress,
                 }

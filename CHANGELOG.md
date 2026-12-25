@@ -282,6 +282,11 @@ is made.
   measures a download's speed over its last second, so reports a few microseconds
   apart no longer read as hundreds of megabytes a second, and `--watch` shows that
   speed from the first bytes instead of `?` (#42).
+- `list` and `info` show a paused download in chunks at the bytes its chunk files
+  hold, as the app does: they showed `Downloaded: 0 bytes` while its chunk files held
+  4.5 MB and the app showed 10.2%, since a download in chunks writes its own bytes
+  only once it completes. They now give the sum of its chunks' bytes, as the event
+  stream does (#69).
 - In the interactive app, `download URL`, a pasted URL and each URL of
   `download -i FILE`, without `-o`, save under the URL's file name, as `forgedl
   download URL` does: each failed at once with `File already exists and cannot be

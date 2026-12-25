@@ -133,7 +133,8 @@ bytes downloaded, the total, and the destination. With no records it prints
 pass: the download shows `failed` and `✗`, never `✓`, until a verify passes again.
 
 A running download shows the bytes it has so far, as the watch does (one in chunks,
-the bytes its chunks have written); a completed one shows its file's size as both its
+the bytes its chunks have written); a paused or failed one in chunks, the bytes its
+chunk files hold, as the app does; a completed one shows its file's size as both its
 bytes downloaded and its total.
 
 ### `forgedl info`
@@ -143,9 +144,10 @@ forgedl info DOWNLOAD_ID
 ```
 
 Show one download: its ID, URL, destination, status, bytes downloaded (so far, while
-it runs), total (`Unknown` when the server did not say and the download has not
-completed; a completed download's total is its file's size), its error (`None` when
-it has none), and when it was created and last updated (a verify that changed its
+it runs, or the bytes its chunk files hold, as `list` shows them), total (`Unknown`
+when the server did not say and the download has not completed; a completed
+download's total is its file's size), its error (`None` when it has none), and when
+it was created and last updated (a verify that changed its
 result, as one that failed a changed file, updates it). A verified download also
 shows when it was verified, its SHA-256 and size, and whether it matched an expected
 checksum. One whose last verify failed shows `Status: FAILED` under `Verification:`,
