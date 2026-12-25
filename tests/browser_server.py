@@ -37,7 +37,9 @@ class Seen:
 class FileServer:
     """Serves ``files`` (path -> bytes) on 127.0.0.1; ``rate`` bytes a second
     (None: as fast as it can). With ``refuse_empty_range`` a range request for
-    an empty file gets 416 (``bytes */0``), as RFC 9110 has it."""
+    an empty file gets 416 (``bytes */0``), as RFC 9110 has it. With ``plain``
+    it sends no ``Accept-Ranges`` and no ETag, and answers a range request
+    with the whole file (a 200)."""
 
     files: dict[str, bytes]
     rate: int | None = None
@@ -45,6 +47,7 @@ class FileServer:
     seen: list[Seen] = field(default_factory=list)
     served_once: set[str] = field(default_factory=set)
     refuse_empty_range: bool = False
+    plain: bool = False
 
     def __post_init__(self) -> None:
         self._lock = threading.Lock()
@@ -165,7 +168,7 @@ def _handler(server: FileServer):
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
-            if ranged.startswith("bytes=") and data:
+            if ranged.startswith("bytes=") and data and not server.plain:
                 first, _, last = ranged[len("bytes="):].partition("-")
                 start = int(first) if first else 0
                 end = min(int(last), len(data) - 1) if last else len(data) - 1
@@ -174,8 +177,9 @@ def _handler(server: FileServer):
             self.send_response(status)
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Accept-Ranges", "bytes")
-            self.send_header("ETag", '"browser-test"')
+            if not server.plain:
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("ETag", '"browser-test"')
             if status == 206:
                 self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
             self.end_headers()

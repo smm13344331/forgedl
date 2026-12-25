@@ -2058,8 +2058,26 @@ def count_bytes_on_disk(download: Download) -> bool:
     planned. So after a crash ``list`` and ``info`` showed 0 bytes, or what an
     earlier pause left, while its chunk files held more (#103). Each
     unfinished chunk now holds what its file holds, at most its size.
+
+    A download in one stream writes its bytes only when it stops too, and a
+    resume takes the partial file at its destination for its own only when
+    its record holds that file's size: with no ranges and no ETag or
+    Last-Modified, a resume after a crash refused it as another's file
+    (:data:`DESTINATION_TAKEN`) (#103). It now holds its file's size. The file
+    is its own: a download runs only once its destination is free, its own,
+    or a file it can resume (:meth:`DownloadManager._check_destination`). A
+    file bigger than the download's total is not what it wrote, and is left
+    uncounted.
     """
     changed = False
+    if not download.chunks:
+        held = _bytes_in(download.output_path)
+        if download.total_bytes is not None and held > download.total_bytes:
+            return False
+        if held != download.downloaded_bytes:
+            download.downloaded_bytes = held
+            changed = True
+        return changed
     for chunk in download.chunks:
         if chunk.temp_path is None or chunk.status in (
             ChunkStatus.COMPLETED,

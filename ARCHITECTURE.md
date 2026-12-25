@@ -943,7 +943,11 @@ CREATE TABLE chunks (
   resumes it until a `resume`. A service that crashed (`kill -9`) left those records
   with the bytes the last pause wrote, or 0, since a chunk's record gets its bytes
   only when the chunk stops: each unfinished chunk is given the bytes its file holds,
-  at most its size (`count_bytes_on_disk`), as a pause gives them (#103).
+  at most its size (`count_bytes_on_disk`), as a pause gives them (#103). A download
+  in one stream is given its file's size, unless the file is bigger than its total:
+  a resume takes a partial file it cannot resume (no ranges, no ETag or
+  Last-Modified) for its own only when its record holds that size, and refused it
+  after a crash as `File already exists and cannot be safely resumed` (#103).
 - `held_destinations` gives the id, destination and status of every download that
   may still write its file (`HOLDING_STATUSES`), for the service's check that no two
   save to one (section 6.3, #41).

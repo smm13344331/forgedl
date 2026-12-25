@@ -425,5 +425,11 @@ is made.
   gets its bytes only when the chunk stops, and 0 when it is planned. At its start the
   service gives each download a crash left running the bytes its chunk files hold
   (#103).
+- After a crash of the service (`kill -9`), `resume` of a download in one stream
+  from a server with no byte ranges and no ETag or Last-Modified starts its partial
+  file over, as after a pause: it failed it with `File already exists and cannot be
+  safely resumed` over its own file, as its record said 0 bytes; `retry` then refused
+  it until the file was deleted, and `verify` said it `failed before writing a file of
+  its own`. At its start the service gives such a download its file's size (#103).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD
