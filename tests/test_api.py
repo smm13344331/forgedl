@@ -12,6 +12,7 @@ import inspect
 import subprocess
 import sys
 import textwrap
+import time
 from importlib import metadata
 from pathlib import Path
 
@@ -181,13 +182,6 @@ class TestRequests:
         api.ServiceAPI(wire).add("https://example.com/a.bin")
         assert wire.sent == [("ADD_DOWNLOAD", {"url": "https://example.com/a.bin"})]
 
-    def test_default_output_path_is_the_urls_file_name_in_this_folder(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.chdir(tmp_path)
-        assert api.default_output_path("https://example.com/d/a%20b.iso") == tmp_path / "a b.iso"
-        assert api.default_output_path("https://example.com/") == tmp_path / "download.bin"
-
     @pytest.mark.parametrize(
         ("answer", "error", "message"),
         [
@@ -200,6 +194,23 @@ class TestRequests:
         with pytest.raises(error) as raised:
             api.ServiceAPI(Wire(ADD_DOWNLOAD=answer)).add("https://example.com/a.bin")
         assert str(raised.value) == message
+
+    def test_add_gives_the_file_the_service_saves_to(self) -> None:
+        # A folder given gets the URL's file name in it, and the reply names
+        # that file (#54).
+        wire = Wire(ADD_DOWNLOAD=ok({"download_id": 7, "output_path": "/d/a.bin"}))
+        added = api.ServiceAPI(wire).add("https://example.com/a.bin", Path("/d"))
+        assert added == api.Added(7, "https://example.com/a.bin", Path("/d/a.bin"))
+
+    def test_add_gives_the_services_note(self) -> None:
+        # Another download holds the URL's file name: the service saves under a
+        # free one and says so (#41).
+        note = "/d/a.bin is already the destination of download 6 (pending): saved as a (1).bin"
+        wire = Wire(
+            ADD_DOWNLOAD=ok({"download_id": 7, "output_path": "/d/a (1).bin", "note": note})
+        )
+        added = api.ServiceAPI(wire).add("https://example.com/a.bin", Path("/d"))
+        assert added == api.Added(7, "https://example.com/a.bin", Path("/d/a (1).bin"), note)
 
     def test_list_and_info_are_typed(self) -> None:
         wire = Wire(
@@ -418,6 +429,7 @@ class FakeLifecycle:
         self.stops = stops
         self.starts: list[dict] = []
         self.shutdowns = 0
+        self.shutdown_timeouts: list[float] = []
         self.socket_path = Path("/nonexistent/forgedl.sock")
 
     def is_service_running(self) -> bool:
@@ -430,6 +442,7 @@ class FakeLifecycle:
 
     def send_shutdown(self, timeout: float = 5.0) -> bool:
         self.shutdowns += 1
+        self.shutdown_timeouts.append(timeout)
         if self.stops:
             self.running = False
         return True
@@ -465,11 +478,44 @@ class TestTheService:
         with pytest.raises(api.StopTimeout):
             api.stop_service(0.0, FakeLifecycle(stops=False), grace=0.05)
 
+    def test_stop_service_sends_its_timeout_and_waits_it_out(self) -> None:
+        """#39: the timeout goes to the service, which waits that long for its
+        downloads; the stop waits for it that long and the grace more."""
+        lifecycle = FakeLifecycle()
+        api.stop_service(lifecycle=lifecycle)
+        assert lifecycle.shutdown_timeouts == [api.SHUTDOWN_TIMEOUT]
+
+        class Slow(FakeLifecycle):
+            """A service that goes 0.5 s after the shutdown: its wait of
+            0.4 s, then its own stop."""
+
+            def send_shutdown(self, timeout: float = 5.0) -> bool:
+                self.gone_at = time.monotonic() + timeout + 0.1
+                return super().send_shutdown(timeout)
+
+            def is_service_running(self) -> bool:
+                gone_at = getattr(self, "gone_at", None)
+                return gone_at is None or time.monotonic() < gone_at
+
+        slow = Slow(stops=False)
+        started = time.monotonic()
+        assert api.stop_service(0.4, slow, grace=0.5) is True
+        assert slow.shutdown_timeouts == [0.4]
+        assert time.monotonic() - started >= 0.5
+
     def test_a_refused_shutdown(self) -> None:
         lifecycle = FakeLifecycle()
         lifecycle.send_shutdown = lambda timeout=5.0: False
         with pytest.raises(api.ShutdownFailed):
             api.stop_service(lifecycle=lifecycle)
+
+    @pytest.mark.parametrize("timeout", [float("inf"), float("nan"), -1.0])
+    def test_a_timeout_the_service_would_refuse_is_not_sent(self, timeout) -> None:
+        """#69: the stop says why, instead of the service's refusal."""
+        lifecycle = FakeLifecycle()
+        with pytest.raises(ValueError, match="a number of seconds, 0 or more"):
+            api.stop_service(timeout, lifecycle)
+        assert lifecycle.shutdowns == 0 and lifecycle.running
 
     def test_status(self, monkeypatch) -> None:
         stopped = api.service_status(FakeLifecycle(running=False))
@@ -619,7 +665,7 @@ class TestTheAppUsesTheAPI:
             ("PAUSE_DOWNLOAD", {"download_id": 3}),
             (
                 "ADD_DOWNLOAD",
-                {"url": "https://example.com/b.bin", "output_path": f"{tmp_path}/b.bin"},
+                {"url": "https://example.com/b.bin", "output_path": str(tmp_path)},
             ),
         ]
 
@@ -627,9 +673,10 @@ class TestTheAppUsesTheAPI:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """#37: the app's download sends an absolute path in the folder it runs
-        in, not the service's: with no -o the URL's file name, a relative -o
-        resolved there, an absolute one as given, a ``~`` one in the home
-        folder; and -i names each URL's file."""
+        in, not the service's: with no -o that folder, where the service saves
+        under the URL's file name, a relative -o resolved there, an absolute
+        one as given, a ``~`` one in the home folder; and -i sends the folder
+        for each URL."""
         home = tmp_path / "home"
         monkeypatch.setenv("HOME", str(home))
         monkeypatch.chdir(tmp_path)
@@ -646,12 +693,12 @@ class TestTheAppUsesTheAPI:
         ):
             assert "Added" in (await self._run(wire, text)).plain
         assert [params["output_path"] for _, params in wire.sent] == [
-            f"{tmp_path}/b.bin",
+            str(tmp_path),
             f"{tmp_path}/sub/rel.bin",
             "/abs/x.bin",
             f"{home}/x.bin",
-            f"{tmp_path}/c.bin",
-            f"{tmp_path}/e.bin",
+            str(tmp_path),
+            str(tmp_path),
         ]
 
     async def test_errors(self) -> None:

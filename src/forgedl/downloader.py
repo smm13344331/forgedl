@@ -177,6 +177,23 @@ class DownloadManager:
         ):
             raise ValueError("bandwidth_limit must be positive")
 
+    @staticmethod
+    def _check_destination(download: Download, output_path: Path) -> None:
+        """Refuse a destination that is a folder, or a file with bytes that
+        cannot be safely resumed: neither is ever overwritten."""
+
+        if output_path.is_dir():
+            raise IsADirectoryError(
+                f"Destination is a folder, not a file: {output_path}"
+            )
+
+        if output_path.exists() and output_path.stat().st_size > 0:
+            if not download.etag and not download.last_modified:
+                raise FileExistsError(
+                    "File already exists and cannot be safely resumed: "
+                    f"{output_path}"
+                )
+
     @property
     def max_concurrent_chunks(self) -> int:
         """How many chunks a file may download in parallel (default 1)."""
@@ -228,12 +245,7 @@ class DownloadManager:
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
         # Never overwrite an existing file unless it can be safely resumed.
-        if output_path.exists() and output_path.stat().st_size > 0:
-            if not download.etag and not download.last_modified:
-                raise FileExistsError(
-                    "File already exists and cannot be safely resumed: "
-                    f"{output_path}"
-                )
+        self._check_destination(download, output_path)
 
         # Dispatch to the parallel-chunk path when configured. ``download_parallel``
         # plans chunks, transfers them concurrently, and emits per-chunk
@@ -582,6 +594,16 @@ class DownloadManager:
 
             download.downloaded_bytes = actual_size
 
+            # A stream that gave no size of the file (a compressed or a
+            # chunked answer) has the size it arrived at.
+            if download.total_bytes is None:
+                download.total_bytes = actual_size
+
+            # The record holds the bytes written, as the chunks' assembly
+            # writes them: the service records the completion from it.
+            if self._database:
+                self._database.update_download(download)
+
     async def download_parallel(
         self,
         download: Download,
@@ -601,12 +623,7 @@ class DownloadManager:
         download.output_path = output_path
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
-        if output_path.exists() and output_path.stat().st_size > 0:
-            if not download.etag and not download.last_modified:
-                raise FileExistsError(
-                    "File already exists and cannot be safely resumed: "
-                    f"{output_path}"
-                )
+        self._check_destination(download, output_path)
 
         timeout = aiohttp.ClientTimeout(
             total=None,
@@ -616,6 +633,10 @@ class DownloadManager:
 
         retry_count = 0
         backoff = min(1.0, config.retry_backoff_max)
+        # A file at the output path after a failed attempt is the one stream's
+        # (chunks are assembled elsewhere and moved there whole): with no
+        # validator to resume it, the next attempt starts it over.
+        owns_partial_file = False
 
         download.status = DownloadStatus.DOWNLOADING
         download.error = None
@@ -628,6 +649,7 @@ class DownloadManager:
                             session,
                             download,
                             config,
+                            owns_partial_file,
                         )
 
                         download.status = DownloadStatus.COMPLETED
@@ -643,6 +665,9 @@ class DownloadManager:
                         aiohttp.ClientError,
                         asyncio.TimeoutError,
                     ) as exc:
+                        if output_path.exists():
+                            owns_partial_file = True
+
                         if retry_count >= config.retry_attempts:
                             raise DownloadError(
                                 f"Download failed after "
@@ -658,6 +683,9 @@ class DownloadManager:
                         )
 
                     except DownloadError as exc:
+                        if output_path.exists():
+                            owns_partial_file = True
+
                         if (
                             not exc.retryable
                             or retry_count >= config.retry_attempts
@@ -692,8 +720,13 @@ class DownloadManager:
         session: aiohttp.ClientSession,
         download: Download,
         config: DownloadConfig,
+        owns_partial_file: bool = False,
     ) -> None:
-        """Perform a parallel chunk download."""
+        """Perform a parallel chunk download.
+
+        A server without byte ranges sends the file in one stream instead
+        (:meth:`_download_with_session`, given ``owns_partial_file``).
+        """
 
         # Ensure the parent download exists before persisting chunks.
         existing_chunks = []
@@ -867,7 +900,7 @@ class DownloadManager:
                     session,
                     download,
                     config,
-                    owns_partial_file=False,
+                    owns_partial_file=owns_partial_file,
                 )
                 return
             temp_dir = self._get_chunk_temp_dir(download)
@@ -890,7 +923,7 @@ class DownloadManager:
                     session,
                     download,
                     config,
-                    owns_partial_file=False,
+                    owns_partial_file=owns_partial_file,
                 )
                 return
 
@@ -1855,8 +1888,11 @@ class DownloadManager:
         ``XDG_DATA_HOME``. Each file a chunk names in the old folder moves to
         the current one, and the chunk names it there, so the resume keeps
         every byte; the old folder is then removed, since the cleanup after
-        assembly removes only the current one. A move that fails leaves the
-        rest of the files, and the old folder, where they are.
+        assembly removes only the current one, and so are the home ``chunks``
+        folder and the ``forgedl`` folder it is in, each only when it is left
+        empty: another paused download's chunks, or a database, keep them. A
+        move that fails leaves the rest of the files, and the old folder,
+        where they are.
         """
 
         old_dir = (
@@ -1897,6 +1933,13 @@ class DownloadManager:
 
         if moved:
             self._cleanup_temp_dir(str(old_dir))
+            # rmdir removes a folder only when it is empty, and nothing above
+            # ~/.local/share/forgedl is touched.
+            for folder in (old_dir.parent, old_dir.parent.parent):
+                try:
+                    folder.rmdir()
+                except OSError:
+                    break
 
     async def download_many(
         self,

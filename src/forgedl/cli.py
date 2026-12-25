@@ -5,7 +5,7 @@ and print what it returns.
 """
 
 import logging
-import time
+import math
 from pathlib import Path
 from typing import NoReturn
 
@@ -27,7 +27,7 @@ from .downloader import DownloadManager  # noqa: F401  (tests patch cli.Download
 from .markup import escape as _escape
 from .models import ChunkStatus
 from .progress import DownloadProgress
-from .utils import is_http_url, read_url_file
+from .utils import format_time, is_http_url, read_url_file
 
 
 def _hide_flag_types() -> None:
@@ -93,16 +93,6 @@ def _forgedl(
     ),
 ) -> None:
     """A simple and reliable command-line download manager."""
-
-
-def _when(timestamp: float | None) -> str:
-    """Return a Unix time as the local date and time: ``2026-12-24 14:05:29``.
-
-    A time the service did not send is ``Unknown``.
-    """
-    if timestamp is None:
-        return "Unknown"
-    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(timestamp))
 
 
 def _fail(exc: api.ServiceError) -> NoReturn:
@@ -251,9 +241,10 @@ class WatchProgressHandler:
     :class:`~forgedl.api.EventStream`: the typed stream the
     interactive app reads too (:mod:`forgedl.service.events`), a snapshot of
     every download and then each change. A watched download's bar follows its
-    ``progress`` events; ``completed`` or ``verified`` finishes it, and
-    ``error``, ``cancelled`` or ``removed`` ends it as failed. A gap in the
-    stream's sequence numbers asks the service for a fresh snapshot.
+    ``progress`` events; ``completed`` or ``verified`` finishes it,
+    ``cancelled`` ends it as cancelled, and ``error`` or ``removed`` ends it as
+    failed. A gap in the stream's sequence numbers asks the service for a
+    fresh snapshot.
     """
 
     # How long one read_events() call waits for the next event.
@@ -262,7 +253,8 @@ class WatchProgressHandler:
     SUBSCRIBE_TIMEOUT = 5.0
 
     _DONE = ("completed", "verified")
-    _FAILED = ("failed", "cancelled")
+    _CANCELLED = "cancelled"
+    _FAILED = ("failed",)
 
     def __init__(self, console: Console, socket_path: Path):
         from .service.events import StreamState
@@ -282,6 +274,7 @@ class WatchProgressHandler:
         self.download_info: dict[int, dict] = {}
         self.completed_downloads: set[int] = set()
         self.error_downloads: set[int] = set()
+        self.cancelled_downloads: set[int] = set()
         # The connection: the client API's event stream. (The name is from
         # when the handler opened a socket of its own.)
         self._socket: api.EventStream | None = None
@@ -375,7 +368,7 @@ class WatchProgressHandler:
         """Bring each watched download's bar up to the stream's state."""
         watched = set(self._stream.downloads) if download_ids is None else download_ids
         for download_id in sorted(watched):
-            if download_id in self.completed_downloads or download_id in self.error_downloads:
+            if download_id in self.finished_downloads:
                 continue
             download = self._stream.downloads.get(download_id)
             if download is None:
@@ -411,12 +404,30 @@ class WatchProgressHandler:
                 total = download.total_bytes or download.downloaded_bytes
                 self.progress.update(task_id, completed=total, total=total)
                 self.completed_downloads.add(download_id)
+            elif download.status == self._CANCELLED:
+                self._finish_cancelled(download_id)
             elif download.status in self._FAILED:
                 self._finish_failed(download_id, download.error or download.status)
 
+    @property
+    def finished_downloads(self) -> set[int]:
+        """The watched downloads whose bars have ended, however they ended."""
+        return self.completed_downloads | self.error_downloads | self.cancelled_downloads
+
     def _finish_failed(self, download_id: int, reason: str) -> None:
         """End a watched download's bar as failed."""
-        description = f"ID {download_id}: [red]FAILED: {_escape(reason[:30])}"
+        self._end(download_id, f"ID {download_id}: [red]FAILED: {_escape(reason[:30])}")
+        self.error_downloads.add(download_id)
+
+    def _finish_cancelled(self, download_id: int) -> None:
+        """End a watched download's bar as cancelled, in the grey the app's
+        dashboard gives a cancelled download: a cancel, from this terminal or
+        another, is not a failure."""
+        self._end(download_id, f"ID {download_id}: [grey70]CANCELLED")
+        self.cancelled_downloads.add(download_id)
+
+    def _end(self, download_id: int, description: str) -> None:
+        """Give a watched download's bar its last description."""
         task_id = self.download_tasks.get(download_id)
         if task_id is None:
             self.download_tasks[download_id] = self.progress.add_task(
@@ -424,7 +435,6 @@ class WatchProgressHandler:
             )
         else:
             self.progress.update(task_id, description=description)
-        self.error_downloads.add(download_id)
 
 
 @app.command(name="download")
@@ -437,7 +447,10 @@ def download(
         None,
         "--output",
         "-o",
-        help="Destination file path for a single download.",
+        help=(
+            "Destination file path for a single download, or an existing "
+            "folder to save it in under the URL's file name."
+        ),
     ),
     input_file: Path | None = typer.Option(
         None,
@@ -511,8 +524,11 @@ def download(
         console.print("[red]Error:[/] Service is not running. Start the background service first.")
         raise typer.Exit(code=1)
 
+    # No highlighter: Rich's default one reads 'download(s)' as a call and
+    # shows 'download' in bold magenta and its brackets in bold.
     console.print(
-        f"Submitting [cyan]{len(urls)}[/] download(s) to background service."
+        f"Submitting [cyan]{len(urls)}[/] download(s) to background service.",
+        highlight=False,
     )
     console.print()
 
@@ -521,11 +537,13 @@ def download(
     failed = 0
 
     for url in urls:
-        # --output names a single URL's file; otherwise each gets its URL's
-        # name. Either is in this folder, not the service's: add() sends it
-        # absolute.
-        output_path = output if output is not None else api.default_output_path(url)
-
+        # --output names a single URL's file, or a folder to save it in.
+        # Without it the file is saved under the URL's name in this folder, as
+        # with "-o .": this folder is sent, never the name, which the service
+        # would read as a folder to save in when one of that name was there.
+        # add() sends either absolute, since the service runs in a folder of
+        # its own (#37).
+        output_path = output if output is not None else Path(".")
         try:
             added = client.add(url, output_path)
         except api.ServiceError as exc:
@@ -542,6 +560,11 @@ def download(
             f"ID {added.download_id}: {_escape(url)}  →  "
             f"{_escape(str(added.output_path))}"
         )
+        # Saved under a free name: another download holds the URL's (#41).
+        if added.note:
+            console.print(
+                f"           [yellow]{_escape(added.note)}[/]", highlight=False
+            )
 
     console.print()
 
@@ -551,13 +574,17 @@ def download(
             f"Failed: [red]{failed}[/]"
         )
         console.print()
+        # No highlighter: Rich's default one reads the text from the first '<'
+        # to the last '>' as one XML tag and bolds parts of each '<ID>'.
         console.print(
             "Use [cyan]forgedl list[/] to view download status, or "
-            "[cyan]forgedl info <ID>[/] for details."
+            "[cyan]forgedl info <ID>[/] for details.",
+            highlight=False,
         )
         console.print(
             "Use [cyan]forgedl pause <ID>[/], [cyan]forgedl resume <ID>[/], "
-            "or [cyan]forgedl cancel <ID>[/] to manage downloads."
+            "or [cyan]forgedl cancel <ID>[/] to manage downloads.",
+            highlight=False,
         )
 
     if failed > 0:
@@ -612,13 +639,8 @@ def download(
                         )
                         break
 
-                    # Track newly completed downloads
-                    for dl_id in watch_handler.completed_downloads:
-                        finished_ids.add(dl_id)
-
-                    # Track error downloads
-                    for dl_id in watch_handler.error_downloads:
-                        finished_ids.add(dl_id)
+                    # The downloads that completed, failed or were cancelled.
+                    finished_ids |= watch_handler.finished_downloads
 
                     if not connected and finished_ids != watch_ids:
                         # The service closed the connection: no more events.
@@ -741,21 +763,24 @@ def info(
         console.print("[bold]Total:[/] Unknown")
 
     console.print(f"[bold]Error:[/] {_escape(item.error or 'None')}")
-    console.print(f"[bold]Created:[/] {_when(item.created_at)}")
-    console.print(f"[bold]Updated:[/] {_when(item.updated_at)}")
+    console.print(f"[bold]Created:[/] {format_time(item.created_at)}")
+    console.print(f"[bold]Updated:[/] {format_time(item.updated_at)}")
 
     # Verification info: a verify that failed shows why, never VERIFIED, even
-    # when an earlier one passed.
+    # when an earlier one passed, and the expected SHA-256 the download keeps,
+    # which the next verify compares with.
     if item.verification_error:
         console.print("\n[bold]Verification:[/]")
         console.print("  Status: [red]FAILED[/]")
         console.print(f"  Verification error: {_escape(str(item.verification_error))}")
+        if item.expected_sha256:
+            console.print(f"  Expected SHA-256: {_escape(item.expected_sha256)}")
         if item.verified_at:
-            console.print(f"  Last passed: {_when(item.verified_at)}")
+            console.print(f"  Last passed: {format_time(item.verified_at)}")
     elif item.verified_at:
         console.print("\n[bold]Verification:[/]")
         console.print("  Status: [green]VERIFIED[/]")
-        console.print(f"  Verified at: {_when(item.verified_at)}")
+        console.print(f"  Verified at: {format_time(item.verified_at)}")
 
         if item.sha256:
             console.print(f"  SHA-256: {_escape(item.sha256)}")
@@ -1033,13 +1058,19 @@ def verify(
         False,
         "--all",
         "-a",
-        help="Verify all eligible downloads with existing destination files.",
+        help=(
+            "Verify every completed, verified, failed or cancelled download; "
+            "a failed or cancelled one with no file is skipped."
+        ),
     ),
     expected_sha256: str | None = typer.Option(
         None,
         "--expected-sha256",
         "-e",
-        help="Expected SHA-256 checksum for verification (optional).",
+        help=(
+            "The SHA-256 the file must have, 64 hexadecimal characters; "
+            "the download keeps it for later verifies."
+        ),
     ),
     yes: bool = typer.Option(
         False,
@@ -1055,8 +1086,10 @@ def verify(
     - File size verification
     - SHA-256 hash calculation and comparison
 
-    Use --expected-sha256 to provide an expected checksum for comparison;
-    without one, the file is compared with the SHA-256 of its last passing
+    Use --expected-sha256 to give the SHA-256 the file must have. The download
+    keeps it, even when that verify fails: a later verify without one compares
+    the file with it, until another is given. With none given to this or an
+    earlier verify, the file is compared with the SHA-256 of its last passing
     verify.
 
     Use --all to verify all eligible downloads.
@@ -1066,7 +1099,11 @@ def verify(
     # Handle bulk verify with --all
     if all:
         if not yes:
-            console.print("[yellow]This will verify all eligible downloads with existing destination files.[/]")
+            console.print(
+                "[yellow]This will verify every completed, verified, failed or "
+                "cancelled download; a failed or cancelled one with no file is "
+                "skipped.[/]"
+            )
             console.print("[yellow]Use --yes to skip confirmation.[/]")
         _bulk_verify()
         return
@@ -1115,7 +1152,7 @@ def verify(
             if result.actual_size is not None:
                 console.print(f"  Size: {result.actual_size:,} bytes")
             if result.verified_at:
-                console.print(f"  Verified at: {_when(result.verified_at)}")
+                console.print(f"  Verified at: {format_time(result.verified_at)}")
             if result.existing_download_error:
                 console.print(
                     "  [dim]Original download failure: "
@@ -1259,6 +1296,8 @@ def _bulk_verify() -> None:
                 f"ID {dl_id}: [green]Verified[/] "
                 f"(SHA-256: {_escape(str(sha256))}, Size: {size} bytes)"
             )
+        elif result.status == "skipped":
+            console.print(f"ID {dl_id}: [yellow]Skipped[/] — {_escape(str(result.reason))}")
         elif result.missing_file:
             console.print(f"ID {dl_id}: [red]Missing file[/] — destination does not exist")
         elif result.inaccessible:
@@ -1290,8 +1329,12 @@ def _bulk_verify() -> None:
     console.print(f"  Missing files: {summary.missing_files}")
     console.print(f"  Inaccessible: {summary.inaccessible}")
     console.print(f"  Ineligible: {summary.ineligible}")
+    console.print(f"  Skipped (no file): {summary.skipped}")
     console.print(f"  Errors: {summary.errors}")
-    if any(not result.verified for result in outcome.items):
+    # A skipped download had no file to check, so it is not a failure.
+    if any(
+        not result.verified and result.status != "skipped" for result in outcome.items
+    ):
         raise typer.Exit(code=1)
 
 
@@ -1317,6 +1360,14 @@ def _log_level(value: str | None) -> str | None:
     return value.strip().lower()
 
 
+def _stop_seconds(value: float) -> float:
+    """Check a stop's ``--timeout``: its ``min`` refuses one below 0 and nan;
+    the service refuses inf too, so it is refused here, before any request."""
+    if not math.isfinite(value):
+        raise typer.BadParameter(f"{value} is not a number of seconds.")
+    return value
+
+
 LOG_LEVEL_HELP = (
     "What the service's log file keeps: debug, info (the default), warning "
     f"or error. The log is {logs.SERVICE_LOG_NAME} in the state folder "
@@ -1327,7 +1378,7 @@ LOG_LEVEL_HELP = (
 @service_app.command("start")
 def service_start(
     timeout: float = typer.Option(
-        10.0,
+        api.START_TIMEOUT,
         "--timeout",
         "-t",
         help="Seconds to wait for service startup.",
@@ -1356,16 +1407,22 @@ def service_start(
 @service_app.command("stop")
 def service_stop(
     timeout: float = typer.Option(
-        5.0,
+        api.SHUTDOWN_TIMEOUT,
         "--timeout",
         "-t",
-        help="Seconds to wait for graceful shutdown.",
+        min=0.0,
+        callback=_stop_seconds,
+        help=(
+            "Seconds to wait for graceful shutdown: the service lets running "
+            "downloads finish that long, then pauses the rest."
+        ),
     ),
 ) -> None:
     """Stop the background download service gracefully.
 
-    Waits for active downloads to complete (up to the timeout) before
-    terminating.
+    Waits for active downloads to complete (up to the timeout), then pauses
+    the rest and stops; `forgedl resume ID` continues one once a service runs
+    again.
     """
     # Send shutdown request, then wait for service to actually stop
     try:
@@ -1394,7 +1451,13 @@ def service_restart(
         10.0,
         "--timeout",
         "-t",
-        help="Seconds to wait for each operation.",
+        min=0.0,
+        callback=_stop_seconds,
+        help=(
+            "Seconds the stop lets running downloads finish (as service stop's "
+            "--timeout); the new service's start then waits that long, and at "
+            f"least {api.START_TIMEOUT:g} seconds."
+        ),
     ),
     log_level: str | None = typer.Option(
         None, "--log-level", help=LOG_LEVEL_HELP, callback=_log_level
@@ -1404,6 +1467,8 @@ def service_restart(
 
     Stops the existing service (if running) and starts a new instance.
     Never starts a second instance while the old one is still active.
+    Downloads still running when the stop's wait ends are paused; `forgedl
+    resume ID` continues one on the new service.
     """
     lifecycle = api.get_lifecycle()
 
@@ -1423,10 +1488,13 @@ def service_restart(
             raise typer.Exit(code=1) from e
         console.print("[green]Existing service stopped.[/]")
 
-    # Start new service
+    # Start new service. A short --timeout shortens the stop, not the start: a
+    # start needs its time, and the old service is gone by now.
     console.print("[yellow]Starting new service...[/]")
     try:
-        api.start_service(timeout, lifecycle, log_level=log_level)
+        api.start_service(
+            max(timeout, api.START_TIMEOUT), lifecycle, log_level=log_level
+        )
     except api.ServiceStartFailed as exc:
         console.print(
             "[red]Error:[/] Failed to start service: "

@@ -31,6 +31,10 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
   downloads in one stream.
 - Every request asks for the file's own bytes (`Accept-Encoding: identity`), so a
   server that compresses its answers downloads the right file (#13).
+- A download in one stream (a server without byte ranges, a compressed or a chunked
+  answer) shows its bytes growing in `--watch`, the app and `list` while it runs, and
+  records the file's size as its downloaded bytes and its total once complete; one cut
+  part-way starts over from byte 0, with a validator or without (#40).
 - Pause and resume: a resumed download keeps its completed chunks, and an unfinished
   chunk goes on after the bytes it kept, when the server's file is unchanged (ETag or
   Last-Modified); otherwise it starts over (#43).
@@ -38,9 +42,21 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
   (#43).
 - A destination that holds a file is not overwritten unless the download can resume
   it.
+- No two downloads that may still write a file save to one destination: an `-o` file
+  that a pending, downloading or paused download saves to is refused, naming that
+  download; a URL's file name one holds (without `-o`, an `-o` folder, each URL of
+  `-i`) is saved under the first free numbered name, `setup (1).bin`, and `download`
+  and the app say so; a retry or a resume whose destination another holds is refused
+  (#41).
+- A destination that is a folder that exists gets the file in it, under the URL's
+  file name (#54). Without `-o`, a folder of the URL's file name is refused as in the
+  way, never saved in (#77).
+- The file name taken from a URL is one name in its folder: an encoded slash (`%2F`),
+  `..` or an absolute path in the URL never saves a file outside the folder (#84).
 - A connection error names the host, the port and the cause (#43).
 - Chunk files follow `XDG_DATA_HOME`, beside the database, and a download paused with
-  them in the old home folder moves them on resume (#43).
+  them in the old home folder moves them on resume (#43), then removes the old
+  `chunks` and `forgedl` folders when it leaves them empty (#54).
 
 ### The service
 
@@ -52,8 +68,14 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
   swallowed, and no event is dropped silently (#8).
 - At its start, downloads that were running when it stopped are paused, ready to
   resume.
+- `service stop` and `service restart` succeed while downloads run: the service lets
+  them finish for the command's `--timeout` (5 s for `stop`, 10 s for `restart`),
+  pauses the rest and exits, and the command waits for it; `resume` goes on with a
+  paused one (#39).
 - `pause`, `resume`, `cancel` and `retry` refuse a download in a state that does not
   allow them, and change nothing (#15).
+- `cancel` of a running download leaves it cancelled, with `Cancelled by user`, and
+  `retry` starts it again; `pause` of one leaves it paused, to resume (#38).
 
 ### The event stream
 
@@ -70,6 +92,7 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
   with `--expected-sha256`; `flush` and `flush --all`; `service start`, `stop`,
   `restart` and `status`; `--version` (#18); shell completion.
 - The help prints as written, with no `[]` or `<bool>` (#17).
+- In colour, the hint after `download` shows every `<ID>` in the same cyan (#59).
 - A URL, a file name or an error text prints as written: a `[hd]` in it is kept
   (#17), and a backslash at its end is printed once, not twice (#44).
 - `info` and `verify` show their times as the local date and time (#44).
@@ -80,7 +103,12 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
 - `verify` and `verify --all` fail a file smaller than its download, and one changed
   since its last passing verify; a failure keeps the size and SHA-256 that verify
   recorded, `verify --all` names each failure, and every failed verification exits 1
-  (#36).
+  (#36). `verify --all` skips a failed or cancelled download with no file, such as a
+  404, and it does not make it exit 1 (#59); a folder or an empty file at its
+  destination counts as no file (#77). An empty file passes `verify` and
+  `verify --all` when the download has 0 bytes, as a 200 with `Content-Length: 0`
+  (#77). `verify` and `verify --all` name a destination that is a folder
+  `Destination is not a file`, with no size (#77).
 - The CLI and the app share one client API, and the service imports nothing from the
   CLI (#6).
 
@@ -94,6 +122,12 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
 - A file name or an error text that ends in a backslash prints with one, as in the
   CLI (#58).
 - Its `list` gives a total it does not know as `Unknown` (#58).
+- Its `clear` empties the output area, as Ctrl+L does (#66).
+- Its `exit`, `quit` and `q`, in any case, leave it (#80).
+- Its `help` names every command and key, and `help COMMAND` shows only that
+  command's (#80).
+- Its `verify` of a file that fails says why, and its `info` shows the download's
+  verification, as the CLI's do (#66).
 
 ### The browser extension
 
@@ -154,15 +188,10 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
 
 | Issue | What is broken |
 |-------|----------------|
-| #38 | Cancelling a running download leaves it paused, and `retry` then refuses it. |
-| #39 | `service stop` and `restart` fail while a download runs: the CLI waits 5 s, the service 30 s. |
-| #40 | Downloads from servers without byte ranges show no progress and are recorded as 0 bytes. |
-| #41 | Two downloads to the same destination at once both report completed; one file replaces the other. |
 | #42 | A download in chunks shows no progress and no speed until a chunk ends. |
 | #45 | `pause --all` skips every running download and pauses none. |
 | #48 | The interactive app drops text in square brackets: its `list` shows no status, and a file name or error text loses its `[..]` parts. |
 | #50 | `flush` and the `--all` commands never ask for confirmation; `flush --all` leaves running downloads without their records. |
-| #53 | An `ADD_DOWNLOAD` request with no destination fails at once: the service names the file `.`. The CLI and the app always send one (#37). |
 
 ### Found while these docs were brought up to the code
 
@@ -176,7 +205,6 @@ These have no issue yet:
   given at once.
 - `bandwidth_limit` limits only a download in one stream; a download in chunks is not
   limited. `min_file_size` and `max_redirects` are not used.
-- The app's `help` takes a command name but always shows the whole list.
 - The app's `flush` counts only the completed records, where `forgedl flush` deletes
   the verified, cancelled and failed ones too.
 

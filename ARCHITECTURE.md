@@ -77,7 +77,7 @@ src/forgedl/
 ├── models.py           Download, Chunk, their states, DownloadConfig, DOWNLOAD_COMMANDS (section 4)
 ├── config.py           ConfigManager: reads and writes config.toml (section 10.3)
 ├── logs.py             Where the logs go, at what level (section 11.6)
-├── utils.py            Shared helpers: the data folder, the database path, the next ID, file names, URL files
+├── utils.py            Shared helpers: the data folder, the database path, the next ID, file names and free numbered ones, URL files, times
 ├── settings.py         Friendly names, parsing and formatting of the settings; no command uses it yet
 └── theme.py            Rich colour styles; no command uses it yet
 ```
@@ -145,8 +145,9 @@ with aiohttp. The service makes one for its lifetime.
 `DownloadManager.download(download, config)`:
 
 1. refuses a URL that is not HTTP or HTTPS, and creates the destination's folder;
-2. refuses a destination that holds a non-empty file, unless the download has a
-   validator (ETag or Last-Modified) to resume it with: `FileExistsError`, `File
+2. refuses a destination that is a folder (`IsADirectoryError`, `Destination is a
+   folder, not a file`), and one that holds a non-empty file, unless the download has
+   a validator (ETag or Last-Modified) to resume it with: `FileExistsError`, `File
    already exists and cannot be safely resumed`;
 3. with `max_concurrent_chunks` above 1, downloads in chunks
    (`download_parallel`); else in one stream. The service sets it from
@@ -175,7 +176,13 @@ is paused, so it can go on from them.
 
 The one stream (`_download_with_session`) writes straight to the destination, 64 KiB
 at a time. It checks the length against the expected size at the end, and applies
-`bandwidth_limit` when it is set; a download in chunks is not limited.
+`bandwidth_limit` when it is set; a download in chunks is not limited. Once complete,
+its downloaded bytes are the file's size, and so is its total when the server gave
+none (a compressed or a chunked answer); it writes them to the database, as the
+assembly of chunks does, before the service records the download completed (#40).
+When an attempt fails, the file it left is the download's own: with no validator to
+resume it, the next attempt starts it over, on the chunk path's fallback as on the
+one-stream path.
 
 Every request, the probe and the HEAD included, waits for a place among
 `max_http_requests` (8) requests at once, all downloads together (one
@@ -192,8 +199,9 @@ ranges of the compressed stream instead of the file.
 
 - The one-stream GET takes its expected size, ETag and Last-Modified only from an
   identity answer. A compressed answer (a server or proxy that compresses anyway)
-  leaves the size unknown and keeps no validator, so an interrupted stream starts over
-  rather than resuming.
+  leaves the size unknown while it arrives and keeps no validator, so an interrupted
+  stream starts over rather than resuming; once complete, its total is the size it
+  decompressed to (#40).
 - A weak ETag (`W/...`) is never sent in `If-Range`, since it never matches there;
   Last-Modified stands in when known, else no `If-Range` is sent.
 
@@ -229,7 +237,8 @@ ranges of the compressed stream instead of the file.
 - The failures a download expects are `EXPECTED_FAILURES`: `DownloadError`, aiohttp's
   errors, a timeout, `OSError` and `ValueError`. Any failure ends the download as
   failed, with its text in `error`; it never ends the caller. A cancellation (a pause,
-  a cancel, the service's stop) leaves the download paused.
+  a cancel, the service's stop) leaves its copy of the download paused; the service's
+  task then records the state the command gave it (section 6.3).
 
 ### 5.5 Resuming a download
 
@@ -290,9 +299,13 @@ service does not use it.
    download that was downloading or verifying (and its chunks) as paused, reads
    `config.toml`, and makes its `DownloadManager` (`DownloadService.initialize`);
 6. listens on the socket (`IPCServer`) until SIGTERM, SIGINT or a `SHUTDOWN` request;
-7. stops: waits up to 30 seconds for the running downloads to finish, then cancels the
-   rest, which leaves them paused; closes the event stream; stops listening; and
-   removes the socket and pid files (`DownloadService.shutdown`).
+7. stops: waits for the running downloads to finish, up to the `SHUTDOWN` request's
+   `timeout` (5 seconds when it gives none, and on a signal: `SHUTDOWN_TIMEOUT`), then
+   cancels the rest, which leaves them paused; closes the event stream; stops
+   listening; and removes the socket and pid files (`DownloadService.shutdown`). The
+   first request or signal sets the wait's deadline (`Shutdown`, `StopDeadline`); a
+   later one can bring it closer, never put it off, so a `service stop -t 0` sent
+   while a `service stop -t 30` waits stops the service at once.
 
 A start that fails logs its error and traceback, removes the socket and pid files and
 exits 1 (section 11.5).
@@ -306,8 +319,8 @@ lower-cased, names the `ServiceHandler` method that answers it, which hands it t
 | Method | What it does | Sent by |
 |--------|--------------|---------|
 | `HEALTH` | Running, pid, lock held, how many downloads run | `service status` |
-| `LIST_DOWNLOADS` | Every download record, or those of some states | `list`, `flush --all`, the app's `list` and `flush` |
-| `GET_DOWNLOAD` | One download record | `info`, the app's `info` |
+| `LIST_DOWNLOADS` | Every download record, or those of some states; a running download's with its live numbers | `list`, `flush --all`, the app's `list` and `flush` |
+| `GET_DOWNLOAD` | One download record; a running download's with its live numbers | `info`, the app's `info` |
 | `ADD_DOWNLOAD` | Record a download and start it; an optional `site` (section 8, "The browser extension") | `download`, the app's `download`, the browser extension's helper |
 | `PAUSE_DOWNLOAD`, `RESUME_DOWNLOAD`, `CANCEL_DOWNLOAD`, `RETRY_DOWNLOAD` | The commands of section 4; `RESUME_DOWNLOAD` and `RETRY_DOWNLOAD` take an optional `site` | `pause`, `resume`, `cancel`, `retry`, and the app's; the helper |
 | `VERIFY_DOWNLOAD` | Verify one download's file (section 6.4) | `verify`, the app's `verify` |
@@ -316,36 +329,66 @@ lower-cased, names the `ServiceHandler` method that answers it, which hands it t
 | `DELETE_HISTORY` | Delete records by id; publishes `removed` | `flush` |
 | `GET_PROGRESS` | One download's numbers from its record | nothing |
 | `GET_CONFIG`, `SET_CONFIG` | Read the settings; check and save new ones, and apply `progress_interval_ms` at once. In a running service `SET_CONFIG` fails after saving, before it applies anything (see [DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md)) | nothing |
-| `SHUTDOWN` | Stop the service (section 6.1) | `service stop`, `service restart` |
+| `SHUTDOWN` | Stop the service (section 6.1); `timeout`, seconds (0 or more), bounds its wait for running downloads | `service stop`, `service restart` |
 | `SUBSCRIBE` | Subscribe the connection to the event stream (section 7) | the app, `download --watch` |
 
 A reply carries `result`, or `error` as `{"code": ..., "message": ...}`: 400 for a
 request it refuses (a missing parameter, a state the command does not accept, a bad
 checksum), 404 for an unknown download or method, 409 for a retry whose destination
-cannot be resumed, 500 for the service's own failure. A handler that raises is
+cannot be resumed and for a destination another download holds (section 6.3), 500
+for the service's own failure. A handler that raises is
 answered with a 500 and its error is logged; the service goes on serving.
 
 ### 6.3 The downloads' tasks
 
 `ADD_DOWNLOAD` records the download as pending, gives it the next id (one more than
 the highest), and starts it at once as an asyncio task of the service's loop
-(`download_tasks`); it publishes `added` and replies with the id. Every download it is
-given runs at once: no limit applies to how many (section 14).
+(`download_tasks`); it publishes `added` and replies with the id and the destination
+it recorded (`output_path`). Every download it is given runs at once: no limit applies
+to how many (section 14). A destination that names a folder that exists is recorded
+as the URL's file name in that folder, so `-o ~/Downloads` saves in it (#54), and a
+request with no destination as the URL's file name; it was recorded as `.`, the
+service's folder, and failed at once (#53). That name is never itself read as a
+folder to save in, so its path's parent is always the service's folder (#84).
+
+A download that is pending, downloading, verifying or paused may still write its file,
+so it holds its destination (`database.HOLDING_STATUSES`) and no other download is
+given it (#41). The downloader's own check (section 5.1) runs when a download starts,
+before either of two such downloads has written, and the one that ended last replaced
+the other's file while both were recorded completed. `ADD_DOWNLOAD` compares the
+destination with every held one (`held_destinations`), each as
+`utils.destination_key` gives it (`~` expanded, made absolute against the service's
+folder, links followed), so `same.bin`, `./same.bin` and its absolute path are one. A
+destination the request names as a file is refused (409, `PATH is already the
+destination of download 3 (pending)`). One taken from the URL's file name (no
+destination, or a folder) gets the first numbered name that is neither held nor a
+file (`utils.unique_path`: `setup (1).bin`, `a (1).tar.gz`), and the reply's `note`
+says so, which `download` and the app print. Requests are handled one at a time on
+the service's loop, so nothing takes the destination between the look and the
+record. A download that ended holds nothing: its file, if there, is in the way as
+section 5.1 says.
 
 - `pause` cancels the download's task and records it as paused; `cancel` does the same
   and records it as cancelled, with the error `Cancelled by user`.
 - `resume` and `retry` start a new task for the download; `retry` first sets it back to
   pending, and refuses (409) a destination that holds a non-empty file it cannot
-  resume.
-- A task that ends records the download as completed or failed (with its error), from
-  the downloader's report, then publishes `completed` or `error`.
-- A task that is cancelled records the download as paused and publishes `paused`. It
-  does so after a `cancel` too, which is why a running download that is cancelled ends
-  paused (#38).
+  resume. Both refuse (409) a destination another download holds, and their `--all`
+  forms skip such a download, naming the other (#41).
+- A task that ends records the download as completed (with the bytes and total the
+  downloader wrote, section 5.1) or failed (with its error), from the downloader's
+  report, then publishes `completed` or `error`.
+- A task that is cancelled ends after the command that cancelled it, and records the
+  bytes it holds with the state the command gave the download: cancelled, with its
+  error, after a `cancel`, then publishes `cancelled`; paused after a `pause` or the
+  service's stop, then publishes `paused` (#38).
+- Every task runs one coroutine, `_run_download`, whichever command started it. A task
+  that a newer one has replaced in `download_tasks` (a `retry` given while it was
+  still ending) records nothing when it ends.
 
-The destination is used as the client sent it. The API sends an absolute path (section
-8), so the record holds one; a relative path from another client would be resolved
-against the service's own working folder, the folder it was started from.
+The destination is used as the client sent it. The API sends an absolute path, and the
+CLI and the app send their own folder when no `-o` is given (section 8), so the record
+holds an absolute path (#37); a relative path, or no destination, from another client
+is resolved against the service's own working folder, the folder it was started from.
 
 ### 6.4 Verification
 
@@ -353,14 +396,20 @@ against the service's own working folder, the folder it was started from.
 and an expected SHA-256 that is not 64 hexadecimal characters. Otherwise it checks the
 destination file at once, on the service's loop:
 
-1. the file exists, can be read and is not empty;
+1. the file exists and is a regular file (anything else, as a folder refused as the
+   destination, fails as `Destination is not a file: PATH`, before any read, with no
+   `actual_size` in the answer), can be read and is not empty, unless the size the
+   file must have (step 3's) is 0, as a 200 with `Content-Length: 0` records: that
+   empty file is the download's and goes through the steps below (#77);
 2. its SHA-256 (read 8 KiB at a time);
 3. that its size is the download's `total_bytes`, or when that is unknown the
    `actual_size` its last passing verify recorded: another fails with
    `size_mismatch` in the answer (#35, #36);
 4. when an expected SHA-256 is given (and recorded), that it matches
-   (`checksum_mismatch`); when none is, that it is the `sha256` its last passing
-   verify recorded, if any (`sha256_changed`, with that one as `stored_sha256`) (#36).
+   (`checksum_mismatch`); the record keeps it, even when the check fails, so a later
+   request with none checks against it until another is given (#59); when the
+   record holds none, that it is the `sha256` its last passing verify recorded, if
+   any (`sha256_changed`, with that one as `stored_sha256`) (#36).
 
 Steps 3 and 4 are one function, `_integrity_failure`, that both verify requests use.
 A file that passes makes the download verified, with its size, SHA-256 and time; one
@@ -375,7 +424,12 @@ CLI exits 1 on any failed verification.
 download's file the same way and reports one result for each, its flag and `error`
 saying why one failed, and a summary (`size_mismatches` among its counts). A pass and
 a failed size or SHA-256 check are written as verify writes them; a missing, empty or
-unreadable file is only reported. The CLI exits 1 when any failed.
+unreadable file, and a destination that is not a file, are only reported. A failed or cancelled download with no file of its
+own at its destination (nothing there, as for a 404 or one cancelled before it wrote a
+file; a folder; an empty file, as a server that closes before the first byte leaves,
+when the download's size is not 0) has nothing to check: it is reported `status: skipped` with a `reason`, counted in
+`skipped` and left as it was.
+The CLI exits 1 when any failed; a skipped one is no failure.
 
 `verified_at` stays the time of the last pass after a failure, so the CLI's `list` and
 `info` show a download with a `verification_error` as failed (`✗`, `FAILED`), never
@@ -391,8 +445,8 @@ today: the front ends go through the service):
   (`_with_shared_lock`);
 - the start's recovery and the stop's wait take it exclusive.
 
-Each waits up to 30 seconds. The database runs in WAL mode, so readers do not hold up
-its writer.
+Each waits up to 30 seconds, except the stop's, which counts in the stop's own
+timeout. The database runs in WAL mode, so readers do not hold up its writer.
 
 ## 7. IPC and the event stream
 
@@ -467,7 +521,10 @@ is not a gap.
   fresh snapshot first.
 - **`telemetry.py`** - `TelemetryCollector`, the live numbers of the running
   downloads from the progress callbacks. It feeds the stream: the service builds its
-  `progress` updates from it and lays it over the database's records in a snapshot.
+  `progress` updates from it and lays it over the database's records in a snapshot,
+  and in the `LIST_DOWNLOADS` and `GET_DOWNLOAD` replies (the bytes, the total and
+  the percentage), since a download in one stream writes its record only when it ends
+  (#40).
 - **`coalescer.py`** - `ProgressCoalescer`: a running download reports every 64 KiB a
   chunk writes, far more often than a client can use. The progress callbacks mark
   which downloads and which of their chunks changed; once an interval the coalescer
@@ -546,24 +603,37 @@ imports no Rich, Typer or prompt_toolkit; what to print is the front end's.
 
 `cli.py` parses arguments, calls the API and prints. The helpers the CLI, the app and
 the service share (`get_database_path`, `get_next_download_id`, `filename_from_url`,
-`read_url_file`) are in `utils.py`, so the service imports nothing from `cli.py` and
-loads no Typer. The CLI and the app put a file name, a URL or an error text into Rich
-markup through `markup.escape`, so a `[hd]` in it is kept and a backslash at its end
-prints once (#17, #44, #58).
+`read_url_file`, and `format_time` for the times that `info` and `verify` show) are in
+`utils.py`, so the service imports nothing from `cli.py` and loads no Typer.
+`filename_from_url` gives one name in a folder: it splits the URL's path before it
+percent-decodes the last part, then keeps only what follows a `/` or `\` in it
+(`safe_filename`, which the browser hand-over's `safe_name` uses too), drops control
+characters, turns a leading `~` into `_` and falls back to `download.bin`, so an
+encoded slash (`%2F`) never names a file outside its folder or at an absolute path
+(#84). The CLI and the app put a file name, a URL or an error text into Rich markup
+through `markup.escape`, so a `[hd]` in it is kept and a backslash at its end
+prints once (#17, #44, #58). The hint after `download` prints with Rich's highlighter
+off: it reads the text from the first `<` to the last `>` as one tag, and bolded
+parts of each `<ID>` (#59).
 
 A destination is the client's: `add` expands a leading `~` to the home folder, resolves
 a relative path against the folder the client runs in and sends it absolute, since the
 service runs in a folder of its own (section 6.3). `download` without `--output`, in
-the CLI or the app, sends the URL's file name in that folder (`default_output_path`).
+the CLI or the app, sends that folder, as `-o .` would: the service saves under the
+URL's file name in it, and never reads that name as a folder to save in. The CLI sent
+the name as the destination, so with a folder of that name there the file was saved
+inside it (#77).
 
 ### `download --watch`
 
 `cli.WatchProgressHandler` opens its own connection with the synchronous client,
 subscribes, and draws a Rich progress bar for each download the command added, from
 the snapshot and then each `added`, `progress` and record event. A download's bar ends
-when it completes, fails, is cancelled or is removed; the watch ends when every one
-has, when the service closes the connection, or on Ctrl+C. It subscribes again after a
-gap.
+when it completes, fails, is cancelled or is removed: a failed or removed one as
+`FAILED` and the reason, in red, and a cancelled one as `CANCELLED`, in the grey of a
+cancelled download, since a cancel is no failure. The watch ends when every one has,
+when the service closes the connection, or on Ctrl+C, and exits 0. It subscribes again
+after a gap.
 
 ### The browser extension
 
@@ -600,7 +670,8 @@ extension (browser/extension/)  --native messaging (stdin/stdout)-->  helper
   Each command that needs the service starts it first when it is not running
   (`api.start_service`). `add` picks the path: the folder given, else ForgeDL's
   `output-dir` (`download_dir` in `config.toml`, else the desktop's Downloads
-  folder), the name the browser suggests or the URL's, numbered when taken. A
+  folder), the name the browser suggests or the URL's, numbered when a file or
+  any download's destination has it (`utils.unique_path`). A
   browser download the switch took names its file (`browser_path`); saved in
   that file's folder (as by default, when ForgeDL's folder and the browser's
   are the desktop's Downloads folder), ForgeDL takes that very path while
@@ -669,9 +740,10 @@ loop, prompt_toolkit's, and starts no thread beside it:
   prompt_toolkit `Application`, its keys (Tab, Up, Down, Ctrl+L, Ctrl+C), and its one
   renderer. Each row is a download's id, file name, status, a 20-cell bar, its
   percentage and, while it is downloading, its speed; below the rows, the last 10
-  answers of the commands. The `forgedl` logger's warnings show there too while the
-  app runs. Each answer's markup is parsed when it comes, with its style as the base
-  of its text, so no closing tag follows its last value (#58).
+  answers of the commands, which `clear` and Ctrl+L empty (#66). The `forgedl`
+  logger's warnings show there too while the app runs. Each answer's markup is parsed
+  when it comes, with its style as the base of its text, so no closing tag follows its
+  last value (#58).
 - The service is started, when it is not running, before the loop starts (starting it
   waits for its socket). Then the producer connects (waiting up to 2 s for the
   snapshot) and the prompt_toolkit app runs. On exit, also while it reconnects or a
@@ -744,6 +816,9 @@ CREATE TABLE chunks (
 - At the service's start, every download that was downloading or verifying, and each
   of its chunks that was, is marked paused (`recover_interrupted_downloads`). Nothing
   resumes it until a `resume`.
+- `held_destinations` gives the id, destination and status of every download that
+  may still write its file (`HOLDING_STATUSES`), for the service's check that no two
+  save to one (section 6.3, #41).
 - `find_resumable_download` and `compact` exist, but nothing calls them yet.
 - A row with more `downloaded_bytes` than its `total_bytes` breaks the model's rule,
   and loading it as it is would fail every read that meets it. It is read with
@@ -763,7 +838,9 @@ Chunk files were kept in `~/.local/share/forgedl/chunks` whatever `XDG_DATA_HOME
 A download paused then and resumed now first moves the files its saved chunks name
 there into its current chunk folder, keeping their bytes, and removes that old folder
 (`DownloadManager._adopt_home_chunk_files`); the cleanup after assembly removes only
-the current one.
+the current one. It then removes `~/.local/share/forgedl/chunks`, and the `forgedl`
+folder above it, when each is left empty; one that still holds something (another
+paused download's chunks, a database) is kept, and nothing above it is touched (#54).
 
 ### 10.3 The configuration (`config.py`)
 
@@ -809,10 +886,13 @@ These are apart:
 
 - Leaving the app (`exit`, `quit`, `q`, Ctrl+C) closes its connection and nothing
   more. The service and its downloads go on.
-- `forgedl service stop` sends `SHUTDOWN` and waits for the socket to close: its
-  `--timeout` (5 s) for the reply, and that long and 2 seconds more for the service to
-  go. The service waits up to 30 s for running downloads to finish (section 6.1), so a
-  stop while a download runs gives up before the service has gone (#39).
+- `forgedl service stop` sends `SHUTDOWN` with its `--timeout` (5 s), the service's
+  wait for running downloads (section 6.1), and waits for the socket to close: that
+  long and 2 seconds more (`STOP_GRACE`), so it never gives up while the service still
+  waits. `service restart` does the same with its own `--timeout` (10 s) and 3 seconds
+  more (`RESTART_STOP_GRACE`) before it starts a new service, whose start waits that
+  long too, and at least `START_TIMEOUT` (10 s, `service start`'s). A download the stop
+  paused stays paused until `forgedl resume` (#39).
 
 Only the service removes its runtime files. The pid file is for information only;
 nothing is killed by its pid.

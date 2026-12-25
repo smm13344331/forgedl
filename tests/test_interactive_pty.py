@@ -469,19 +469,20 @@ class TestInteractivePTY:
             session.send_ctrl_c()
             session.close()
 
-    def test_exit_command_terminates(self, started_service, runtime_env):
-        """'exit' causes the dashboard to terminate cleanly."""
+    @pytest.mark.parametrize("typed", ["exit", "q", "Quit"])
+    def test_exit_command_terminates(self, started_service, runtime_env, typed):
+        """'exit', 'quit' and 'q', in any case, end the dashboard cleanly (#80)."""
         session = self._start_session(runtime_env)
         try:
             session.wait_for("Forge-DL - CLI Dashboard", timeout=8.0)
-            session.send_line("exit")
+            session.send_line(typed)
             # Shutting down cancels the app's tasks and closes its connection; a
             # fixed one-second sleep made the test flaky when it also stopped a
             # producer thread. Wait for the process instead, with a bound.
             try:
                 session.proc.wait(timeout=5.0)
             except subprocess.TimeoutExpired:
-                pytest.fail("the dashboard did not exit within 5 s of 'exit'")
+                pytest.fail(f"the dashboard did not exit within 5 s of {typed!r}")
         finally:
             session.close()
 
@@ -592,13 +593,16 @@ class TestInteractivePTY:
             session.close()
 
     def test_clear_command(self, started_service, runtime_env):
-        """'clear' clears command output."""
+        """'clear' empties the output area; it added 'Output cleared.' under
+        the answers it left (#66)."""
         session = self._start_session(runtime_env)
         try:
             session.wait_for("Forge-DL - CLI Dashboard", timeout=8.0)
+            session.send_line("list")
+            session.wait_for_drawn("No downloads found.", timeout=8.0)
             session.send_line("clear")
-            # Should not error; just returns.
-            time.sleep(0.5)
+            drawn = session._read(timeout=1.0)
+            assert not _drawn_contains(drawn, "Output cleared.")
         finally:
             session.send_ctrl_c()
             session.close()

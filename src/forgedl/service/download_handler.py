@@ -18,8 +18,9 @@ import asyncio
 import hashlib
 import logging
 import os
+import stat
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import TypeVar
 
@@ -35,7 +36,13 @@ from ..models import (
 )
 from ..progress import ChunkProgress, DownloadProgress, ProgressCallbacks
 from ..site_request import SiteRequest
-from ..utils import filename_from_url, get_database_path, get_next_download_id
+from ..utils import (
+    destination_key,
+    filename_from_url,
+    get_database_path,
+    get_next_download_id,
+    unique_path,
+)
 from .coalescer import ProgressCoalescer
 from .events import (
     ChunkState,
@@ -46,7 +53,7 @@ from .events import (
     Removed,
     Snapshot,
 )
-from .lifecycle import ServiceLifecycle
+from .lifecycle import SHUTDOWN_TIMEOUT, ServiceLifecycle
 from .stream import EventStream
 from .telemetry import ChunkTelemetry, TelemetryCollector
 
@@ -60,6 +67,48 @@ _STATUS_EVENTS = {
     DownloadStatus.COMPLETED: EventType.COMPLETED,
     DownloadStatus.FAILED: EventType.ERROR,
 }
+
+
+class StopDeadline:
+    """When a stop ends its wait for the running downloads and pauses the rest.
+
+    A later stop can bring it closer, never put it off (:meth:`advance`): a
+    ``service stop -t 0`` sent while an earlier ``-t 30`` waits stops the
+    service now. So no client's own wait, its timeout and a grace, ends before
+    the service's.
+    """
+
+    def __init__(self, timeout: float) -> None:
+        self.at = time.monotonic() + timeout
+        self._moved = asyncio.Event()
+
+    def advance(self, timeout: float) -> None:
+        """Bring the deadline to ``timeout`` seconds from now, if that is sooner."""
+        at = time.monotonic() + timeout
+        if at < self.at:
+            self.at = at
+            self._moved.set()
+
+    def remaining(self) -> float:
+        """Seconds until the deadline; 0 once it has passed."""
+        return max(0.0, self.at - time.monotonic())
+
+    async def wait_for(self, awaitable: Awaitable) -> bool:
+        """Wait for ``awaitable`` until the deadline, as it is when it comes;
+        whether it finished. One that did not is left running."""
+        future = asyncio.ensure_future(awaitable)
+        while not future.done() and self.remaining() > 0:
+            self._moved.clear()
+            moved = asyncio.ensure_future(self._moved.wait())
+            try:
+                await asyncio.wait(
+                    {future, moved},
+                    timeout=self.remaining(),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                moved.cancel()
+        return future.done()
 
 
 class DownloadService:
@@ -211,27 +260,45 @@ class DownloadService:
         downloads = self.database.list_downloads()
         return Snapshot(tuple(self._download_state(d) for d in downloads))
 
+    def _running(self, download: Download) -> bool:
+        """Whether the download runs in a task of the service now."""
+        return download.id in self.download_tasks and download.status in (
+            DownloadStatus.PENDING,
+            DownloadStatus.DOWNLOADING,
+        )
+
+    def _live_numbers(
+        self, download: Download, downloaded_bytes: int
+    ) -> tuple[int, int | None, float, float]:
+        """A download's downloaded bytes, total, percentage and speed: its
+        record's (``downloaded_bytes`` and its total), or a running download's
+        live ones from its telemetry. The record of a download sent in one
+        stream holds its bytes only once it ends."""
+        total_bytes = download.total_bytes
+        progress = download.progress
+        speed = 0.0
+        live = (
+            self._telemetry_collector.get(download.id)
+            if self._running(download)
+            else None
+        )
+        if live is not None:
+            downloaded_bytes = live.downloaded_bytes
+            if live.total_bytes is not None:
+                total_bytes = live.total_bytes
+            progress = live.progress
+            speed = live.speed_bytes_per_sec
+        return downloaded_bytes, total_bytes, progress, speed
+
     def _download_state(self, download: Download) -> DownloadState:
         """A download's record for the stream: the database's, with the live
         numbers of a running download laid over it."""
         status = download.status.value
-        downloaded_bytes = download.total_downloaded_bytes
-        total_bytes = download.total_bytes
-        progress = download.progress
-        speed = 0.0
-        live_chunks = {}
-        running = download.id in self.download_tasks and download.status in (
-            DownloadStatus.PENDING,
-            DownloadStatus.DOWNLOADING,
+        downloaded_bytes, total_bytes, progress, speed = self._live_numbers(
+            download, download.total_downloaded_bytes
         )
-        if running:
-            live = self._telemetry_collector.get(download.id)
-            if live is not None:
-                downloaded_bytes = live.downloaded_bytes
-                if live.total_bytes is not None:
-                    total_bytes = live.total_bytes
-                progress = live.progress
-                speed = live.speed_bytes_per_sec
+        live_chunks = {}
+        if self._running(download):
             live_chunks = self._telemetry_collector.chunks(download.id)
 
         chunks = []
@@ -466,7 +533,12 @@ class DownloadService:
         return self._with_shared_lock(do_list)
 
     def _download_to_dict(self, download: Download) -> dict:
-        """Convert a Download to dictionary for IPC response."""
+        """Convert a Download to dictionary for IPC response: a running
+        download's with its live bytes, total and percentage, as the stream
+        shows them."""
+        downloaded_bytes, total_bytes, progress, _ = self._live_numbers(
+            download, download.downloaded_bytes
+        )
         chunks_data = []
         for chunk in download.chunks:
             chunks_data.append({
@@ -485,10 +557,10 @@ class DownloadService:
             "url": download.url,
             "output_path": str(download.output_path),
             "status": download.status.value,
-            "downloaded_bytes": download.downloaded_bytes,
-            "total_bytes": download.total_bytes,
+            "downloaded_bytes": downloaded_bytes,
+            "total_bytes": total_bytes,
             "error": download.error,
-            "progress": download.progress,
+            "progress": progress,
             "created_at": download.created_at,
             "updated_at": download.updated_at,
             # Chunks information for detailed progress tracking
@@ -527,6 +599,67 @@ class DownloadService:
         except ValueError as e:
             return None, {"error": {"code": 400, "message": str(e)}}
 
+    # -- a download's task -------------------------------------------------------
+    def _start_task(self, download: Download, config: DownloadConfig) -> asyncio.Task:
+        """Run ``download`` in a task of its own, held in :attr:`download_tasks`
+        until it ends."""
+        task = asyncio.create_task(self._run_download(download, config))
+        self.download_tasks[download.id] = task
+        return task
+
+    def _holds_current_task(self, download_id: int) -> bool:
+        """Whether the running task is the one :attr:`download_tasks` holds for
+        the download. A task another has replaced (a retry started while it
+        ended) records nothing more."""
+        return self.download_tasks.get(download_id) is asyncio.current_task()
+
+    async def _run_download(self, download: Download, config: DownloadConfig) -> None:
+        """Download ``download`` in its task, and record how the task ended:
+        stopped (:meth:`_record_stopped`) or failed."""
+        try:
+            await self.download_manager.download(
+                download, config, self._sites.get(download.id)
+            )
+        except asyncio.CancelledError:
+            if self.database and self._holds_current_task(download.id):
+                self._record_stopped(download)
+        except Exception as e:
+            logger.warning(
+                "Download %s failed: %s",
+                download.id,
+                e,
+                exc_info=unexpected_failure(e),
+            )
+            if self.database and self._holds_current_task(download.id):
+                download.status = DownloadStatus.FAILED
+                download.error = str(e)
+                self.database.update_download(download)
+                self._publish_download(EventType.ERROR, download.id)
+        finally:
+            if self._holds_current_task(download.id):
+                del self.download_tasks[download.id]
+
+    def _record_stopped(self, download: Download) -> None:
+        """Record a download whose task was stopped, with the bytes it holds.
+
+        ``cancel`` writes the record cancelled, with its error, before the
+        task ends, and the download stays so. Any other stop (``pause``, the
+        service shutting down) leaves it paused, to resume. A download deleted
+        meanwhile has nothing to record.
+        """
+        recorded = self.database.get_download(download.id)
+        if recorded is None:
+            return
+        if recorded.status == DownloadStatus.CANCELLED:
+            download.status = DownloadStatus.CANCELLED
+            download.error = recorded.error
+            event = EventType.CANCELLED
+        else:
+            download.status = DownloadStatus.PAUSED
+            event = EventType.PAUSED
+        self.database.update_download(download)
+        self._publish_download(event, download.id)
+
     def add_download(self, params: dict) -> dict:
         """Handle ADD_DOWNLOAD request.
 
@@ -536,6 +669,18 @@ class DownloadService:
         ``site``, when given, is what a browser handed over with the download
         (:class:`~forgedl.site_request.SiteRequest`): its requests send it,
         and the service keeps it in memory only.
+
+        An ``output_path`` that names an existing folder is where the file
+        goes, under the URL's file name (``-o ~/Downloads``); the reply's
+        ``output_path`` is the file the download saves to.
+
+        No two downloads that may still write a file save to one destination
+        (#41): the one that ended last replaced the other's file, and both
+        were recorded completed. A file named that another download holds
+        (:data:`~forgedl.database.HOLDING_STATUSES`) is refused (409, naming
+        that download). A URL's file name another holds is saved under the
+        first free numbered name (``setup (1).bin``), and the reply's
+        ``note`` says so.
         """
         url = params.get("url")
         if not url:
@@ -545,12 +690,36 @@ class DownloadService:
         if refused is not None:
             return refused
 
-        output_path = Path(params.get("output_path", ""))
-        if not output_path:
+        named = False
+        given = params.get("output_path")
+        if given:
+            output_path = Path(given)
+            folder = output_path.expanduser()
+            if folder.is_dir():
+                output_path = folder / filename_from_url(url)
+            else:
+                named = True
+        else:
+            # The URL's name in the service's folder, even where a folder of
+            # that name is there: it is never read as a folder to save in.
             output_path = Path(filename_from_url(url))
 
         if not self.database:
             return {"error": {"code": 500, "message": "Database not initialized"}}
+
+        # Requests are handled one at a time on the service's loop, so no
+        # other download can take the destination between this look and the
+        # record below.
+        held = self._held_destinations()
+        holder = held.get(destination_key(output_path))
+        note = None
+        if holder is not None:
+            clash = _held_by(output_path, holder)
+            if named:
+                return {"error": {"code": 409, "message": clash}}
+            free = unique_path(output_path, held)
+            note = f"{clash}: saved as {free.name}"
+            output_path = free
 
         next_id = get_next_download_id(self.database)
 
@@ -565,42 +734,41 @@ class DownloadService:
         if site is not None:
             self._sites[download.id] = site
 
-        config = self.config or DownloadConfig()
-
-        async def run_download():
-            try:
-                await self.download_manager.download(
-                    download, config, self._sites.get(download.id)
-                )
-            except asyncio.CancelledError:
-                if self.database and download.id in self.download_tasks:
-                    download.status = DownloadStatus.PAUSED
-                    self.database.update_download(download)
-                    self._publish_download(EventType.PAUSED, download.id)
-            except Exception as e:
-                logger.warning(
-                    "Download %s failed: %s",
-                    download.id,
-                    e,
-                    exc_info=unexpected_failure(e),
-                )
-                if self.database and download.id in self.download_tasks:
-                    download.status = DownloadStatus.FAILED
-                    download.error = str(e)
-                    self.database.update_download(download)
-                    self._publish_download(EventType.ERROR, download.id)
-            finally:
-                if download.id in self.download_tasks:
-                    del self.download_tasks[download.id]
-
-        task = asyncio.create_task(run_download())
-        self.download_tasks[download.id] = task
+        self._start_task(download, self.config or DownloadConfig())
         self._publish_download(EventType.ADDED, download.id)
 
-        return {
+        reply = {
             "download_id": download.id,
             "status": download.status.value,
+            "output_path": str(download.output_path),
         }
+        if note is not None:
+            reply["note"] = note
+        return reply
+
+    def _held_destinations(
+        self, excluding: int | None = None
+    ) -> dict[Path, tuple[int, DownloadStatus]]:
+        """Each destination a download holds, as
+        :func:`~forgedl.utils.destination_key` gives it, with that download's
+        id and status: the lowest id's where two hold one. ``excluding`` is a
+        download whose own hold does not count."""
+        held: dict[Path, tuple[int, DownloadStatus]] = {}
+        for download_id, path, status in self.database.held_destinations():
+            if download_id != excluding:
+                held.setdefault(destination_key(path), (download_id, status))
+        return held
+
+    def _clash(self, download: Download) -> str | None:
+        """Another download's hold on ``download``'s destination, in words;
+        None when none holds it. A retry or a resume would have both write
+        one file (#41)."""
+        if not download.output_path:
+            return None
+        holder = self._held_destinations(excluding=download.id).get(
+            destination_key(download.output_path)
+        )
+        return None if holder is None else _held_by(download.output_path, holder)
 
     def _commanded(
         self, command: DownloadCommand, params: dict
@@ -663,39 +831,13 @@ class DownloadService:
         download, refused = self._commanded(DownloadCommand.RESUME, params)
         if refused is not None:
             return refused
+        clash = self._clash(download)
+        if clash is not None:
+            return {"error": {"code": 409, "message": f"Cannot resume: {clash}"}}
         if site is not None:
             self._sites[download.id] = site
 
-        config = self.config or DownloadConfig()
-
-        async def run_download():
-            try:
-                await self.download_manager.download(
-                    download, config, self._sites.get(download.id)
-                )
-            except asyncio.CancelledError:
-                if self.database:
-                    download.status = DownloadStatus.PAUSED
-                    self.database.update_download(download)
-                    self._publish_download(EventType.PAUSED, download.id)
-            except Exception as e:
-                logger.warning(
-                    "Download %s failed: %s",
-                    download.id,
-                    e,
-                    exc_info=unexpected_failure(e),
-                )
-                if self.database:
-                    download.status = DownloadStatus.FAILED
-                    download.error = str(e)
-                    self.database.update_download(download)
-                    self._publish_download(EventType.ERROR, download.id)
-            finally:
-                if download.id in self.download_tasks:
-                    del self.download_tasks[download.id]
-
-        task = asyncio.create_task(run_download())
-        self.download_tasks[download.id] = task
+        self._start_task(download, self.config or DownloadConfig())
 
         download.status = DOWNLOAD_COMMANDS[DownloadCommand.RESUME].target
         self.database.update_download(download)
@@ -733,6 +875,9 @@ class DownloadService:
         download, refused = self._commanded(DownloadCommand.RETRY, params)
         if refused is not None:
             return refused
+        clash = self._clash(download)
+        if clash is not None:
+            return {"error": {"code": 409, "message": f"Cannot retry: {clash}"}}
 
         # Check if destination file exists and cannot be safely resumed
         # A download cannot be retried if:
@@ -756,36 +901,7 @@ class DownloadService:
         if site is not None:
             self._sites[download.id] = site
 
-        config = self.config or DownloadConfig()
-
-        async def run_download():
-            try:
-                await self.download_manager.download(
-                    download, config, self._sites.get(download.id)
-                )
-            except asyncio.CancelledError:
-                if self.database:
-                    download.status = DownloadStatus.PAUSED
-                    self.database.update_download(download)
-                    self._publish_download(EventType.PAUSED, download.id)
-            except Exception as e:
-                logger.warning(
-                    "Download %s failed: %s",
-                    download.id,
-                    e,
-                    exc_info=unexpected_failure(e),
-                )
-                if self.database:
-                    download.status = DownloadStatus.FAILED
-                    download.error = str(e)
-                    self.database.update_download(download)
-                    self._publish_download(EventType.ERROR, download.id)
-            finally:
-                if download.id in self.download_tasks:
-                    del self.download_tasks[download.id]
-
-        task = asyncio.create_task(run_download())
-        self.download_tasks[download.id] = task
+        self._start_task(download, self.config or DownloadConfig())
         self._telemetry_collector.remove_download(download.id)
         self._publish_download(EventType.RESUMED, download.id)
 
@@ -900,10 +1016,21 @@ class DownloadService:
         self._publish_removed(existing)
         return {"deleted": deleted}
 
-    async def shutdown(self, timeout: float = 30.0) -> dict:
-        """Handle graceful shutdown."""
+    async def shutdown(
+        self,
+        timeout: float = SHUTDOWN_TIMEOUT,
+        deadline: StopDeadline | None = None,
+    ) -> dict:
+        """Handle graceful shutdown: wait up to ``timeout`` seconds, or until
+        ``deadline``, which a later stop can bring closer, for the running
+        downloads to finish; then stop the rest, which leaves them paused
+        (:meth:`_record_stopped`)."""
+        if deadline is None:
+            deadline = StopDeadline(timeout)
         logger.info(
-            "Shutdown initiated, %d active downloads", len(self.download_tasks)
+            "Shutdown initiated, %d active downloads; waiting up to %g s for them",
+            len(self.download_tasks),
+            deadline.remaining(),
         )
 
         self.running = False
@@ -915,18 +1042,21 @@ class DownloadService:
         # operations (CLI flush, startup recovery) using the database's
         # exclusive lock.
         if self.download_tasks:
+            # The lock's wait counts in the deadline: the clients wait for the
+            # service to go only that long, and a little more.
             acquire_ok = True
             if self.database is not None and self.lifecycle is not None:
-                acquire_ok = self.lifecycle.acquire_database_exclusive_lock()
+                acquire_ok = self.lifecycle.acquire_database_exclusive_lock(
+                    timeout=deadline.remaining()
+                )
 
             try:
-                try:
-                    await asyncio.wait_for(
-                        asyncio.gather(*list(self.download_tasks.values()),
-                                       return_exceptions=True),
-                        timeout=timeout
+                finished = await deadline.wait_for(
+                    asyncio.gather(
+                        *list(self.download_tasks.values()), return_exceptions=True
                     )
-                except asyncio.TimeoutError:
+                )
+                if not finished:
                     logger.warning(
                         "Timeout waiting for downloads, cancelling remaining"
                     )
@@ -984,8 +1114,9 @@ class DownloadService:
         expected = params.get("expected_sha256")
 
         # Reject malformed expected checksums early - a SHA-256 must be exactly
-        # 64 lowercase hex characters. Anything else is a caller error and must
-        # not overwrite the download's stored failure reason.
+        # 64 hexadecimal characters, in either case; it is kept in lower case.
+        # Anything else is a caller error and must not overwrite the download's
+        # stored failure reason.
         if expected is not None:
             expected_stripped = expected.strip().lower()
             if (
@@ -995,7 +1126,10 @@ class DownloadService:
                 return {
                     "error": {
                         "code": 400,
-                        "message": "Invalid expected_sha256: must be 64 lowercase hex characters",
+                        "message": (
+                            "Invalid expected SHA-256: must be 64 hexadecimal "
+                            "characters"
+                        ),
                     }
                 }
             download.expected_sha256 = expected_stripped
@@ -1048,7 +1182,24 @@ class DownloadService:
                 "download_id": download_id,
             }
 
-        if size == 0:
+        # A folder (one refused as the destination) or anything else that is
+        # not a file has no file to check: reading it failed with 'Is a
+        # directory' and gave the folder's own size as the file's (#77).
+        if not stat.S_ISREG(stat_result.st_mode):
+            download.verification_error = f"Destination is not a file: {destination}"
+            download.status = DownloadStatus.FAILED
+            self._persist_verification(download)
+            return {
+                "verified": False,
+                "verification_error": download.verification_error,
+                "existing_download_error": original_error,
+                "download_id": download_id,
+            }
+
+        # An empty file is the download's own when its record says the file
+        # has 0 bytes (a 200 with Content-Length 0), and is checked as any
+        # other; else it is what a server that closed at once leaves (#77).
+        if size == 0 and _expected_size(download) != 0:
             download.verification_error = "Destination file is empty"
             download.status = DownloadStatus.FAILED
             self._persist_verification(download)
@@ -1215,42 +1366,25 @@ class DownloadService:
                 skipped += 1
                 continue
 
+            # Another download, one retried just before it among them, holds
+            # its destination.
+            clash = self._clash(download)
+            if clash is not None:
+                results.append({
+                    "download_id": download.id,
+                    "status": "skipped",
+                    "reason": clash,
+                })
+                skipped += 1
+                continue
+
             # Reset status and schedule download
             try:
                 download.status = DOWNLOAD_COMMANDS[DownloadCommand.RETRY].target
                 download.error = None
                 self.database.update_download(download)
 
-                config = self.config or DownloadConfig()
-
-                async def run_retry(download=download, config=config):
-                    try:
-                        await self.download_manager.download(
-                            download, config, self._sites.get(download.id)
-                        )
-                    except asyncio.CancelledError:
-                        if self.database:
-                            download.status = DownloadStatus.PAUSED
-                            self.database.update_download(download)
-                            self._publish_download(EventType.PAUSED, download.id)
-                    except Exception as e:
-                        logger.warning(
-                            "Download %s failed: %s",
-                            download.id,
-                            e,
-                            exc_info=unexpected_failure(e),
-                        )
-                        if self.database:
-                            download.status = DownloadStatus.FAILED
-                            download.error = str(e)
-                            self.database.update_download(download)
-                            self._publish_download(EventType.ERROR, download.id)
-                    finally:
-                        if download.id in self.download_tasks:
-                            del self.download_tasks[download.id]
-
-                task = asyncio.create_task(run_retry())
-                self.download_tasks[download.id] = task
+                self._start_task(download, self.config or DownloadConfig())
                 self._telemetry_collector.remove_download(download.id)
                 self._publish_download(EventType.RESUMED, download.id)
 
@@ -1310,6 +1444,17 @@ class DownloadService:
                 skipped += 1
                 continue
 
+            # Another download holds its destination.
+            clash = self._clash(download)
+            if clash is not None:
+                results.append({
+                    "download_id": download.id,
+                    "status": "skipped",
+                    "reason": clash,
+                })
+                skipped += 1
+                continue
+
             # Check if destination file exists for resumability
             if download.output_path and download.output_path.exists():
                 try:
@@ -1328,36 +1473,7 @@ class DownloadService:
 
             # Try to schedule resume
             try:
-                config = self.config or DownloadConfig()
-
-                async def run_resume(download=download, config=config):
-                    try:
-                        await self.download_manager.download(
-                            download, config, self._sites.get(download.id)
-                        )
-                    except asyncio.CancelledError:
-                        if self.database:
-                            download.status = DownloadStatus.PAUSED
-                            self.database.update_download(download)
-                            self._publish_download(EventType.PAUSED, download.id)
-                    except Exception as e:
-                        logger.warning(
-                            "Download %s failed: %s",
-                            download.id,
-                            e,
-                            exc_info=unexpected_failure(e),
-                        )
-                        if self.database:
-                            download.status = DownloadStatus.FAILED
-                            download.error = str(e)
-                            self.database.update_download(download)
-                            self._publish_download(EventType.ERROR, download.id)
-                    finally:
-                        if download.id in self.download_tasks:
-                            del self.download_tasks[download.id]
-
-                task = asyncio.create_task(run_resume())
-                self.download_tasks[download.id] = task
+                self._start_task(download, self.config or DownloadConfig())
 
                 download.status = DOWNLOAD_COMMANDS[DownloadCommand.RESUME].target
                 self.database.update_download(download)
@@ -1392,8 +1508,11 @@ class DownloadService:
     def bulk_verify_downloads(self, params: dict) -> dict:
         """Handle BULK_VERIFY_DOWNLOADS request.
 
-        Verify all eligible downloads that have existing destination files
-        and are not actively downloading.
+        Verify the file of every completed, verified, failed or cancelled
+        download. A failed or cancelled one with no file of its own at its
+        destination (a 404, one cancelled before it wrote a file, a folder, an
+        empty file) has nothing to check: it is skipped, not failed, and left
+        as it was.
         """
         if not self.database:
             return {"error": {"code": 500, "message": "Database not initialized"}}
@@ -1405,6 +1524,7 @@ class DownloadService:
         missing_files = 0
         inaccessible = 0
         ineligible = 0
+        skipped = 0
         errors = 0
 
         # Get all downloads that are completed, verified, failed, or cancelled
@@ -1430,6 +1550,17 @@ class DownloadService:
             # Skip if download is in an excluded state
             if download.status in excluded_statuses:
                 ineligible += 1
+                continue
+
+            reason = _no_file_reason(download)
+            if reason is not None:
+                skipped += 1
+                results.append({
+                    "download_id": download.id,
+                    "verified": False,
+                    "status": "skipped",
+                    "reason": reason,
+                })
                 continue
 
             result = self._verify_single_download(download)
@@ -1459,6 +1590,7 @@ class DownloadService:
                 "missing_files": missing_files,
                 "inaccessible": inaccessible,
                 "ineligible": ineligible,
+                "skipped": skipped,
                 "errors": errors,
             }
         }
@@ -1565,8 +1697,14 @@ class DownloadService:
                 "error": str(e),
             }
 
-        # Check if file is empty
-        if size == 0:
+        # Something that is not a file, and an empty file unless the download's
+        # file has 0 bytes, fail as verify fails them.
+        if not stat.S_ISREG(stat_result.st_mode):
+            return {
+                "verified": False,
+                "error": f"Destination is not a file: {destination}",
+            }
+        if size == 0 and _expected_size(download) != 0:
             return {
                 "verified": False,
                 "error": "Destination file is empty",
@@ -1616,6 +1754,47 @@ class DownloadService:
         }
 
 
+def _held_by(path: Path, holder: tuple[int, DownloadStatus]) -> str:
+    """Words for ``path`` held by another download, ``holder`` its id and
+    status: ``same.bin is already the destination of download 3
+    (downloading)``."""
+    download_id, status = holder
+    return (
+        f"{path} is already the destination of download {download_id} "
+        f"({status.value})"
+    )
+
+
+def _no_file_reason(download: Download) -> str | None:
+    """Why verify --all skips this download, or None when it checks its file.
+
+    A failed or cancelled download with no file of its own at its destination
+    has nothing to check: nothing there (a 404, one cancelled before it wrote a
+    file), something that is not a file (a folder refused as the destination),
+    or an empty file (a server that closed before the first byte) when the
+    download's file has more than 0 bytes or an unknown size. A completed or
+    verified one whose file is gone is checked, and is a missing file.
+    """
+    if download.status not in (DownloadStatus.FAILED, DownloadStatus.CANCELLED):
+        return None
+    path = Path(download.output_path)
+    try:
+        if path.is_file():
+            if path.stat().st_size > 0 or _expected_size(download) == 0:
+                return None
+            why = "its file is empty"
+        elif path.exists():
+            why = "its destination is not a file"
+        else:
+            why = "has no file"
+    except OSError:
+        # One that cannot be looked at is checked, and reported inaccessible.
+        return None
+    if download.status == DownloadStatus.FAILED:
+        return f"the download failed and {why}"
+    return f"the download was cancelled and {why}"
+
+
 def _verification_values(download: Download) -> tuple:
     """The values a verification writes into a download's record."""
     return (
@@ -1629,6 +1808,14 @@ def _verification_values(download: Download) -> tuple:
     )
 
 
+def _expected_size(download: Download) -> int | None:
+    """The size the download's file must have: its ``total_bytes``, else the
+    size its last passing verify recorded, else None (unknown)."""
+    if download.total_bytes is not None:
+        return download.total_bytes
+    return download.actual_size
+
+
 def _integrity_failure(download: Download, size: int, sha256: str) -> dict | None:
     """Why a file of ``size`` bytes with this SHA-256 is not the download's,
     or None when it matches every reference the record holds.
@@ -1640,9 +1827,7 @@ def _integrity_failure(download: Download, size: int, sha256: str) -> dict | Non
     flag: ``size_mismatch``, ``checksum_mismatch`` (the expected SHA-256) or
     ``sha256_changed`` (the recorded one, given as ``stored_sha256``).
     """
-    expected_size = download.total_bytes
-    if expected_size is None:
-        expected_size = download.actual_size
+    expected_size = _expected_size(download)
     if expected_size is not None and size != expected_size:
         return {
             "size_mismatch": True,

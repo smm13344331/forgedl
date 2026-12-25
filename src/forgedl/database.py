@@ -8,6 +8,15 @@ from .models import Chunk, ChunkStatus, Download, DownloadStatus
 
 logger = logging.getLogger(__name__)
 
+# The statuses of a download that may still write its file: it holds its
+# destination, which no other download may then take (#41).
+HOLDING_STATUSES = (
+    DownloadStatus.PENDING,
+    DownloadStatus.DOWNLOADING,
+    DownloadStatus.VERIFYING,
+    DownloadStatus.PAUSED,
+)
+
 
 class DownloadDatabase:
     """Manage persistent download records using SQLite."""
@@ -215,7 +224,8 @@ class DownloadDatabase:
             created_at=row["created_at"],
             updated_at=row["updated_at"],
             chunks=chunks if chunks is not None else [],
-            actual_size=row["actual_size"] if "actual_size" in row.keys() and row["actual_size"] else None,
+            # 0 is the size of a verified empty file, so it is kept (#77).
+            actual_size=row["actual_size"] if "actual_size" in row.keys() else None,
             verified_size=row["verified_size"] if "verified_size" in row.keys() and row["verified_size"] else None,
             sha256=row["sha256"] if "sha256" in row.keys() else None,
             expected_sha256=row["expected_sha256"] if "expected_sha256" in row.keys() else None,
@@ -379,6 +389,26 @@ class DownloadDatabase:
             return None
 
         return self.get_download(row["id"])
+
+    def held_destinations(self) -> list[tuple[int, Path, DownloadStatus]]:
+        """The id, destination and status of each download that holds its
+        destination (:data:`HOLDING_STATUSES`), lowest id first."""
+        connection = self._get_connection()
+        placeholders = ",".join("?" * len(HOLDING_STATUSES))
+
+        rows = connection.execute(
+            f"""
+            SELECT id, output_path, status FROM downloads
+            WHERE status IN ({placeholders})
+            ORDER BY id
+            """,
+            [status.value for status in HOLDING_STATUSES],
+        ).fetchall()
+
+        return [
+            (row["id"], Path(row["output_path"]), DownloadStatus(row["status"]))
+            for row in rows
+        ]
 
     def update_download(self, download: Download) -> None:
         """Update an existing download record and synchronize its chunks atomically."""

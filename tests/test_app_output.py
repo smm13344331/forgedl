@@ -20,7 +20,7 @@ from forgedl.interactive.app import (
     _FeedbackLogHandler,
 )
 from forgedl.interactive.app_state import AppState
-from forgedl.interactive.command_interface import ParsedCommand
+from forgedl.interactive.command_interface import COMMANDS, ParsedCommand
 
 # A download saved as ``back\`` that failed before its size came.
 RECORD = {
@@ -48,6 +48,10 @@ class Producer:
             if method == "PAUSE_DOWNLOAD":
                 refusal = {"code": 400, "message": "Cannot pause back\\"}
                 return True, {"error": refusal}, None
+            if method == "RETRY_DOWNLOAD":
+                return True, {"error": {"code": 400}}, None
+            if method == "VERIFY_DOWNLOAD":
+                return True, {"download_id": record["id"]}, None
             return False, None, "Unexpected method"
 
         self.api = api.AsyncServiceAPI(send)
@@ -112,6 +116,151 @@ class TestABackslashAtTheEnd:
         assert dashboard._feedback[-1].plain == "Skipped back\\"
         drawn = dashboard._render(dashboard.state.snapshot).plain
         assert drawn.splitlines()[-1] == "Skipped back\\"
+
+
+class TestClear:
+    """A typed ``clear`` empties the output area, as Ctrl+L does; it added
+    ``Output cleared.`` under the answers it left (#66)."""
+
+    @staticmethod
+    def screen(dashboard: InteractiveDashboard) -> str:
+        return dashboard._render(dashboard.state.snapshot).plain
+
+    @staticmethod
+    async def dashboard_after_list() -> InteractiveDashboard:
+        dashboard = InteractiveDashboard(
+            app_state=AppState(), executor=CommandExecutor(Producer(RECORD))
+        )
+        listed = ParsedCommand(raw="list", command="list", args=[])
+        dashboard._emit_feedback(await dashboard.command.executor.execute(listed, None))
+        assert "Downloads:" in TestClear.screen(dashboard)
+        return dashboard
+
+    async def test_after_list(self) -> None:
+        dashboard = await self.dashboard_after_list()
+        empty = self.screen(InteractiveDashboard(app_state=AppState()))
+
+        dashboard.command.set_text("clear")
+        dashboard._on_enter(None)
+
+        assert self.screen(dashboard) == empty
+        assert "Output" not in self.screen(dashboard)
+        assert dashboard.command.text == ""
+        assert dashboard.command.history.list() == ["clear"]
+
+    async def test_as_ctrl_l(self) -> None:
+        typed = await self.dashboard_after_list()
+        keyed = await self.dashboard_after_list()
+
+        typed.command.set_text("clear")
+        typed._on_enter(None)
+        keyed._clear_output()
+
+        assert self.screen(typed) == self.screen(keyed)
+
+    def test_after_a_refused_command(self) -> None:
+        dashboard = InteractiveDashboard(app_state=AppState())
+        dashboard.command.set_text("config")
+        dashboard._on_enter(None)
+        assert "Unknown command" in self.screen(dashboard)
+
+        dashboard.command.set_text("clear")
+        dashboard._on_enter(None)
+
+        assert "Unknown command" not in self.screen(dashboard)
+        assert dashboard.command.peek_feedback() == []
+
+
+class TestExit:
+    """``exit``, ``quit`` and ``q``, in any case, leave the app, as their answer
+    says; ``q``, ``EXIT`` and ``Quit`` said so and stayed (#80)."""
+
+    @staticmethod
+    def enter(typed: str) -> InteractiveDashboard:
+        dashboard = InteractiveDashboard(
+            app_state=AppState(), executor=CommandExecutor(None)
+        )
+        dashboard.command.set_text(typed)
+        dashboard._on_enter(None)
+        return dashboard
+
+    @pytest.mark.parametrize("typed", ["exit", "quit", "q", "Q", "EXIT", "Quit", " q "])
+    def test_leaves(self, typed: str) -> None:
+        dashboard = self.enter(typed)
+
+        assert dashboard._should_exit
+        assert TestClear.screen(dashboard).splitlines()[-1] == "Exiting dashboard..."
+
+    @pytest.mark.parametrize("typed", ["exits", "qq", "help q", "list"])
+    def test_another_command_stays(self, typed: str) -> None:
+        dashboard = self.enter(typed)
+
+        assert not dashboard._should_exit
+        assert "Exiting dashboard..." not in TestClear.screen(dashboard)
+
+
+class TestHelp:
+    """``help`` names every command and key, and shows ``help [cmd]`` as
+    written; ``help CMD`` shows only CMD's rows. It left out ``clear``,
+    ``download -o`` and ``q``, showed ``help`` and a gap, and ``help verify``
+    showed the whole help (#80)."""
+
+    async def test_the_whole_help(self, run) -> None:
+        shown = await run("help")
+        usages = [line.split("  ")[1] for line in shown if line.startswith("  ")]
+
+        assert usages[0] == "help [cmd]"
+        for usage in ("clear", "exit, quit, q", "download -o PATH <URL>", "Ctrl+L"):
+            assert usage in usages
+        assert "Ctrl+C / exit" not in usages
+
+    @pytest.mark.parametrize("command", sorted(COMMANDS))
+    async def test_each_command(self, run, command: str) -> None:
+        """Each command has its rows, which the whole help shows."""
+        shown = await run(f"help {command}")
+        whole = await run("help")
+
+        assert shown
+        assert all(line.startswith(f"  {command}") for line in shown)
+        assert all(line in whole for line in shown)
+
+    async def test_one_command(self, run) -> None:
+        shown = await run("help verify")
+
+        assert [line.split() for line in shown] == [
+            ["verify", "<ID>", "Verify", "a", "completed", "download"]
+        ]
+
+    async def test_every_form_of_a_command(self, run) -> None:
+        shown = await run("help download")
+
+        assert [line.split("  ")[1] for line in shown] == [
+            "download <URL>",
+            "download -o PATH <URL>",
+            "download -i FILE",
+        ]
+
+    @pytest.mark.parametrize("alias", ["q", "Quit", "EXIT"])
+    async def test_an_alias(self, run, alias: str) -> None:
+        assert await run(f"help {alias}") == await run("help exit")
+
+    async def test_an_unknown_command(self, run) -> None:
+        shown = await run("help config [x]")
+
+        assert shown == [
+            "Unknown command: 'config' (type 'help' for commands)",
+            "Unknown command: '[x]' (type 'help' for commands)",
+        ]
+
+
+class TestNoNone:
+    """An answer with no reason or no outcome says so, never ``None`` (#66)."""
+
+    async def test_a_refusal_with_no_message(self, run) -> None:
+        assert await run("retry 1") == ["Error retry download #1: unknown error"]
+
+    async def test_a_verify_with_no_outcome(self, run) -> None:
+        assert await run("verify 1") == ["verify #1: no confirmation"]
 
 
 class TestTheTotalInList:

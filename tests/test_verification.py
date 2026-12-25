@@ -6,16 +6,23 @@ files, and runtime directories. They are appended and never modify the
 existing test files.
 """
 
+import asyncio
 import hashlib
+import time
 from pathlib import Path
 
 import pytest
 
+from forgedl.api import AsyncServiceAPI
 from forgedl.database import DownloadDatabase
 from forgedl.downloader import DownloadManager
-from forgedl.models import Download, DownloadStatus
+from forgedl.interactive.app import CommandExecutor, InteractiveDashboard
+from forgedl.interactive.app_state import AppState
+from forgedl.interactive.command_interface import ParsedCommand
+from forgedl.models import Download, DownloadConfig, DownloadStatus
 from forgedl.service.download_handler import DownloadService
 from forgedl.service.lifecycle import ServiceLifecycle
+from forgedl.utils import format_time
 
 # SHA-256 of the empty input, used as a clearly-wrong checksum in tests.
 EMPTY_SHA = hashlib.sha256(b"").hexdigest()
@@ -50,13 +57,15 @@ def _make_download(
     create_file: bool = True,
     extra_output: Path | None = None,
     download_id: int = 1,
+    total_bytes: int | None = -1,
 ) -> Download:
     """Create a destination file plus a download record.
 
     ``payload=None`` with ``create_file=False`` leaves the destination absent;
     an empty ``payload`` creates a zero-byte file. The original download failure
     reason is recorded in ``error`` so the caller can verify it is preserved
-    separately from any verification result.
+    separately from any verification result. ``total_bytes`` is the record's
+    (None: unknown); by default it is the payload's size.
     """
     target = (extra_output or service.database.db_path.parent) / name
     if create_file:
@@ -67,7 +76,7 @@ def _make_download(
         id=download_id,
         url="https://example.com/test.bin",
         output_path=target,
-        total_bytes=size,
+        total_bytes=size if total_bytes == -1 else total_bytes,
         downloaded_bytes=size,
         status=status,
         error=error,
@@ -140,17 +149,121 @@ def test_verify_missing_destination(svc):
 # ---------------------------------------------------------------------------
 # 3. Verification when the destination is empty.
 # ---------------------------------------------------------------------------
-def test_verify_empty_destination(svc):
-    """An empty file is not a valid partial; we must not treat it as verified."""
-    _make_download(svc, "empty.bin", payload=b"", status=DownloadStatus.FAILED)
+@pytest.mark.parametrize("total", [1000, None], ids=["known-total", "unknown-total"])
+def test_verify_empty_destination(svc, total):
+    """An empty file is not a valid partial; we must not treat it as verified:
+    the server said the file has 1,000 bytes, or gave no size, and closed."""
+    _make_download(
+        svc, "empty.bin", payload=b"", status=DownloadStatus.FAILED, total_bytes=total
+    )
 
     result = svc.verify_download({"download_id": 1})
 
     assert result.get("verified") is False
-    assert "empty" in result["verification_error"].lower()
+    assert result["verification_error"] == "Destination file is empty"
     reloaded = svc.database.get_download(1)
     assert reloaded.status == DownloadStatus.FAILED
     assert reloaded.actual_size is None
+
+
+@pytest.mark.parametrize(
+    ("status", "error"),
+    [
+        (DownloadStatus.COMPLETED, None),
+        # The record an earlier verify failed as 'Destination file is empty'.
+        (DownloadStatus.FAILED, "Destination file is empty"),
+    ],
+    ids=["completed", "failed-by-an-earlier-verify"],
+)
+def test_verify_an_empty_file_of_a_download_of_0_bytes(
+    svc, monkeypatch, status, error
+):
+    """#77: a 200 with Content-Length 0 completes with an empty file, its total
+    0 bytes, and verify failed it as 'Destination file is empty', exited 1 and
+    marked it failed. That file is the download's, and passes; its recorded
+    size, 0, is read back as 0, so a second verify writes nothing."""
+    monkeypatch.setattr(time, "time", lambda: 1_767_000_000.0)
+    download = _make_download(svc, "empty.bin", b"", status=status)
+    download.verification_error = error
+    svc.database.update_download(download)
+
+    result = svc.verify_download({"download_id": 1})
+
+    assert result["verified"] is True, result
+    assert (result["sha256"], result["actual_size"]) == (EMPTY_SHA, 0)
+    reloaded = svc.database.get_download(1)
+    assert reloaded.status == DownloadStatus.VERIFIED
+    assert (reloaded.sha256, reloaded.actual_size) == (EMPTY_SHA, 0)
+    assert reloaded.verification_error is None
+
+    writes = []
+    svc.database.update_download = writes.append
+    assert svc.verify_download({"download_id": 1})["verified"] is True
+    assert writes == []
+
+
+def test_an_empty_file_of_0_bytes_with_another_expected_sha256_fails(svc):
+    """An expected SHA-256 is still checked for an empty file of 0 bytes."""
+    _make_download(svc, "empty.bin", b"", status=DownloadStatus.COMPLETED)
+
+    result = svc.verify_download({"download_id": 1, "expected_sha256": _sha(b"x")})
+
+    assert result["verified"] is False
+    assert result["checksum_mismatch"] is True
+    assert result["verification_error"] == "SHA-256 checksum mismatch"
+    assert svc.database.get_download(1).status == DownloadStatus.FAILED
+
+
+def test_verify_a_destination_that_is_a_folder(svc):
+    """#77: verify of a download refused as a folder said 'Cannot read
+    destination file for verification: [Errno 21] Is a directory' and gave
+    the folder's own size, 4,096 bytes, as the file's, where verify --all says
+    'its destination is not a file'. It says so too, with no size."""
+    folder = svc.database.db_path.parent / "a.bin"
+    folder.mkdir()
+    _make_download(
+        svc,
+        "a.bin",
+        b"",
+        error=f"Destination is a folder, not a file: {folder}",
+        create_file=False,
+        total_bytes=None,
+    )
+
+    result = svc.verify_download({"download_id": 1})
+
+    assert result == {
+        "verified": False,
+        "verification_error": f"Destination is not a file: {folder}",
+        "existing_download_error": f"Destination is a folder, not a file: {folder}",
+        "download_id": 1,
+    }
+    reloaded = svc.database.get_download(1)
+    assert reloaded.status == DownloadStatus.FAILED
+    assert reloaded.verification_error == f"Destination is not a file: {folder}"
+    assert reloaded.error == f"Destination is a folder, not a file: {folder}"
+    assert reloaded.actual_size is None
+    assert folder.is_dir()
+
+
+def test_verify_all_names_a_completed_download_s_folder_as_not_a_file(svc):
+    """A completed download whose destination became a folder is an error in
+    verify --all, named as verify names it, never 'Is a directory'."""
+    _make_download(svc, "a.bin", b"x" * 100, status=DownloadStatus.COMPLETED)
+    folder = svc.database.db_path.parent / "a.bin"
+    folder.unlink()
+    folder.mkdir()
+
+    outcome = svc.bulk_verify_downloads({})
+
+    assert outcome["results"] == [
+        {
+            "download_id": 1,
+            "verified": False,
+            "error": f"Destination is not a file: {folder}",
+        }
+    ]
+    assert outcome["summary"]["errors"] == 1
 
 
 # ---------------------------------------------------------------------------
@@ -771,6 +884,28 @@ def test_an_unchanged_file_passes_every_verify(svc):
     assert _stored(svc) == (len(payload), len(payload), _sha(payload))
 
 
+def test_an_expected_sha256_is_kept_after_its_verify_fails(svc):
+    """#59: an expected SHA-256 given to a verify that failed, such as a
+    mistyped one, is kept: a later verify without one compares the unchanged
+    file with it, as verify --help says, until another is given."""
+    payload = b"unchanged-file-checked-with-a-mistyped-sha256"
+    _make_download(svc, "mistyped.bin", payload, status=DownloadStatus.COMPLETED)
+    assert svc.verify_download({"download_id": 1})["verified"] is True
+
+    mistyped = svc.verify_download({"download_id": 1, "expected_sha256": "0" * 64})
+    plain = svc.verify_download({"download_id": 1})
+
+    assert mistyped["verified"] is False
+    assert plain["verified"] is False
+    assert plain["verification_error"] == "SHA-256 checksum mismatch"
+    assert plain["expected_sha256"] == "0" * 64
+
+    corrected = svc.verify_download({"download_id": 1, "expected_sha256": _sha(payload)})
+    assert corrected["verified"] is True
+    assert svc.verify_download({"download_id": 1})["verified"] is True
+    assert svc.database.get_download(1).expected_sha256 == _sha(payload)
+
+
 def test_with_no_known_total_the_verified_size_is_the_reference(svc):
     """#36: a download whose server gave no size is checked against the size
     its last passing verify recorded."""
@@ -885,6 +1020,174 @@ def test_verify_all_marks_a_verified_download_that_fails(svc, change, error):
     )
 
 
+def test_verify_all_skips_a_failed_or_cancelled_download_with_no_file(svc):
+    """#59: verify --all reported a download that never had a file (a 404, a
+    cancelled one) as a missing file, a failure. A failed or cancelled one with
+    no file at its destination is skipped, says why and is left as it was; a
+    completed one whose file is gone is still a missing file."""
+    payload = b"k" * 100
+    _make_download(
+        svc, "kept.bin", payload, status=DownloadStatus.COMPLETED, download_id=1
+    )
+    _make_download(
+        svc,
+        "not-found.bin",
+        b"",
+        status=DownloadStatus.FAILED,
+        error="HTTP 404",
+        create_file=False,
+        download_id=2,
+    )
+    _make_download(
+        svc,
+        "cancelled.bin",
+        b"",
+        status=DownloadStatus.CANCELLED,
+        create_file=False,
+        download_id=3,
+    )
+    _make_download(
+        svc,
+        "gone.bin",
+        b"",
+        status=DownloadStatus.COMPLETED,
+        create_file=False,
+        download_id=4,
+    )
+
+    outcome = svc.bulk_verify_downloads({})
+
+    results = {result["download_id"]: result for result in outcome["results"]}
+    assert results[1]["verified"] is True
+    assert results[2] == {
+        "download_id": 2,
+        "verified": False,
+        "status": "skipped",
+        "reason": "the download failed and has no file",
+    }
+    assert results[3] == {
+        "download_id": 3,
+        "verified": False,
+        "status": "skipped",
+        "reason": "the download was cancelled and has no file",
+    }
+    assert results[4]["missing_file"] is True
+    assert "status" not in results[4]
+    summary = outcome["summary"]
+    assert (summary["verified"], summary["skipped"], summary["missing_files"]) == (
+        1,
+        2,
+        1,
+    )
+    assert summary["errors"] == 0
+
+    for download_id, status, error in (
+        (2, DownloadStatus.FAILED, "HTTP 404"),
+        (3, DownloadStatus.CANCELLED, None),
+    ):
+        skipped = svc.database.get_download(download_id)
+        assert (skipped.status, skipped.error) == (status, error)
+        assert skipped.verification_error is None
+        assert skipped.verified_at is None
+
+
+def test_verify_all_skips_a_failed_download_whose_path_is_a_folder_or_empty(svc):
+    """#77: verify --all still exited 1 over a failed download with no file of
+    its own: a folder at its destination (refused as one) was an error,
+    'Cannot read file: [Errno 21] Is a directory', and the empty file a server
+    that closed before the first byte leaves was 'Destination file is empty'.
+    Both are skipped, say why and are left as they were; a completed download
+    whose file was emptied after is still an error."""
+    folder = svc.database.db_path.parent / "folder.bin"
+    folder.mkdir()
+    _make_download(
+        svc,
+        "folder.bin",
+        b"",
+        error="Destination is a folder, not a file",
+        create_file=False,
+        download_id=1,
+    )
+    _make_download(
+        svc,
+        "empty.bin",
+        b"",
+        error="Connection closed",
+        download_id=2,
+        total_bytes=1000,
+    )
+    _make_download(
+        svc,
+        "cut.bin",
+        b"",
+        status=DownloadStatus.CANCELLED,
+        download_id=3,
+        total_bytes=None,
+    )
+    _make_download(
+        svc,
+        "done.bin",
+        b"",
+        status=DownloadStatus.COMPLETED,
+        download_id=4,
+        total_bytes=1000,
+    )
+
+    outcome = svc.bulk_verify_downloads({})
+
+    results = {result["download_id"]: result for result in outcome["results"]}
+    assert results[1] == {
+        "download_id": 1,
+        "verified": False,
+        "status": "skipped",
+        "reason": "the download failed and its destination is not a file",
+    }
+    assert results[2] == {
+        "download_id": 2,
+        "verified": False,
+        "status": "skipped",
+        "reason": "the download failed and its file is empty",
+    }
+    assert results[3]["reason"] == "the download was cancelled and its file is empty"
+    assert results[4]["error"] == "Destination file is empty"
+    assert "status" not in results[4]
+    summary = outcome["summary"]
+    assert (summary["skipped"], summary["errors"]) == (3, 1)
+
+    for download_id, status in (
+        (1, DownloadStatus.FAILED),
+        (2, DownloadStatus.FAILED),
+        (3, DownloadStatus.CANCELLED),
+    ):
+        skipped = svc.database.get_download(download_id)
+        assert skipped.status == status
+        assert skipped.verification_error is None
+        assert skipped.verified_at is None
+
+
+def test_verify_all_passes_an_empty_file_of_a_download_of_0_bytes(svc):
+    """#77: verify --all listed a completed download of an empty file, its
+    total 0 bytes, as 'Error — Destination file is empty' and exited 1, and
+    skipped it as 'the download failed and its file is empty' once verify had
+    failed it. Its file is the download's: both are checked, and pass."""
+    _make_download(svc, "done.bin", b"", status=DownloadStatus.COMPLETED)
+    failed = _make_download(svc, "failed.bin", b"", download_id=2)
+    failed.verification_error = "Destination file is empty"
+    svc.database.update_download(failed)
+
+    outcome = svc.bulk_verify_downloads({})
+
+    for result in outcome["results"]:
+        assert result["verified"] is True, result
+        assert (result["sha256"], result["size"]) == (EMPTY_SHA, 0)
+    assert outcome["summary"]["verified"] == 2
+    assert outcome["summary"]["skipped"] == outcome["summary"]["errors"] == 0
+    for download_id in (1, 2):
+        record = svc.database.get_download(download_id)
+        assert record.status == DownloadStatus.VERIFIED
+        assert record.verification_error is None
+
+
 @pytest.fixture
 def truncated_download(tmp_path: Path):
     """A completed download of 10,240 bytes whose file was cut to 5,000, and an
@@ -987,3 +1290,323 @@ def test_cli_verify_of_a_truncated_file_and_verify_all(
         assert f"  Verification error: {error}" in shown.output
         assert "VERIFIED" not in shown.output
         assert ("Last passed:" in shown.output) is (download_id == 2)
+
+
+def test_cli_verify_all_with_a_download_that_got_404(tmp_path, monkeypatch):
+    """#59, the CLI against a running service and a local server: after a
+    download that got 404 and one that completed, verify --all skips the 404
+    one, which has no file, and exits 0, since every file it checked passed.
+    Once the completed one's file is gone, it names that missing file and
+    exits 1."""
+    from rich.console import Console
+    from typer.testing import CliRunner
+
+    from forgedl import api, cli
+
+    from .browser_server import FileServer
+
+    payload = b"g" * 4096
+    server = FileServer({"/good.bin": payload}).start()
+    try:
+        api.start_service(timeout=15)
+        monkeypatch.setattr(
+            cli, "console", Console(width=300, force_terminal=False, color_system=None)
+        )
+        runner = CliRunner()
+        service = api.ServiceAPI()
+        good = tmp_path / "good.bin"
+        missing = tmp_path / "missing.bin"
+        for path, target in (("/good.bin", good), ("/missing.bin", missing)):
+            added = runner.invoke(
+                cli.app, ["download", server.url(path), "-o", str(target)]
+            )
+            assert added.exit_code == 0, added.output
+        for download_id, status in ((1, "completed"), (2, "failed")):
+            deadline = time.monotonic() + 20
+            while service.info(download_id).status != status:
+                assert time.monotonic() < deadline, service.info(download_id)
+                time.sleep(0.05)
+        assert not missing.exists()
+
+        every = runner.invoke(cli.app, ["verify", "--all", "--yes"])
+        assert every.exit_code == 0, every.output
+        lines = every.output.splitlines()
+        assert any(line.startswith("ID 1: Verified") for line in lines)
+        assert "ID 2: Skipped — the download failed and has no file" in lines
+        assert "Missing file —" not in every.output
+        assert "  Missing files: 0" in lines
+        assert "  Skipped (no file): 1" in lines
+        assert service.info(2).status == "failed"
+
+        good.unlink()
+        gone = runner.invoke(cli.app, ["verify", "--all", "--yes"])
+        assert gone.exit_code == 1, gone.output
+        lines = gone.output.splitlines()
+        assert "ID 1: Missing file — destination does not exist" in lines
+        assert "ID 2: Skipped — the download failed and has no file" in lines
+    finally:
+        api.stop_service()
+        server.stop()
+
+
+# ---------------------------------------------------------------------------
+# 17. The interactive app's verify and info say why a verify failed (#66).
+# ---------------------------------------------------------------------------
+class _AppProducer:
+    """The app's producer, its requests answered by ``service``'s handlers."""
+
+    def __init__(self, service: DownloadService) -> None:
+        handlers = {
+            "VERIFY_DOWNLOAD": service.verify_download,
+            "GET_DOWNLOAD": service.get_download,
+        }
+
+        async def send(method: str, params: dict):
+            return True, handlers[method](params), None
+
+        self.api = AsyncServiceAPI(send)
+
+
+async def _app_shows(service: DownloadService, text: str) -> list[str]:
+    """The lines the app's output area shows for the command ``text``."""
+    dashboard = InteractiveDashboard(app_state=AppState())
+    command, *args = text.split()
+    parsed = ParsedCommand(raw=text, command=command, args=args)
+    executor = CommandExecutor(_AppProducer(service))
+    dashboard._emit_feedback(await executor.execute(parsed, None))
+    drawn = dashboard._render(dashboard.state.snapshot).plain.splitlines()
+    return drawn[drawn.index("Output:") + 1 :]
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        (
+            lambda path: path.write_bytes(b"x" * 5000),
+            "Size mismatch: expected 10240 bytes, the file has 5000",
+        ),
+        (
+            lambda path: path.write_bytes(b"y" * 10240),
+            "SHA-256 changed since the last verify",
+        ),
+        (lambda path: path.unlink(), "Destination file does not exist: {path}"),
+    ],
+    ids=["truncated", "changed", "missing"],
+)
+async def test_the_app_says_why_a_verify_failed(svc, change, reason):
+    """#66: the app's verify of a file that fails printed
+    ``Error verify download #1: None`` and its info no verification; both
+    now give the reason, as the CLI's verify and info do."""
+    download = _make_download(
+        svc, "kept.bin", b"x" * 10240, status=DownloadStatus.COMPLETED
+    )
+    assert svc.verify_download({"download_id": 1})["verified"] is True
+    passed = format_time(svc.database.get_download(1).verified_at)
+    change(download.output_path)
+    reason = reason.format(path=download.output_path)
+
+    verified = await _app_shows(svc, "verify 1")
+    info = await _app_shows(svc, "info 1")
+
+    assert verified[0] == f"Download #1 verification failed: {reason}"
+    assert info[-4:] == [
+        "  Verification:",
+        "    Status: FAILED",
+        f"    Verification error: {reason}",
+        f"    Last passed: {passed}",
+    ]
+    assert not any("None" in line for line in verified + info)
+
+
+async def test_the_app_gives_a_failed_file_s_size_and_sha256(svc):
+    """#66: as the CLI's verify, the app gives the size and the SHA-256 of a
+    file that failed, and the SHA-256 it was compared with."""
+    payload = b"original-content-of-the-file"
+    download = _make_download(svc, "text.txt", payload, status=DownloadStatus.COMPLETED)
+    assert svc.verify_download({"download_id": 1})["verified"] is True
+    changed = b"X" + payload[1:]
+    download.output_path.write_bytes(changed)
+
+    shown = await _app_shows(svc, "verify 1")
+
+    assert shown == [
+        "Download #1 verification failed: SHA-256 changed since the last verify",
+        f"  Actual size: {len(changed)} bytes",
+        f"  Calculated SHA-256: {_sha(changed)}",
+        f"  Stored SHA-256:     {_sha(payload)}",
+    ]
+
+
+async def test_the_app_s_info_of_a_verified_and_an_unverified_download(svc):
+    """#66: the app's info shows a download's verification as the CLI's does."""
+    payload = b"verified-content"
+    _make_download(svc, "good.bin", payload, status=DownloadStatus.COMPLETED)
+
+    assert (await _app_shows(svc, "info 1"))[-1] == "  Verification: Not performed"
+
+    assert await _app_shows(svc, "verify 1") == [
+        f"Verified download #1: SHA-256={_sha(payload)}"
+    ]
+    verified_at = format_time(svc.database.get_download(1).verified_at)
+    assert (await _app_shows(svc, "info 1"))[-5:] == [
+        "  Verification:",
+        "    Status: VERIFIED",
+        f"    Verified at: {verified_at}",
+        f"    SHA-256: {_sha(payload)}",
+        f"    Actual size: {len(payload)} bytes",
+    ]
+
+
+# ---------------------------------------------------------------------------
+# 18. info shows the expected SHA-256 a download keeps (#77).
+# ---------------------------------------------------------------------------
+@pytest.fixture
+def cli_on(svc, monkeypatch):
+    """The CLI, its requests answered by ``svc``'s handlers; returns a function
+    that runs one command and gives its exit code and lines."""
+    from rich.console import Console
+    from typer.testing import CliRunner
+
+    from forgedl import api, cli
+
+    def send(method: str, params: dict):
+        return True, getattr(svc, method.lower())(params), None
+
+    monkeypatch.setattr(cli, "console", Console(width=300, color_system=None))
+    monkeypatch.setattr(cli, "client", api.ServiceAPI(send))
+    monkeypatch.setattr(api, "is_running", lambda *args: True)
+
+    def run(*args: str) -> tuple[int, list[str]]:
+        result = CliRunner().invoke(cli.app, list(args))
+        return result.exit_code, result.output.splitlines()
+
+    return run
+
+
+def test_info_shows_the_expected_sha256_a_failed_verify_kept(svc, cli_on):
+    """#77: verify --help says the download keeps an --expected-sha256 and a
+    later verify compares with it, but after verify 1 -e 000...0 failed, info 1
+    showed only 'Verification error: SHA-256 checksum mismatch', so a mistyped
+    one was seen only by running verify again. info now shows it."""
+    _make_download(svc, "kept.bin", b"k" * 100, status=DownloadStatus.COMPLETED)
+    mistyped = "0" * 64
+
+    code, verified = cli_on("verify", "1", "-e", mistyped)
+    assert code == 1, verified
+    assert verified[0] == (
+        "✗ Download 1 verification failed: SHA-256 checksum mismatch"
+    )
+
+    code, info = cli_on("info", "1")
+    assert code == 0, info
+    assert info[info.index("Verification:") :] == [
+        "Verification:",
+        "  Status: FAILED",
+        "  Verification error: SHA-256 checksum mismatch",
+        f"  Expected SHA-256: {mistyped}",
+    ]
+
+
+def test_an_upper_case_expected_sha256_is_kept_and_a_bad_one_named_hexadecimal(
+    svc, cli_on
+):
+    """#77: a bad -e was refused as 'must be 64 lowercase hex characters',
+    though upper case is accepted and the help says hexadecimal."""
+    payload = b"u" * 100
+    _make_download(svc, "upper.bin", payload, status=DownloadStatus.COMPLETED)
+
+    code, refused = cli_on("verify", "1", "-e", "xyz")
+    assert code == 1, refused
+    assert refused == [
+        "Verification Error: Invalid expected SHA-256: must be 64 hexadecimal "
+        "characters"
+    ]
+
+    code, verified = cli_on("verify", "1", "-e", _sha(payload).upper())
+    assert code == 0, verified
+    assert svc.database.get_download(1).expected_sha256 == _sha(payload)
+
+
+async def test_the_app_s_info_shows_the_expected_sha256_a_failed_verify_kept(svc):
+    """#77: the app's info shows the kept expected SHA-256 as the CLI's does."""
+    _make_download(svc, "kept.bin", b"k" * 100, status=DownloadStatus.COMPLETED)
+    mistyped = "0" * 64
+    assert svc.verify_download({"download_id": 1, "expected_sha256": mistyped})[
+        "verified"
+    ] is False
+
+    assert (await _app_shows(svc, "info 1"))[-4:] == [
+        "  Verification:",
+        "    Status: FAILED",
+        "    Verification error: SHA-256 checksum mismatch",
+        f"    Expected SHA-256: {mistyped}",
+    ]
+
+
+# ---------------------------------------------------------------------------
+# 19. The issue's steps against the service's own downloads (#77).
+# ---------------------------------------------------------------------------
+@pytest.fixture
+async def downloading(svc, monkeypatch):
+    """``svc`` made and configured as the service's start makes it, so the
+    CLI's downloads run in it; waits for them when the test ends."""
+    from forgedl import api
+
+    svc.config = DownloadConfig(retry_attempts=0)
+    svc.download_manager = DownloadManager(
+        progress_callback=svc._create_progress_callbacks(), database=svc.database
+    )
+    svc._configure_download_manager()
+    monkeypatch.setattr(api, "get_lifecycle", lambda: None)
+    monkeypatch.setattr(api, "ensure_service", lambda *args, **kwargs: True)
+    yield svc
+    await asyncio.gather(*svc.download_tasks.values(), return_exceptions=True)
+
+
+async def _finished(service: DownloadService, download_id: int) -> Download:
+    task = service.download_tasks.get(download_id)
+    if task is not None:
+        await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 10)
+    return service.database.get_download(download_id)
+
+
+async def test_cli_verify_of_a_download_of_an_empty_file(
+    downloading, cli_on, tmp_path
+):
+    """#77: download a 0-byte URL; forgedl verify 1. A 200 with Content-Length
+    0 completes with a 0-byte file, but verify --all listed it as 'Error —
+    Destination file is empty' and exited 1, verify 1 said the same, exited 1
+    and marked it failed, and verify --all then skipped it. It passes both."""
+    from .browser_server import FileServer
+
+    server = FileServer({"/empty.bin": b""}).start()
+    target = tmp_path / "empty.bin"
+    try:
+        code, added = cli_on("download", server.url("/empty.bin"), "-o", str(target))
+        record = await _finished(downloading, 1)
+    finally:
+        server.stop()
+    assert code == 0, added
+    assert record.status == DownloadStatus.COMPLETED, record.error
+    assert record.total_bytes == 0
+    assert target.read_bytes() == b""
+
+    verified_line = f"ID 1: Verified (SHA-256: {EMPTY_SHA}, Size: 0 bytes)"
+    code, every = cli_on("verify", "--all", "--yes")
+    assert code == 0, every
+    assert verified_line in every
+    assert "  Errors: 0" in every
+
+    code, one = cli_on("verify", "1")
+    assert code == 0, one
+    assert one[:3] == [
+        "✓ Download 1 verified successfully.",
+        f"  SHA-256: {EMPTY_SHA}",
+        "  Size: 0 bytes",
+    ]
+    assert downloading.database.get_download(1).status == DownloadStatus.VERIFIED
+
+    code, again = cli_on("verify", "--all", "--yes")
+    assert code == 0, again
+    assert verified_line in again
+    assert "  Skipped (no file): 0" in again

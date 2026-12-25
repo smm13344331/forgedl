@@ -12,9 +12,12 @@ that runs the downloads and a live terminal app to watch and manage them.
 - Pause, resume, cancel and retry; a resumed download keeps the bytes it has when the
   server's file has not changed (by its ETag or Last-Modified)
 - Retries with a growing wait between them
+- No two unfinished downloads save to one file: a file `-o` names that another
+  download saves to is refused, and a URL's file name another holds is saved under a
+  free numbered name (`setup (1).bin`), which `download` and the app say
 - Verification: a file's size and SHA-256, checked against its download's size and
-  an expected SHA-256 when given, or else the one its last passing verify recorded; a
-  failed verification exits 1
+  an expected SHA-256 given to this or an earlier verify, or else the one its last
+  passing verify recorded; a failed verification exits 1
 - A SQLite record of every download
 - An interactive terminal app, and `download --watch`, that show progress live
 - TOML configuration
@@ -61,11 +64,11 @@ forgedl
 Its commands and keys:
 
 ```
-help                  Show the commands and keys
+help [COMMAND]        Show the commands and keys, or one command's
 list                  List the downloads
 info ID               Show one download in detail
 download URL          Add a download (a bare URL pasted at the prompt does the same)
-download -o PATH URL  Add a download saved to PATH
+download -o PATH URL  Add a download saved to PATH, or in PATH when it is a folder
 download -i FILE      Add a download for each URL in a text file
 pause ID              Pause a download
 resume ID             Resume a paused download
@@ -96,7 +99,7 @@ command and option in full.
 
 | Command | Its options | What it does |
 |---------|-------------|--------------|
-| `forgedl download [URL]` | `-o`/`--output PATH`, `-i`/`--input-file FILE`, `-w`/`--watch` | Add a download, or one per URL in a file, to the service; `--output` names the file, `--watch` shows their progress |
+| `forgedl download [URL]` | `-o`/`--output PATH`, `-i`/`--input-file FILE`, `-w`/`--watch` | Add a download, or one per URL in a file, to the service; `--output` names the file, or a folder to save it in, `--watch` shows their progress |
 | `forgedl list` | | Show every download record |
 | `forgedl info ID` | | Show one download in detail |
 | `forgedl pause [ID]` | `-a`/`--all`, `-y`/`--yes` | Pause a pending or downloading download; `--all`, every downloading one |
@@ -274,8 +277,10 @@ app and to `download --watch`. One runs per user. `forgedl download` and the app
 it when it is not running; `forgedl service start` starts it on its own. It goes on
 when they end, until `forgedl service stop`.
 
-A download that was running when the service stopped is paused at the service's next
-start; `forgedl resume` goes on with it.
+`forgedl service stop` lets running downloads finish for its `--timeout` (5 seconds
+by default), then pauses the rest. A download that was running when the service
+stopped, by a stop or otherwise, is paused by its next start at the latest;
+`forgedl resume` goes on with it.
 
 ### Where its files are
 

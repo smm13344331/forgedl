@@ -55,7 +55,6 @@ class TestDownloadIPC:
 
         # Patch the send_ipc_request in the CLI module
         monkeypatch.setattr(api, "send_ipc_request", mock_send_ipc_request)
-        monkeypatch.setattr(api, "filename_from_url", lambda url: "file.bin")
 
         # Also need to patch how ServiceLifecycle is called inside functions
         import forgedl.service.lifecycle as lifecycle_module
@@ -122,7 +121,6 @@ class TestDownloadIPC:
 
         monkeypatch.setattr(lifecycle_module, "ServiceLifecycle", lambda: MockLifecycle())
         monkeypatch.setattr(api, "send_ipc_request", mock_send_ipc)
-        monkeypatch.setattr(api, "filename_from_url", lambda url: "file.bin")
 
         runner = CliRunner()
         result = runner.invoke(
@@ -599,6 +597,22 @@ class TestAFailedVerificationExits1:
         assert "Download 1 verified successfully." in result.output
 
 
+def test_verify_help_says_an_expected_sha256_is_kept() -> None:
+    """#59: verify --help said a verify without --expected-sha256 compares the
+    file with its last passing verify's SHA-256, but the download keeps one
+    given to an earlier verify, even a failed one, and compares with it."""
+    text = " ".join(_help(["verify"]).replace("│", " ").split())
+
+    assert (
+        "Use --expected-sha256 to give the SHA-256 the file must have. The download "
+        "keeps it, even when that verify fails: a later verify without one compares "
+        "the file with it, until another is given. With none given to this or an "
+        "earlier verify, the file is compared with the SHA-256 of its last passing "
+        "verify."
+    ) in text
+    assert "the download keeps it for later verifies." in text
+
+
 class TestVerifyAllNamesEachFailure:
     """#36: verify --all passed truncated and changed files and exited 0
     whatever failed. It names each failure and why, and exits 1 when one
@@ -680,6 +694,48 @@ class TestVerifyAllNamesEachFailure:
 
         assert result.exit_code == 0, result.output
         assert "  Verified: 2" in result.output.splitlines()
+
+    def test_a_download_skipped_with_no_file_exits_0(self, monkeypatch) -> None:
+        """#59: a failed or cancelled download with no file (a 404) made verify
+        --all exit 1 as a missing file. It is named skipped, and no failure."""
+        results = [
+            {"download_id": 1, "verified": True, "sha256": "ab" * 32, "size": 10240},
+            {
+                "download_id": 2,
+                "verified": False,
+                "status": "skipped",
+                "reason": "the download failed and has no file",
+            },
+        ]
+        summary = {**self.SUMMARY, "invalid_checksums": 0, "skipped": 1}
+        summary.update(size_mismatches=0, missing_files=0)
+        result = self._verify_all(monkeypatch, results, summary)
+
+        assert result.exit_code == 0, result.output
+        lines = result.output.splitlines()
+        assert "ID 2: Skipped — the download failed and has no file" in lines
+        assert "Missing file —" not in result.output
+        assert "  Missing files: 0" in lines
+        assert "  Skipped (no file): 1" in lines
+
+    def test_a_skipped_download_does_not_hide_a_failure(self, monkeypatch) -> None:
+        results = [
+            {
+                "download_id": 1,
+                "verified": False,
+                "status": "skipped",
+                "reason": "the download was cancelled and has no file",
+            },
+            {"download_id": 2, "verified": False, "missing_file": True, "size": 0},
+        ]
+        summary = {**self.SUMMARY, "verified": 0, "invalid_checksums": 0, "skipped": 1}
+        summary.update(size_mismatches=0)
+        result = self._verify_all(monkeypatch, results, summary)
+
+        assert result.exit_code == 1, result.output
+        lines = result.output.splitlines()
+        assert "ID 1: Skipped — the download was cancelled and has no file" in lines
+        assert "ID 2: Missing file — destination does not exist" in lines
 
 
 
@@ -772,7 +828,60 @@ class TestServiceStop:
         assert result.exit_code == 0
         assert "not running" in result.output.lower()
 
+    @pytest.mark.parametrize(
+        ("args", "sent"),
+        [([], 5.0), (["--timeout", "40"], 40.0), (["-t", "0"], 0.0)],
+    )
+    def test_service_stop_sends_its_timeout(
+        self, monkeypatch: pytest.MonkeyPatch, args: list[str], sent: float
+    ) -> None:
+        """#39: --timeout is the service's own wait for its downloads."""
 
+        class MockLifecycle:
+            _running = True
+            timeouts: list[float] = []
+
+            def is_service_running(self):
+                return self._running
+
+            def send_shutdown(self, timeout=5.0):
+                self.timeouts.append(timeout)
+                self._running = False
+                return True
+
+        mock_lifecycle = MockLifecycle()
+        monkeypatch.setattr(api, "get_lifecycle", lambda: mock_lifecycle)
+
+        result = CliRunner().invoke(cli.app, ["service", "stop", *args])
+
+        assert result.exit_code == 0, result.output
+        assert mock_lifecycle.timeouts == [sent]
+
+    def test_service_stop_refuses_a_negative_timeout(self) -> None:
+        result = CliRunner().invoke(cli.app, ["service", "stop", "--timeout", "-1"])
+
+        assert result.exit_code == 2, result.output
+
+    @pytest.mark.parametrize("command", ["stop", "restart"])
+    @pytest.mark.parametrize("value", ["inf", "-inf", "nan", "1e999"])
+    def test_a_timeout_that_is_not_a_number_of_seconds_is_refused(
+        self, monkeypatch: pytest.MonkeyPatch, command: str, value: str
+    ) -> None:
+        """#69: the service refuses a timeout that is not finite, so the CLI
+        does first, before it sends anything, and says why."""
+        sent: list = []
+        monkeypatch.setattr(api, "is_running", lambda lifecycle=None: True)
+        monkeypatch.setattr(api, "stop_service", lambda *a, **k: sent.append(a))
+
+        result = CliRunner().invoke(
+            cli.app, ["service", command, "--timeout", value]
+        )
+
+        # Typer colours its error box where the environment asks (CI does).
+        output = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+        assert result.exit_code == 2, output
+        assert "Invalid value for '--timeout'" in output
+        assert sent == []
 
 
 class TestServiceRestart:
@@ -826,6 +935,46 @@ class TestServiceRestart:
 
         assert result.exit_code == 0
         assert "restarted" in result.output.lower()
+
+    @pytest.mark.parametrize(
+        ("args", "sent", "start_wait"),
+        [
+            ([], 10.0, 10.0),
+            (["-t", "3"], 3.0, api.START_TIMEOUT),
+            (["-t", "0"], 0.0, api.START_TIMEOUT),
+            (["-t", "30"], 30.0, 30.0),
+        ],
+    )
+    def test_service_restart_sends_its_timeout(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        args: list[str],
+        sent: float,
+        start_wait: float,
+    ) -> None:
+        """#39: the stop's wait for downloads is the restart's --timeout. #69:
+        the start waits that long too, and at least service start's default,
+        so a short --timeout never fails a start that would have worked."""
+        stops: list[tuple] = []
+        starts: list[float] = []
+
+        def stop(timeout, lifecycle=None, *, grace=api.STOP_GRACE):
+            stops.append((timeout, grace))
+            return True
+
+        def start(timeout, lifecycle=None, *, log_level=None):
+            starts.append(timeout)
+            return True
+
+        monkeypatch.setattr(api, "is_running", lambda lifecycle=None: True)
+        monkeypatch.setattr(api, "stop_service", stop)
+        monkeypatch.setattr(api, "start_service", start)
+
+        result = CliRunner().invoke(cli.app, ["service", "restart", *args])
+
+        assert result.exit_code == 0, result.output
+        assert stops == [(sent, api.RESTART_STOP_GRACE)]
+        assert starts == [start_wait]
 
 
 class TestServiceStatus:
@@ -940,7 +1089,6 @@ class TestDownloadWatch:
 
         monkeypatch.setattr(api, "send_ipc_request", mock_send_ipc_request)
         monkeypatch.setattr(lifecycle_module, "ServiceLifecycle", lambda: MockLifecycle())
-        monkeypatch.setattr(api, "filename_from_url", lambda url: "file.bin")
 
         runner = CliRunner()
         result = runner.invoke(cli.app, ["download", "https://example.com/file.bin"])
@@ -1040,6 +1188,30 @@ class TestWatchProgressHandler:
         assert handler.error_downloads == {2}
         task = handler.progress.tasks[handler.download_tasks[2]]
         assert "Connection failed" in task.description
+
+    def test_watch_handler_ends_a_cancelled_download_as_cancelled(self) -> None:
+        """#77: ``cancelled`` ends the bar as cancelled, in the grey of a
+        cancelled download, not as a red failure."""
+        from pathlib import Path
+
+        from forgedl.cli import WatchProgressHandler
+        from forgedl.service.events import (
+            DownloadChanged,
+            DownloadState,
+            EventType,
+        )
+
+        handler = WatchProgressHandler(Console(quiet=True), Path("/tmp/test.socket"))
+        cancelled = DownloadState(1, "http://127.0.0.1:9/a", "/d/a.bin", "cancelled",
+                                  error="Cancelled by user")
+        for message in self._stream((EventType.CANCELLED, DownloadChanged(cancelled))):
+            handler.handle_message(message, {1})
+
+        assert handler.cancelled_downloads == {1}
+        assert handler.error_downloads == set()
+        assert handler.finished_downloads == {1}
+        task = handler.progress.tasks[handler.download_tasks[1]]
+        assert task.description == "ID 1: [grey70]CANCELLED"
 
     def test_watch_handler_removed_download_ends(self) -> None:
         """A watched download whose record is removed is not waited for."""
@@ -1539,6 +1711,45 @@ class TestPrintedAsWritten:
         assert "[]" not in result.output
         assert "<bool>" not in result.output
 
+    def test_the_download_hint_styles_every_id_alike(self, service, monkeypatch) -> None:
+        # #59: in colour, Rich's highlighter read the hint from the first '<' to
+        # the last '>' as one XML tag and bolded '<ID' in one command, '>' in
+        # another.
+        monkeypatch.setattr(
+            cli,
+            "console",
+            Console(width=200, force_terminal=True, color_system="standard", no_color=False),
+        )
+
+        result = CliRunner().invoke(cli.app, ["download", "https://example.com/a.bin"])
+
+        assert result.exit_code == 0, result.output
+        hint = [line for line in result.output.splitlines() if line.startswith("Use ")]
+        assert len(hint) == 2
+        for command in ("list", "info <ID>", "pause <ID>", "resume <ID>", "cancel <ID>"):
+            assert f"\x1b[36mforgedl {command}\x1b[0m" in result.output
+        for line in hint:
+            assert set(STYLE_CODE.findall(line)) == {"\x1b[36m", "\x1b[0m"}, repr(line)
+
+    def test_the_submitting_line_styles_only_its_count(self, service, monkeypatch) -> None:
+        # #77: in colour, Rich's highlighter read 'download(s)' as a call and
+        # showed 'download' in bold magenta and its '(' and ')' in bold.
+        monkeypatch.setattr(
+            cli,
+            "console",
+            Console(width=200, force_terminal=True, color_system="standard", no_color=False),
+        )
+
+        result = CliRunner().invoke(cli.app, ["download", "https://example.com/a.bin"])
+
+        assert result.exit_code == 0, result.output
+        line = next(
+            line for line in result.output.splitlines() if line.startswith("Submitting ")
+        )
+        assert line == (
+            "Submitting \x1b[36m1\x1b[0m download(s) to background service."
+        ), repr(line)
+
     def test_a_tagged_url_and_file_print_as_written(
         self, wide, service, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1597,6 +1808,50 @@ class TestPrintedAsWritten:
         assert result.exit_code == 1, result.output
         assert isinstance(result.exception, SystemExit), result.exception
         assert result.output.strip() == printed
+
+    @pytest.mark.parametrize(
+        ("error", "printed"),
+        [
+            (api.ShutdownFailed("x"), "Error: Failed to send shutdown request."),
+            (api.StopTimeout("x"), "Error: Service did not stop within timeout."),
+            (
+                RuntimeError("socket [hd] gone"),
+                "Error stopping service: socket [hd] gone",
+            ),
+        ],
+    )
+    def test_service_restart_stop_errors_print_as_written(
+        self, wide, monkeypatch: pytest.MonkeyPatch, error: Exception, printed: str
+    ) -> None:
+        """#39: the restart's errors are styled text, never their markup."""
+
+        def fail(*args, **kwargs):
+            raise error
+
+        monkeypatch.setattr(api, "is_running", lambda lifecycle=None: True)
+        monkeypatch.setattr(api, "stop_service", fail)
+        result = CliRunner().invoke(cli.app, ["service", "restart"])
+
+        assert result.exit_code == 1, result.output
+        assert isinstance(result.exception, SystemExit), result.exception
+        assert result.output.splitlines() == ["Stopping existing service...", printed]
+
+    def test_service_restart_start_error_prints_as_written(
+        self, wide, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def fail(*args, **kwargs):
+            raise api.ServiceStartFailed("log at /x/[hd].log")
+
+        monkeypatch.setattr(api, "is_running", lambda lifecycle=None: False)
+        monkeypatch.setattr(api, "start_service", fail)
+        result = CliRunner().invoke(cli.app, ["service", "restart"])
+
+        assert result.exit_code == 1, result.output
+        assert result.output.splitlines() == [
+            "Starting new service...",
+            "Error: Failed to start service: log at /x/[hd].log",
+            "Service is now stopped.",
+        ]
 
 
 # A file name ending in a backslash (#44).
@@ -1865,7 +2120,9 @@ class TestDestinationFolder:
         [
             (["-o", "rel.bin"], "{here}/rel.bin"),
             (["-o", "sub/../rel.bin"], "{here}/sub/../rel.bin"),
-            ([], "{here}/a.bin"),
+            # Without -o, this folder: the service saves under the URL's
+            # name in it, as with '-o .'.
+            ([], "{here}"),
             (["-o", "/abs/x.bin"], "/abs/x.bin"),
             # A '~' the shell left as written (quoted, or after '=') is the
             # home folder, not a folder named '~' here.
@@ -1895,7 +2152,7 @@ class TestDestinationFolder:
         assert [params["output_path"] for params in sent] == [expected]
         assert f"→  {expected}" in result.output
 
-    def test_download_from_a_file_sends_each_name_in_this_folder(
+    def test_download_from_a_file_sends_this_folder_for_each(
         self, wide, sent, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.chdir(tmp_path)
@@ -1906,8 +2163,8 @@ class TestDestinationFolder:
 
         assert result.exit_code == 0, result.output
         assert [params["output_path"] for params in sent] == [
-            f"{tmp_path}/a.bin",
-            f"{tmp_path}/b.iso",
+            str(tmp_path),
+            str(tmp_path),
         ]
 
     @pytest.fixture

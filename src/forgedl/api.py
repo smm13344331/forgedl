@@ -27,6 +27,7 @@ module imports no Rich, Typer or prompt_toolkit.
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, fields
@@ -39,7 +40,6 @@ from .service.async_client import AsyncIPCClient
 from .service.client import IPCClient
 from .service.ipc import DEFAULT_TIMEOUT
 from .site_request import SiteRequest
-from .utils import filename_from_url
 
 # The requests' method names, as the service's handler knows them.
 ADD_DOWNLOAD = "ADD_DOWNLOAD"
@@ -69,8 +69,14 @@ FLUSHABLE_STATUSES = (
 # How long ``download`` gives a service it has just started before its first
 # request.
 START_SETTLE = 0.5
-# How much longer than its shutdown timeout ``service stop`` waits for the
-# service to go, and ``service restart`` before it starts a new one.
+# How long a start waits for the new service's socket (``service start``'s
+# default ``--timeout``), and at least ``service restart``'s start.
+START_TIMEOUT = 10.0
+# How long a stop lets the running downloads finish before the service pauses
+# the rest and exits, unless it is told otherwise (``service stop --timeout``).
+SHUTDOWN_TIMEOUT = _lifecycle.SHUTDOWN_TIMEOUT
+# How much longer than that the service is given to go: ``service stop``, and
+# ``service restart`` before it starts a new one.
 STOP_GRACE = 2.0
 RESTART_STOP_GRACE = 3.0
 # How often a stop looks whether the service has gone.
@@ -166,11 +172,19 @@ class DownloadInfo:
 
 @dataclass(frozen=True)
 class Added:
-    """A download the service took (``add``)."""
+    """A download the service took (``add``).
+
+    ``output_path`` is the file it saves to, as the service's reply names it
+    (an existing folder given gets the URL's file name in it); the path sent
+    when the reply names none. ``note`` is what the service says of it: why
+    it saves under a free name (``setup (1).bin``) when another download
+    holds the URL's file name; None when there is nothing to say.
+    """
 
     download_id: int
     url: str
     output_path: Path | None
+    note: str | None = None
 
 
 @dataclass(frozen=True)
@@ -237,7 +251,8 @@ class BulkItem:
     ``status`` is what was done to it (``paused``, ``resumed``, ``submitted``,
     ``skipped``, ``failed``); a verify gives ``verified`` and the flags instead
     (as :class:`Verification`'s; ``expected_size`` with ``size_mismatch``),
-    and ``error`` says why one failed.
+    and ``error`` says why one failed, or ``skipped`` with its ``reason`` for a
+    failed or cancelled download with no file.
     """
 
     download_id: int | None
@@ -388,7 +403,7 @@ def ensure_service(
 
 
 def start_service(
-    timeout: float = 10.0,
+    timeout: float = START_TIMEOUT,
     lifecycle: _lifecycle.ServiceLifecycle | None = None,
     *,
     log_level: str | None = None,
@@ -413,20 +428,28 @@ def start_service(
 
 
 def stop_service(
-    timeout: float = 5.0,
+    timeout: float = SHUTDOWN_TIMEOUT,
     lifecycle: _lifecycle.ServiceLifecycle | None = None,
     *,
     grace: float = STOP_GRACE,
 ) -> bool:
     """Ask the service to shut down, then wait for it to go.
 
-    The shutdown waits up to ``timeout`` seconds for the service's answer;
-    the service then has ``timeout + grace`` seconds to go. Returns False when
-    it was not running.
+    ``timeout`` goes with the request: the service waits up to that many
+    seconds for its running downloads to finish, then pauses the rest and
+    exits. Once it has accepted, this waits ``timeout + grace`` seconds for it
+    to go, so it never gives up while the service still waits. Returns False
+    when it was not running.
 
+    :raises ValueError: when ``timeout`` is not a number of seconds, 0 or more,
+        which the service would refuse.
     :raises ShutdownFailed: when the service did not accept the shutdown.
     :raises StopTimeout: when it was still running at the end.
     """
+    if not (math.isfinite(timeout) and timeout >= 0):
+        raise ValueError(
+            f"timeout must be a number of seconds, 0 or more, not {timeout}"
+        )
     if lifecycle is None:
         lifecycle = get_lifecycle()
     if not lifecycle.is_service_running():
@@ -514,12 +537,6 @@ async def send_ipc_request_async(method: str, params: dict) -> Reply:
     return True, result, None
 
 
-def default_output_path(url: str) -> Path:
-    """Where a download of ``url`` saves when no path is given: the URL's
-    file name in the current folder, as an absolute path."""
-    return Path.cwd() / filename_from_url(url)
-
-
 # -- the requests, defined once -------------------------------------------
 @dataclass(frozen=True)
 class _Call:
@@ -565,7 +582,13 @@ def _add(url: str, output_path: Path | None, site: SiteRequest | None = None) ->
             raise UnexpectedReply("Unknown error")
         if "download_id" not in result:
             raise ServiceRefused.from_error(result.get("error", {}))
-        return Added(result["download_id"], url, output_path)
+        saved_to = result.get("output_path")
+        return Added(
+            result["download_id"],
+            url,
+            Path(saved_to) if saved_to else output_path,
+            result.get("note"),
+        )
 
     return _Call(ADD_DOWNLOAD, params, read)
 
@@ -678,12 +701,18 @@ class ServiceAPI:
 
         A leading ``~`` in ``output_path`` names the home folder, and a
         relative path is resolved against the folder this runs in, not the
-        service's: the request and the result name the absolute path. With no ``output_path`` the request names none and the service
-        picks (the CLI and the interactive app pass
-        :func:`default_output_path`). ``site`` is what a
-        browser hands over with it (its cookies, referer and user agent),
-        which the service sends with the download's requests and keeps in
-        memory only.
+        service's: the request names the absolute path. An ``output_path``
+        that is an existing folder saves the file in it, under the URL's file
+        name: the CLI and the app send this folder without ``-o``. With no
+        ``output_path`` the request names none and the service saves under the
+        URL's file name in its own folder. ``site`` is what a browser hands
+        over with it (its cookies, referer and user agent), which the service
+        sends with the download's requests and keeps in memory only.
+
+        No two pending, downloading or paused downloads save to one file: a
+        file named that another holds is refused, and a URL's file name
+        another holds gets a free numbered name, which the result's ``note``
+        gives.
 
         :raises RequestFailed: when no reply came.
         :raises UnexpectedReply: when the reply was empty.
@@ -788,7 +817,8 @@ class ServiceAPI:
         return self._call(_bulk(BULK_RETRY_DOWNLOADS))
 
     def verify_all(self) -> BulkResult:
-        """Verify every download whose file exists."""
+        """Verify every finished download's file, skipping a failed or
+        cancelled one with no file."""
         return self._call(_bulk(BULK_VERIFY_DOWNLOADS))
 
     # -- the service ------------------------------------------------------
@@ -1104,7 +1134,6 @@ __all__ = [
     "UnexpectedReply",
     "Verification",
     "client_version",
-    "default_output_path",
     "ensure_service",
     "get_lifecycle",
     "is_running",

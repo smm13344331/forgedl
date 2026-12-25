@@ -109,10 +109,127 @@ is made.
   `3600 downloads · 3428 active`. Its list fits those being fetched before those
   waiting for a free slot, so a few running ahead of thousands queued are no longer
   pushed out by the newest queued (#61).
+- `verify --all` skips a failed or cancelled download with no file, such as a 404,
+  and names it `Skipped`, not `Missing file`: such a download made it exit 1 although
+  every file it checked passed. A completed download whose file is gone still fails
+  (#59).
+- In a colour terminal, the hint after `download` shows every `<ID>` in the same
+  cyan: Rich's highlighter read the text from the first `<` to the last `>` as one
+  tag, so `forgedl pause <ID>` showed `<ID` in bold and `forgedl cancel <ID>` only
+  its `>` (#59).
+- `verify --help` says that the download keeps an `--expected-sha256`, even one
+  whose verify failed, and that a later verify without one compares the file with
+  it; it said such a verify compares with the SHA-256 of the last passing verify, so
+  a mistyped one that kept failing an unchanged file looked like a bug (#59).
+- `cancel` of a running download leaves it cancelled, with `Cancelled by user`, and
+  `retry` starts it again; its task ended by writing it paused, over the cancel, and
+  `retry` then refused it (#38).
+- The interactive app's `clear` empties the output area, as Ctrl+L does: it left the
+  answers there and added `Output cleared.` under them (#66).
+- The interactive app's `verify` of a file that fails says why, with the file's size
+  and SHA-256, and its `info` shows the download's verification, as the CLI's `verify`
+  and `info` do: a truncated, changed or missing file printed
+  `Error verify download #N: None` (#66).
+- `service stop` and `service restart` succeed while a download runs: their
+  `--timeout` goes to the service, which lets running downloads finish that long
+  (5 s by default for `stop`, 10 s for `restart`), then pauses the rest and exits,
+  and the CLI waits for it that long and a little more. The service waited 30 s
+  whatever the timeout, so the CLI gave up first, exited 1 and left `status`
+  saying `UNRESPONSIVE`, and `restart` started no service. A paused download goes
+  on with `forgedl resume ID`, and a stop on a signal waits 5 s too (#39).
+- `download URL -o DIR`, DIR a folder that exists, saves the file in it under the
+  URL's file name, and the `Submitted` line and `info` name that file; it failed at
+  once with `File already exists and cannot be safely resumed: DIR`, which never
+  said DIR was a folder. A destination that is a folder when its download starts
+  fails with `Destination is a folder, not a file`. The interactive app's `download`
+  without `-o` no longer fails at once: the service named its file `.` (#53, #54).
+- A download paused with its chunk files under the home folder and resumed with
+  `XDG_DATA_HOME` set elsewhere removes `~/.local/share/forgedl/chunks`, and the
+  `forgedl` folder above it, when it leaves them empty; both stayed for good. One
+  that still holds something, such as another paused download's chunks, is kept
+  (#54).
+- A download in one stream (a server without byte ranges, a compressed or a chunked
+  answer) shows its bytes growing in `list` and `info` while it runs, and once
+  complete records the file's size as its downloaded bytes and its total, which
+  `list`, `info` and the end of `--watch` show. Its record kept the numbers it had
+  before the stream began: `Downloaded 0`, `Total 0` or `Unknown`, and after a cut
+  and a start over, the bytes the cut transfer held. One cut part-way with no ETag
+  or Last-Modified starts over instead of failing with `Cannot safely resume
+  existing file` (#40).
+- The file name a download takes from its URL is always one name in its folder: an
+  encoded slash (`%2F`) in the URL's last part saved the file outside the folder or
+  at the absolute path the URL named (`..%2Fx.bin` as `../x.bin`, `%2Ftmp%2Fx.bin` as
+  `/tmp/x.bin`), with `-o DIR`, without `-o`, and in the browser hand-over when the
+  browser gives no name. Such a name keeps only its last part, control characters are
+  dropped, a leading `~` becomes `_`, and a URL that leaves no name saves as
+  `download.bin`. A request with no destination saves under the URL's name in the
+  service's folder even when a folder there has that name (#84).
+- `verify --all` skips a failed or cancelled download whose destination is a folder
+  or an empty file, as it skips one with nothing there: a folder refused as the
+  destination was listed as `Error — Cannot read file: [Errno 21] Is a directory`,
+  and the empty file a server that closes before the first byte leaves as
+  `Error — Destination file is empty`, and either made it exit 1 (#77).
+- In a colour terminal, `download`'s `Submitting 1 download(s) to background
+  service.` shows only its count in cyan: Rich's highlighter read `download(s)` as a
+  call and showed `download` in bold magenta and its brackets in bold (#77).
+- `info`, in the CLI and the interactive app, shows the expected SHA-256 a download
+  keeps after a failed verify: after `verify 1 -e 000...0` failed it showed only
+  `SHA-256 checksum mismatch`, so a mistyped one was seen only by running `verify`
+  again. A bad `--expected-sha256` is refused as
+  `must be 64 hexadecimal characters`, not `64 lowercase hex characters`: upper case
+  is accepted, as the help says (#77).
+- `download --watch` ends a download cancelled, from this terminal or another, as
+  `ID 1: CANCELLED` in grey, not as a red `ID 1: FAILED: Cancelled by user`: the watch
+  counted a cancel as a failure. COMMANDS says how the watch shows each end (#77).
+- `download URL` without `-o` no longer saves into a folder named as the URL's file:
+  with `./same` a folder, `download http://host/same` saved `same/same`, where the
+  interactive app's `download` refuses it (`Destination is a folder, not a file`). The
+  CLI sent the URL's file name as the destination, which the service read as a folder
+  to save in; it now sends none, as the app does (#77).
+- `verify` and `verify --all` pass the empty file of a download of 0 bytes: a 200
+  with `Content-Length: 0` completed with a 0-byte file, but `verify --all` listed it
+  as `Error — Destination file is empty` and exited 1, and `verify 1` said the same,
+  exited 1 and marked it failed. An empty file still fails when the download has more
+  bytes or an unknown size. A verified size of 0 is read back as 0, not as unknown
+  (#77).
+- `verify` of a download refused as a folder says
+  `Destination is not a file: PATH` and gives no size: it printed
+  `Cannot read destination file for verification: [Errno 21] Is a directory: ...` and
+  `Actual size: 4,096 bytes`, the folder's own size, where `verify --all` says
+  `its destination is not a file`. `verify --all` names a completed download whose
+  destination became a folder the same way (#77).
+- A `service stop -t 0` sent while a `service stop -t 30` waits for a download stops
+  the service at once: a later stop can shorten the service's wait, never lengthen
+  it. The service kept the first timeout, so the second command gave up after 2 s
+  with `Service did not stop within timeout.` and exited 1 (#69).
+- `service restart -t 0` while a download runs pauses it and starts the new service:
+  the start waits at least 10 s, as `service start`, whatever the restart's
+  `--timeout`. It stopped the service, then gave the start 0 s, which always fails,
+  so it exited 1 with no service running (#69).
+- `service stop` and `service restart` refuse `--timeout inf` with exit 2 and say
+  why, as they refuse `nan`. It passed their check, the service refused it, and the
+  command printed only `Error: Failed to send shutdown request.` (#69).
+- The interactive app's `q`, and `exit` or `quit` in any case, such as `EXIT` or
+  `Quit`, leave the app: they printed `Exiting dashboard...` and the app stayed open,
+  as only a lower-case `exit` or `quit` left (#80).
+- The interactive app's `help` names `clear`, `download -o PATH` and
+  `exit, quit, q`, and its first row shows `help [cmd]`, not `help` and a gap where
+  Rich read `[cmd]` as a tag. `help COMMAND`, such as `help verify` or `help q`,
+  shows only that command's rows, and an unknown one says so; it showed the whole
+  help (#80).
+- Two downloads to one destination at once no longer both end completed with one
+  file, the one that ended last having replaced the other's. While a download is
+  pending, downloading or paused, an `-o` naming its file is refused with
+  `PATH is already the destination of download 3 (pending)`, and a URL's file name
+  it holds (without `-o`, an `-o` folder, each URL of `download -i`) is saved under
+  the first free numbered name, `setup (1).bin`, which `download` and the app say. A
+  retry or a resume whose destination another download holds is refused (#41).
 - `forgedl download` saves a relative `-o` path and the default file name in the
   folder it runs in, as does the interactive app's `download`, and sends the service
-  the absolute path, which `info` shows. They were saved in the folder the service
-  was started from, `info` showed the path with no folder, and a file of the same
-  name there made the download fail as `File already exists` (#37).
+  the absolute path, which the `Submitted` line, `list` and `info` show. They were
+  saved in the folder the service was started from, `info` showed the path with no
+  folder, and a file of the same name there made the download fail as
+  `File already exists`. Without `-o`, the command's folder is sent, as with `-o .`,
+  so a folder of the URL's name there is still refused, never saved in (#37).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

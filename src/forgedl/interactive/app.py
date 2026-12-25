@@ -50,18 +50,24 @@ from rich.text import Text
 
 from ..api import (
     AsyncEventStream,
+    DownloadInfo,
     DownloadNotFound,
     ServiceError,
     ServiceRefused,
     UnexpectedReply,
-    default_output_path,
+    Verification,
     get_lifecycle,
 )
 from ..markup import escape
 from ..models import DownloadStatus
-from ..utils import read_url_file
+from ..utils import format_time, read_url_file
 from .app_state import AppSnapshot, AppState, DownloadView
-from .command_interface import CommandExecutorProtocol, CommandInterface, ParsedCommand
+from .command_interface import (
+    ALIASES,
+    CommandExecutorProtocol,
+    CommandInterface,
+    ParsedCommand,
+)
 from .producer import ServiceProducer
 
 logger = logging.getLogger(__name__)
@@ -106,7 +112,8 @@ def _local_feedback(parsed: ParsedCommand):
     if parsed.command == "help":
         return _help_feedback(parsed)
     if parsed.command == "clear":
-        return _text_rich("[dim]Output cleared.[/]")
+        # Nothing to show: the dashboard empties its output area (_on_enter).
+        return Text()
     if parsed.command in ("exit", "quit"):
         return _text_rich("[yellow]Exiting dashboard...[/]")
     return None
@@ -209,13 +216,16 @@ class CommandExecutor(CommandExecutorProtocol):
                 return _text_rich(f"[red]No valid URLs in:[/] {escape(input_file)}", "red")
             added = 0
             errors: list[str] = []
+            notes: list[str] = []
             for u in urls:
-                fb = await self._submit_one(u, output)
+                fb = await self._submit_one(u, output, notes)
                 if fb is None:
                     added += 1
                 else:
                     errors.append(fb.plain if hasattr(fb, "plain") else str(fb))
             msg = f"[green]Added {added} download(s) from {escape(input_file)}.[/]"
+            if notes:
+                msg += "\n" + "\n".join(notes)
             if errors:
                 msg += "\n" + "\n".join(errors[:5])
             return _text_rich(msg)
@@ -224,30 +234,38 @@ class CommandExecutor(CommandExecutorProtocol):
             return _text_rich("[red]No URL provided.[/]", "red")
         added = 0
         errors: list[str] = []
+        notes: list[str] = []
         for u in positional:
-            fb = await self._submit_one(u, output)
+            fb = await self._submit_one(u, output, notes)
             if fb is None:
                 added += 1
             else:
                 errors.append(fb.plain if hasattr(fb, "plain") else str(fb))
         msg = f"[green]Added {added} download(s).[/]"
+        if notes:
+            msg += "\n" + "\n".join(notes)
         if errors:
             msg += "\n" + "\n".join(errors[:5])
         return _text_rich(msg)
 
-    async def _submit_one(self, url: str, output: str | None):
-        """Submit a single download. Returns None on success, a feedback Text on error.
+    async def _submit_one(self, url: str, output: str | None, notes: list[str]):
+        """Submit a single download. Returns None on success, a feedback Text on
+        error. The service's note on a download it took (the free name it saves
+        under when another download holds the URL's, #41) goes on ``notes``.
 
         The file is in the folder the app runs in, not the service's: with no
-        ``-o`` it is the URL's file name there, and add() sends it absolute.
+        ``-o`` it is the URL's file name there, as with ``-o .``, and add()
+        sends the path absolute (#37).
         """
-        path = Path(output) if output else default_output_path(url)
+        path = Path(output) if output else Path(".")
         try:
-            await self._producer.api.add(url, path)
+            added = await self._producer.api.add(url, path)
         except UnexpectedReply:
             return _text_rich("[red]Error:[/] Unexpected empty response", "red")
         except ServiceError as exc:
             return _text_rich(f"[red]Error:[/] {exc}", "red")
+        if added.note:
+            notes.append(f"[yellow]{escape(added.note)}[/]")
         # Success: signal by returning None.
         return None
 
@@ -292,6 +310,7 @@ class CommandExecutor(CommandExecutorProtocol):
             lines.append(f"  Total: {dl.total_bytes:,} bytes")
         if dl.error:
             lines.append(f"  Error: {escape(str(dl.error))}")
+        lines.extend(_verification_lines(dl))
         return _text_rich("\n".join(lines))
 
     # -- mutations -------------------------------------------------------
@@ -320,8 +339,8 @@ class CommandExecutor(CommandExecutorProtocol):
             return _text_rich(f"[red]Error {parsed.command} download #{download_id}:[/] {exc}", "red")
         else:
             if parsed.command == "verify":
-                success = bool(result.verified)
-            elif result.status is None:
+                return _verify_feedback(download_id, result)
+            if result.status is None:
                 return _text_rich(f"[yellow]{parsed.command} #{download_id}: no confirmation[/]", "yellow")
             elif parsed.command in ("pause",):
                 success = result.status == "paused"
@@ -332,14 +351,9 @@ class CommandExecutor(CommandExecutorProtocol):
             elif parsed.command in ("retry",):
                 success = result.status == "scheduled"
         if success:
-            if parsed.command == "verify":
-                sha = escape(str(result.sha256 or ""))
-                return _text_rich(f"[green]Verified download #{download_id}:[/] SHA-256={sha}", "green")
             return _text_rich(f"[green]{parsed.command.capitalize()} download #{download_id}[/]", "green")
-        return _text_rich(
-            f"[red]Error {parsed.command} download #{download_id}:[/] {escape(str(msg)) or 'unknown error'}",
-            "red",
-        )
+        reason = escape(str(msg)) if msg else "unknown error"
+        return _text_rich(f"[red]Error {parsed.command} download #{download_id}:[/] {reason}", "red")
 
     # -- flush / help ----------------------------------------------------
     async def _run_flush(self, parsed: ParsedCommand, interface: CommandInterface):
@@ -362,30 +376,150 @@ class CommandExecutor(CommandExecutorProtocol):
         return _text_rich(f"[yellow]Would delete {completed_count} completed download record(s)[/]", "yellow")
 
 
+def _verify_feedback(download_id: int, result: Verification) -> Text:
+    """A verify's answer, as the CLI's ``verify`` gives it: a file that fails
+    says why, with its size and SHA-256."""
+    if result.verified:
+        sha = escape(str(result.sha256 or ""))
+        return _text_rich(f"[green]Verified download #{download_id}:[/] SHA-256={sha}", "green")
+    if result.verified is None:
+        return _text_rich(f"[yellow]verify #{download_id}: no confirmation[/]", "yellow")
+    reason = escape(str(result.verification_error or "Verification failed"))
+    lines = [f"[red]Download #{download_id} verification failed:[/] {reason}"]
+    if result.actual_size is not None:
+        lines.append(f"  Actual size: {result.actual_size:,} bytes")
+    sha = escape(str(result.sha256 or ""))
+    if sha and result.sha256_changed and result.stored_sha256:
+        lines.append(f"  Calculated SHA-256: {sha}")
+        lines.append(f"  Stored SHA-256:     {escape(result.stored_sha256)}")
+    elif sha and result.expected_sha256:
+        lines.append(f"  Calculated SHA-256: {sha}")
+        lines.append(f"  Expected SHA-256:   {escape(result.expected_sha256)}")
+    elif sha:
+        lines.append(f"  SHA-256: {sha}")
+    return _text_rich("\n".join(lines), "red")
+
+
+def _verification_lines(dl: DownloadInfo) -> list[str]:
+    """A download's verification in ``info``, as the CLI's ``info`` gives it:
+    a verify that failed shows why, never VERIFIED, even when an earlier one
+    passed, and the expected SHA-256 the download keeps."""
+    if dl.verification_error:
+        lines = [
+            "  Verification:",
+            "    Status: [red]FAILED[/]",
+            f"    Verification error: {escape(str(dl.verification_error))}",
+        ]
+        if dl.expected_sha256:
+            lines.append(f"    Expected SHA-256: {escape(dl.expected_sha256)}")
+        if dl.verified_at:
+            lines.append(f"    Last passed: {format_time(dl.verified_at)}")
+        return lines
+    if not dl.verified_at:
+        return ["  Verification: Not performed"]
+    lines = [
+        "  Verification:",
+        "    Status: [green]VERIFIED[/]",
+        f"    Verified at: {format_time(dl.verified_at)}",
+    ]
+    if dl.sha256:
+        lines.append(f"    SHA-256: {escape(dl.sha256)}")
+    if dl.actual_size:
+        lines.append(f"    Actual size: {dl.actual_size:,} bytes")
+    if dl.sha256 and dl.expected_sha256:
+        if dl.sha256 == dl.expected_sha256:
+            lines.append("    Checksum match: [green]YES[/]")
+        else:
+            lines.append("    Checksum match: [red]NO[/]")
+            lines.append(f"    Expected: {escape(dl.expected_sha256)}")
+    return lines
+
+
+# The app's help, by section: each row is the command it shows (None for a
+# key), its usage and what it does. ``help CMD`` shows the rows of CMD.
+_HELP_SECTIONS: tuple[tuple[str, tuple[tuple[str | None, str, str], ...]], ...] = (
+    (
+        "General",
+        (
+            ("help", "help [cmd]", "Show this help or command-specific help"),
+            ("list", "list", "List all downloads with status"),
+            ("info", "info <ID>", "Show detailed info for download ID"),
+            ("clear", "clear", "Clear command output"),
+            ("exit", "exit, quit, q", "Exit dashboard"),
+        ),
+    ),
+    (
+        "Download Management",
+        (
+            (
+                "download",
+                "download <URL>",
+                "Add a new download (or paste a bare URL)",
+            ),
+            (
+                "download",
+                "download -o PATH <URL>",
+                "Save it to PATH, or in PATH if a folder",
+            ),
+            (
+                "download",
+                "download -i FILE",
+                "Batch-add downloads from a .txt URL file",
+            ),
+            ("pause", "pause <ID>", "Pause a download"),
+            ("resume", "resume <ID>", "Resume a paused download"),
+            ("cancel", "cancel <ID>", "Cancel a download"),
+            ("retry", "retry <ID>", "Retry a failed/cancelled download"),
+            ("verify", "verify <ID>", "Verify a completed download"),
+        ),
+    ),
+    (
+        "Administration",
+        (("flush", "flush [-c|-a]", "Delete download records from database"),),
+    ),
+    (
+        "Navigation",
+        (
+            (None, "Tab", "Complete command / URL"),
+            (None, "Up/Down", "Navigate command history"),
+            (None, "Ctrl+L", "Clear command output"),
+            (None, "Ctrl+C", "Exit dashboard"),
+        ),
+    ),
+)
+
+_HELP_WIDTH = 2 + max(len(usage) for _, rows in _HELP_SECTIONS for _, usage, _ in rows)
+
+
+def _help_row(usage: str, what: str) -> str:
+    """One row of the help, as markup: a usage such as ``help [cmd]`` is not
+    read as a tag (#80)."""
+    return f"  {escape(usage.ljust(_HELP_WIDTH))}{what}"
+
+
 def _help_feedback(parsed: ParsedCommand):
-    help_text = (
-        "\n[bold]Forge-DL Dashboard Commands:[/]\n"
-        "\n[bold]General:[/]\n"
-        "  help [cmd]        Show this help or command-specific help\n"
-        "  list              List all downloads with status\n"
-        "  info <ID>         Show detailed info for download ID\n"
-        "\n[bold]Download Management:[/]\n"
-        "  download <URL>    Add a new download (or paste a bare URL)\n"
-        "  download -i FILE  Batch-add downloads from a .txt URL file\n"
-        "  pause <ID>        Pause a download\n"
-        "  resume <ID>       Resume a paused download\n"
-        "  cancel <ID>       Cancel a download\n"
-        "  retry <ID>        Retry a failed/cancelled download\n"
-        "  verify <ID>       Verify a completed download\n"
-        "\n[bold]Administration:[/]\n"
-        "  flush [-c|-a]     Delete download records from database\n"
-        "\n[bold]Navigation:[/]\n"
-        "  Tab               Complete command / URL\n"
-        "  Up/Down           Navigate command history\n"
-        "  Ctrl+L            Clear command output\n"
-        "  Ctrl+C / exit     Exit dashboard\n"
-    )
-    return _text_rich(help_text)
+    """The whole help, or with command names the rows of each (#80)."""
+    if parsed.args:
+        lines = []
+        for name in parsed.args:
+            command = ALIASES.get(name.lower(), name.lower())
+            rows = [
+                _help_row(usage, what)
+                for _, section in _HELP_SECTIONS
+                for shown, usage, what in section
+                if shown == command
+            ]
+            unknown = (
+                f"[red]Unknown command: '{escape(name)}' "
+                "(type 'help' for commands)[/]"
+            )
+            lines.extend(rows or [unknown])
+        return _text_rich("\n".join(lines))
+    lines = ["", "[bold]Forge-DL Dashboard Commands:[/]"]
+    for title, rows in _HELP_SECTIONS:
+        lines += ["", f"[bold]{title}:[/]"]
+        lines += [_help_row(usage, what) for _, usage, what in rows]
+    return _text_rich("\n".join(lines) + "\n")
 
 
 # ---------------------------------------------------------------------------
@@ -467,13 +601,19 @@ class InteractiveDashboard:
     def _on_enter(self, buf) -> None:
         """Buffer accept-handler: pressing Enter submits the command."""
         text = self.command.text
+        command = self.command.parse(text).command
         result = self.command.submit()
+        if command == "clear":
+            # A typed 'clear' empties the output area, as Ctrl+L does.
+            self._clear_output()
+            return
         if result is not None:
             feedback_text = getattr(result, "plain", getattr(result, "text", "")) or ""
             if feedback_text.strip():
                 self._emit_feedback(result)
-        # Check exit after a successful submit (buffer was cleared by submit).
-        if text.strip() in ("exit", "quit"):
+        # The parsed command, as for its answer: q, quit and exit in any case
+        # leave, as they say they do (#80).
+        if command == "exit":
             self._request_exit(None)
 
     # -- layout ----------------------------------------------------------

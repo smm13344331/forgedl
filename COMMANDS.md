@@ -60,13 +60,14 @@ service when it is not running, and returns once the service has taken the downl
 | Argument or option | What it does |
 |--------------------|--------------|
 | `URL` | The HTTP or HTTPS URL to download. |
-| `-o`, `--output PATH` | The file to save it to. Only with a single URL. |
+| `-o`, `--output PATH` | The file to save it to, or a folder that exists to save it in. Only with a single URL. |
 | `-i`, `--input-file PATH` | A text file of URLs, one per line. Empty lines and lines starting with `#` are skipped. |
 | `-w`, `--watch` | Show each download's progress until every one has finished. |
 
 ```bash
 forgedl download https://example.com/file.zip
 forgedl download https://example.com/file.zip -o ~/Downloads/file.zip
+forgedl download https://example.com/file.zip -o ~/Downloads
 forgedl download -i urls.txt
 forgedl download https://example.com/file.zip --watch
 ```
@@ -77,24 +78,48 @@ forgedl download https://example.com/file.zip --watch
   whole file before anything is added: `Error: Invalid URL on line(s): 3`.
 - Without `--output`, the file is named after the URL's last path segment
   (`file.zip`), or `download.bin` when the URL has none, in the folder the command
-  runs in. A relative `--output` path is resolved against that folder too, never the
-  folder the service was started from; an absolute one is used as given. A path that
-  starts with `~` names the home folder, also when the shell leaves the `~` as written
-  (`--output=~/file.zip`). The service gets the absolute path, and `list` and `info`
-  show it.
+  runs in, as with `-o .`. A folder of that name in the way is refused
+  (`Destination is a folder, not a file`), as in the interactive app; the file is
+  never saved inside it (#77).
+- A relative `--output` path is resolved against the folder the command runs in,
+  never the folder the service was started from; an absolute one is used as given. A
+  path that starts with `~` names the home folder, also when the shell leaves the `~`
+  as written (`--output=~/file.zip`). The service gets the absolute path, and `list`
+  and `info` show it (#37).
 - The command prints one line per URL: `Submitted ID 3: URL → PATH`, with the absolute
   path, or `Failed` with the reason. If any URL failed, it exits 1, and `--watch` does
   not start.
 - A destination that already holds a non-empty file is not overwritten: unless the
   download can resume that file (it has the server's ETag or Last-Modified), it fails
   with `File already exists and cannot be safely resumed: PATH`, which `info` shows.
+- No two downloads that may still write a file save to one destination (#41). While a
+  download is pending, downloading or paused, an `--output` that names its file is
+  refused: `Failed URL: PATH is already the destination of download 3 (pending)`, and
+  the command exits 1. A file name taken from the URL (without `--output`, with an
+  `--output` folder, and for each URL of `--input-file`) that such a download holds
+  is saved under the first free numbered name instead, and a line under its
+  `Submitted` line says so: `/home/me/setup.bin is already the destination of
+  download 3 (pending): saved as setup (1).bin`. So two URLs of one name in a URL file, or one
+  URL twice, save two files. Once the other download has ended, its file is in the
+  way as above.
+- An `--output` that names a folder that exists saves the file in it, under the name
+  it would get without `--output`: `-o ~/Downloads` saves `~/Downloads/file.zip`, and
+  the `Submitted` line, `list` and `info` name that file. A file of that name already
+  in the folder is treated as above (#54).
 
 With `--watch` (`-w`), Ctrl+C stops watching and the downloads go on in the
 background. If the service closes the connection, the watch stops and says so. The
 watch reads the service's event stream, the same one the interactive app reads: a
 download's bar follows its progress, sent up to 10 times a second (the
 `progress_interval_ms` setting, 100 to 200 ms, in `config.toml`), and it ends when the
-download completes, fails, is cancelled or is removed.
+download completes, fails, is cancelled or is removed. A download in one stream (a
+server without byte ranges, a compressed or a chunked answer) moves the bar as it
+arrives too, with no total until it completes when the server gave no size; a
+completed download's bar ends on its file's size. A download that fails, or whose
+record is removed, ends as `ID 1: FAILED:` and the reason, in red. One cancelled, from
+this terminal or another (`forgedl cancel 1`), ends as `ID 1: CANCELLED`, in grey, as a
+cancel is no failure. The watch stops once every download's bar has ended, and exits
+0 however they ended.
 
 ## Queries
 
@@ -109,18 +134,24 @@ last verify failed, `✓` verified, `?` completed but not verified, `-` otherwis
 bytes downloaded, the total, and the destination. With no records it prints
 `No downloads found.`
 
+A running download shows the bytes it has so far, as the watch does; a completed one
+shows its file's size as both its bytes downloaded and its total.
+
 ### `forgedl info`
 
 ```
 forgedl info DOWNLOAD_ID
 ```
 
-Show one download: its ID, URL, destination, status, bytes downloaded, total
-(`Unknown` when the server did not say), its error (`None` when it has none), and when
-it was created and last updated. A verified download also shows when it was verified,
-its SHA-256 and size, and whether it matched an expected checksum. One whose last
-verify failed shows `Status: FAILED` under `Verification:`, the verification error,
-and when a verify last passed, if one did. Another shows
+Show one download: its ID, URL, destination, status, bytes downloaded (so far, while
+it runs), total (`Unknown` when the server did not say and the download has not
+completed; a completed download's total is its file's size), its error (`None` when
+it has none), and when it was created and last updated. A verified download also
+shows when it was verified, its SHA-256 and size, and whether it matched an expected
+checksum. One whose last verify failed shows `Status: FAILED` under `Verification:`,
+the verification error, the expected SHA-256 the download keeps, if it has one
+(`Expected SHA-256: ...`, the one the next verify compares with, so a mistyped one
+shows here), and when a verify last passed, if one did. Another shows
 `Verification: Not performed`. The times are the local date and time, as
 `2026-12-24 18:05:29`, and `Unknown` when the service has none.
 
@@ -198,8 +229,13 @@ Resume a paused download. The chunks it finished are kept, and an unfinished chu
 goes on after the bytes it kept, when the server's file has not changed (see
 [ARCHITECTURE.md](ARCHITECTURE.md#55-resuming-a-download)).
 
+A download whose destination another pending, downloading or paused download saves to
+is not resumed: `Cannot resume: PATH is already the destination of download 4
+(pending)`, and the command exits 1 (#41).
+
 - `-a`, `--all`: resume every paused download. One already running is skipped
-  (`already active`).
+  (`already active`), and so is one whose destination another download holds, with
+  that reason.
 - `-y`, `--yes`: leave out the notice of `--all`.
 
 ### `forgedl cancel`
@@ -209,9 +245,9 @@ forgedl cancel DOWNLOAD_ID
 ```
 
 Cancel a download that is pending, downloading or paused. Its record stays, as
-cancelled, with the error `Cancelled by user`, and `retry` can start it again.
-Cancelling a running download leaves it paused today, and `retry` then refuses it
-(#38).
+cancelled, with the error `Cancelled by user`, and `retry` can start it again. A
+running download stays cancelled once its transfer has stopped, with the bytes it
+had (#38).
 
 ### `forgedl retry`
 
@@ -225,10 +261,13 @@ once.
 A destination that holds a non-empty file the download cannot resume (it has no ETag
 or Last-Modified from the server) is not overwritten: the retry is refused with
 `Cannot retry: destination file 'NAME' exists and cannot be safely resumed. Delete or
-rename the file to retry.`, and exits 1.
+rename the file to retry.`, and exits 1. So is one whose destination another pending,
+downloading or paused download saves to: `Cannot retry: PATH is already the
+destination of download 4 (pending)` (#41).
 
 - `-a`, `--all`: retry every failed or cancelled download. One with no URL fails, and
-  one already running or whose destination cannot be resumed is skipped.
+  one already running, whose destination cannot be resumed, or whose destination
+  another download holds (one retried before it among them, say) is skipped.
 - `-y`, `--yes`: leave out the notice of `--all`.
 
 ### `forgedl verify`
@@ -240,7 +279,11 @@ forgedl verify [OPTIONS] [DOWNLOAD_ID]
 Check a download's file and record the result. The download must not be pending,
 downloading or verifying. The check:
 
-1. the file exists, can be read and is not empty;
+1. the file exists, is a file (a folder, such as one refused as the destination, is
+   `Destination is not a file: PATH`, with no size), can be read and is not empty,
+   unless the download's file has 0 bytes (a server's 200 with `Content-Length: 0`):
+   such an empty file is the download's, and is checked as any other
+   (`Destination file is empty` otherwise);
 2. its SHA-256 is computed;
 3. its size is the download's size, when that is known, or else the size its last
    passing verify recorded;
@@ -262,14 +305,27 @@ verify compares with the ones the last passing verify recorded. The reasons:
   one, verify it with its `--expected-sha256`.
 
 - `-e`, `--expected-sha256 TEXT`: the SHA-256 the file must have, 64 hexadecimal
-  characters. Another value is refused.
+  characters in upper or lower case. Another value is refused with
+  `Invalid expected SHA-256: must be 64 hexadecimal characters`. The download keeps
+  it, in lower case, even when the verify fails, and a later verify without one
+  compares with it until another is given; `info` shows it after a failed verify.
 - `-a`, `--all`: verify every download that is completed, verified, failed or
   cancelled, with the same checks. A download that passes is made verified, and one
   that fails a size or SHA-256 check is made failed with the reason, as above. It
-  names each download that failed and why, and exits 1 when one or more failed.
-  Its summary counts the verified, the checksum
-  mismatches (an expected or a stored SHA-256), the size mismatches, the missing
-  files, the files that cannot be read, the ineligible downloads and the errors.
+  names each download that failed and why, and exits 1 when one or more failed. A
+  failed or cancelled download with no file of its own at its destination has nothing
+  to check: it is listed as `Skipped — the download failed and has no file` (or
+  `was cancelled`), left as it was, and does not make the command exit 1. That is one
+  with nothing there, such as a 404 or one cancelled before it wrote a file, one whose
+  destination is a folder (`... and its destination is not a file`) and one that left
+  an empty file, as when the server closed before the first byte
+  (`... and its file is empty`); a download of 0 bytes is checked, and its empty file
+  passes. A completed or verified download whose file is gone is a missing file, and
+  fails, and one whose file is empty (when the download has more than 0 bytes) is an
+  error. Its summary counts the verified, the
+  checksum mismatches (an expected or a stored SHA-256), the size mismatches, the
+  missing files, the files that cannot be read, the ineligible downloads, the
+  skipped ones with no file and the errors.
 - `-y`, `--yes`: leave out the notice of `--all`.
 
 ```bash
@@ -347,14 +403,17 @@ forgedl service stop [OPTIONS]
 
 Ask the service to stop, and wait for it to go.
 
-- `-t`, `--timeout FLOAT`: how many seconds to wait for the service to accept the
-  request (default 5). Once it has, the command waits that long and 2 seconds more
-  for the service to go.
+- `-t`, `--timeout FLOAT`: how many seconds the service lets its running downloads
+  finish (default 5, 0 or more; `inf` and `nan` are refused with exit code 2, as a
+  negative number is). It then pauses the rest and exits. The command waits
+  that long and 2 seconds more for the service to go. A stop sent while another one
+  waits can shorten the service's wait, never lengthen it: `forgedl service stop -t
+  0` stops a service that a `service stop -t 30` still waits on at once.
 
-The service waits up to 30 seconds for its running downloads to finish, then pauses
-the rest and exits. While a download runs, the command gives up first: it prints
-`Error: Service did not stop within timeout.` and exits 1 (#39). When the service is
-not running, it says so and exits 0.
+A download the stop paused goes on with `forgedl resume ID` once a service runs
+again; the service does not resume it by itself. When the service is still running
+at the end of the wait, the command prints `Error: Service did not stop within
+timeout.` and exits 1. When the service is not running, it says so and exits 0.
 
 ### `forgedl service restart`
 
@@ -365,12 +424,17 @@ forgedl service restart [OPTIONS]
 Stop the service if it runs, then start a new one. It never starts a second service
 while the first is still running.
 
-- `-t`, `--timeout FLOAT`: how many seconds to wait for each step (default 10).
+- `-t`, `--timeout FLOAT`: how many seconds to wait for each step (default 10, 0 or
+  more): the stop, as `service stop --timeout` (the command waits 3 seconds more for
+  the service to go), then the new service's start, which waits at least 10 seconds,
+  as `service start`, so `-t 0` pauses running downloads at once and still starts the
+  new service.
 - `--log-level LEVEL`: as for `service start`: `forgedl service restart --log-level
   debug` brings a running service back with a debug log.
 
-Like `service stop`, it fails while a download runs (#39). A restart is how a change
-to `config.toml` takes effect.
+As with `service stop`, a download still running when the stop's wait ends is
+paused, and `forgedl resume ID` goes on with it on the new service. A restart is how
+a change to `config.toml` takes effect.
 
 ### `forgedl service status`
 
