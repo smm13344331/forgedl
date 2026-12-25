@@ -28,6 +28,10 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
   downloads in one stream.
 - Every request asks for the file's own bytes (`Accept-Encoding: identity`), so a
   server that compresses its answers downloads the right file (#13).
+- A download in one stream (a server without byte ranges, a compressed or a chunked
+  answer) shows its bytes growing in `--watch`, the app and `list` while it runs, and
+  records the file's size as its downloaded bytes and its total once complete; one cut
+  part-way starts over from byte 0, with a validator or without (#40).
 - Pause and resume: a resumed download keeps its completed chunks, and an unfinished
   chunk goes on after the bytes it kept, when the server's file is unchanged (ETag or
   Last-Modified); otherwise it starts over (#43).
@@ -163,7 +167,6 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
 | Issue | What is broken |
 |-------|----------------|
 | #37 | A relative `-o` path and the default file name are saved in the service's folder, not the folder the command runs in. |
-| #40 | Downloads from servers without byte ranges show no progress and are recorded as 0 bytes. |
 | #41 | Two downloads to the same destination at once both report completed; one file replaces the other. |
 | #42 | A download in chunks shows no progress and no speed until a chunk ends. |
 | #45 | `pause --all` skips every running download and pauses none. |

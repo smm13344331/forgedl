@@ -1,0 +1,338 @@
+"""Downloads sent in one stream (#40): no byte ranges, gzip, chunked.
+
+A server that ignores ``Range``, compresses its answer or sends it chunked
+with no ``Content-Length`` is downloaded in one stream from byte 0. Its
+progress must move while the stream arrives (on the event stream, in
+``download --watch``'s bar and in ``list``), and its completed record must
+hold the file it wrote: downloaded bytes and total equal to the file's size.
+
+The tests run the service with the real downloader against a local server
+that sends the file slowly, as the event stream's tests do; the last ones run
+the downloader alone and read its database.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import gzip
+import io
+import random
+import time
+from pathlib import Path
+
+import pytest
+from aiohttp import web
+from rich.console import Console
+
+from forgedl.cli import WatchProgressHandler
+from forgedl.database import DownloadDatabase
+from forgedl.downloader import DownloadManager
+from forgedl.models import Download, DownloadConfig, DownloadStatus
+from forgedl.progress import DownloadProgress, ProgressCallbacks
+from forgedl.service.download_handler import DownloadService
+from forgedl.service.events import EventDecoder, EventType, StreamState
+from forgedl.service.ipc import IPCServer
+from forgedl.service.lifecycle import ServiceLifecycle
+
+from .test_telemetry_e2e import Subscriber, _add_download, _of, _request
+
+# Random bytes: gzip cannot shrink them, so the compressed answer streams in
+# as many slices as the others.
+PAYLOAD = random.Random(40).randbytes(2 * 1024 * 1024)
+COMPRESSED = gzip.compress(PAYLOAD, mtime=0)
+SLICE = 64 * 1024
+PAUSE = 0.02  # seconds between two slices: about 0.7 s for the file
+CUT = 300_000  # bytes the first transfer of /cut/ sends before it drops
+ETAG = '"one-stream"'
+LAST_MODIFIED = "Wed, 21 Oct 2026 07:28:00 GMT"
+
+# The kinds of answer sent in one stream.
+KINDS = ["norange", "gzip", "chunked"]
+
+
+class OneStreamServer:
+    """Serves :data:`PAYLOAD` at ``/<kind>/<name>``, always whole (a 200,
+    whatever ``Range`` asks), in slices with a pause between them:
+
+    - ``norange``: its ``Content-Length``, an ETag and a Last-Modified date,
+      no ``Accept-Ranges``;
+    - ``gzip``: ``Content-Encoding: gzip`` and the compressed stream's length;
+    - ``chunked``: ``Transfer-Encoding: chunked`` and no ``Content-Length``;
+    - ``cut``: as ``norange``, but the first transfer (a GET that is not the
+      one-byte range probe) drops after :data:`CUT` bytes;
+    - ``cut-plain``: as ``cut``, with no ETag and no Last-Modified date.
+    """
+
+    def __init__(self) -> None:
+        self.transfers: dict[str, int] = {}
+        self._runner: web.AppRunner | None = None
+        self.base = ""
+
+    async def start(self) -> OneStreamServer:
+        app = web.Application()
+        app.router.add_get("/{kind}/{name}", self.handle)
+        # A transfer still streaming at the end is cut off, not waited for.
+        self._runner = web.AppRunner(app, shutdown_timeout=1.0)
+        await self._runner.setup()
+        site = web.TCPSite(self._runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        self.base = f"http://127.0.0.1:{port}"
+        return self
+
+    async def stop(self) -> None:
+        if self._runner is not None:
+            await self._runner.cleanup()
+
+    def url(self, kind: str, name: str = "file.bin") -> str:
+        return f"{self.base}/{kind}/{name}"
+
+    async def handle(self, request: web.Request) -> web.StreamResponse:
+        kind = request.match_info["kind"]
+        body = COMPRESSED if kind == "gzip" else PAYLOAD
+        headers = {"Content-Type": "application/octet-stream"}
+        if kind != "chunked":
+            headers["Content-Length"] = str(len(body))
+        if kind == "gzip":
+            headers["Content-Encoding"] = "gzip"
+        if kind in ("norange", "cut"):
+            headers["ETag"] = ETAG
+            headers["Last-Modified"] = LAST_MODIFIED
+
+        transfer = request.headers.get("Range") != "bytes=0-0"
+        cut = False
+        if transfer:
+            self.transfers[kind] = self.transfers.get(kind, 0) + 1
+            cut = kind.startswith("cut") and self.transfers[kind] == 1
+
+        response = web.StreamResponse(headers=headers)
+        if kind == "chunked":
+            response.enable_chunked_encoding()
+        await response.prepare(request)
+        if request.method == "HEAD":
+            return response
+
+        sent = 0
+        try:
+            for offset in range(0, len(body), SLICE):
+                piece = body[offset : offset + SLICE]
+                if cut and sent + len(piece) > CUT:
+                    await response.write(piece[: CUT - sent])
+                    break
+                await response.write(piece)
+                sent += len(piece)
+                await asyncio.sleep(PAUSE)
+        except ConnectionResetError:
+            return response  # the client stopped reading: the range probe
+        if cut:
+            await asyncio.sleep(0.05)  # the client takes the bytes sent
+            raise ConnectionResetError("the link drops")
+        return response
+
+
+@pytest.fixture
+async def server():
+    one_stream = await OneStreamServer().start()
+    yield one_stream
+    await one_stream.stop()
+
+
+@pytest.fixture
+async def service(tmp_path):
+    """The service with its IPC server on this test's loop, its database in
+    the test's own data folder."""
+    runtime = tmp_path / "rt"
+    runtime.mkdir(parents=True, exist_ok=True)
+    lifecycle = ServiceLifecycle(str(runtime))
+    assert lifecycle.acquire_singleton_lock()
+    svc = DownloadService(lifecycle, runtime)
+    await svc.initialize()
+    ipc = IPCServer(lifecycle.get_socket_path(), lambda: svc, stream=svc.stream)
+    await ipc.start()
+    asyncio.ensure_future(ipc.run())
+    await asyncio.sleep(0.3)  # let the server settle
+    yield lifecycle
+    try:
+        await svc.shutdown()
+    finally:
+        ipc.stop()
+        lifecycle.release_singleton_lock()
+
+
+async def _record(lifecycle, download_id: int) -> dict:
+    """The download's record as ``info`` gets it."""
+    reply = await _request(
+        lifecycle, "get", "GET_DOWNLOAD", {"download_id": download_id}
+    )
+    return reply["result"]["download"]
+
+
+async def _listed(lifecycle, download_id: int) -> dict:
+    """The download's record as ``list`` gets it."""
+    reply = await _request(lifecycle, "list", "LIST_DOWNLOADS", {})
+    [record] = [d for d in reply["result"]["downloads"] if d["id"] == download_id]
+    return record
+
+
+async def _list_while_running(lifecycle, download_id: int, seen: list[int]) -> None:
+    """Ask for the list until the download stops running, keeping the bytes
+    it shows for the download while it runs."""
+    while True:
+        record = await _listed(lifecycle, download_id)
+        if record["status"] not in ("pending", "downloading"):
+            return
+        seen.append(record["downloaded_bytes"])
+        await asyncio.sleep(0.05)
+
+
+def _assert_holds_the_file(record: dict, path: Path) -> None:
+    """The record's downloaded bytes and total are the file's size."""
+    assert path.read_bytes() == PAYLOAD
+    size = path.stat().st_size
+    assert record["status"] == "completed"
+    assert record["downloaded_bytes"] == size
+    assert record["total_bytes"] == size
+    assert record["progress"] == 100.0
+
+
+def _moved(values: list[int]) -> bool:
+    """Whether the bytes grew at least twice past 0, never going back."""
+    shown = [v for v in values if v > 0]
+    return len(set(shown)) >= 2 and shown == sorted(shown)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+async def test_progress_moves_and_the_record_holds_the_file(
+    service, server, tmp_path, kind
+):
+    """The stream's progress updates and the list show the bytes growing
+    while the stream arrives; once complete, the stream's last record, the
+    list and the info hold the file's size, as downloaded bytes and total."""
+    sub = await Subscriber.open(service)
+    dl_id = await _add_download(service, server.url(kind), tmp_path, f"{kind}.bin")
+    listed: list[int] = []
+    lister = asyncio.create_task(_list_while_running(service, dl_id, listed))
+    await sub.until(_of(dl_id, EventType.COMPLETED, EventType.ERROR))
+    await sub.close()
+    await lister
+
+    events = [EventDecoder(log=pytest.fail).decode(m) for m in sub.messages]
+    running = [
+        e.body.downloaded_bytes
+        for e in events
+        if e.type is EventType.PROGRESS
+        and e.body.download_id == dl_id
+        and e.body.status == "downloading"
+    ]
+    assert _moved(running), f"no progress while it ran: {running[:10]}"
+    assert _moved(listed), f"the list never moved: {listed[:10]}"
+
+    path = tmp_path / f"{kind}.bin"
+    [completed] = [e.body.download for e in events if e.type is EventType.COMPLETED]
+    assert completed.downloaded_bytes == completed.total_bytes == len(PAYLOAD)
+    assert completed.progress == 100.0
+    _assert_holds_the_file(await _record(service, dl_id), path)
+    _assert_holds_the_file(await _listed(service, dl_id), path)
+
+    state = StreamState(EventDecoder(log=pytest.fail))
+    for message in sub.messages:
+        state.receive(message)
+    assert state.downloads[dl_id].downloaded_bytes == len(PAYLOAD)
+    assert state.downloads[dl_id].total_bytes == len(PAYLOAD)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+async def test_the_watch_bar_moves_and_ends_on_the_file(
+    service, server, tmp_path, kind
+):
+    """``download --watch``: the bar's bytes grow while the stream arrives
+    and end on the file's size, as completed and total."""
+    dl_id = await _add_download(service, server.url(kind), tmp_path, f"{kind}.bin")
+    handler = WatchProgressHandler(Console(file=io.StringIO()), service.get_socket_path())
+    handler.EVENT_WAIT = 0.2
+    seen: list[int] = []
+    handle = handler.handle_message
+
+    def handle_and_record(message, download_ids):
+        handle(message, download_ids)
+        info = handler.download_info.get(dl_id)
+        if info is not None and dl_id not in handler.completed_downloads:
+            seen.append(info["downloaded_bytes"])
+
+    handler.handle_message = handle_and_record
+
+    def watch() -> None:
+        # Blocking reads, as the CLI's own loop makes: off the service's loop.
+        assert handler.connect()
+        handler.start()
+        try:
+            deadline = time.monotonic() + 40
+            while (
+                dl_id not in handler.completed_downloads
+                and dl_id not in handler.error_downloads
+                and time.monotonic() < deadline
+            ):
+                asyncio.run(handler.read_events({dl_id}))
+        finally:
+            handler.stop()
+
+    await asyncio.to_thread(watch)
+
+    assert dl_id in handler.completed_downloads
+    assert _moved(seen), f"the bar never moved: {seen[:10]}"
+    assert handler.download_info[dl_id]["downloaded_bytes"] == len(PAYLOAD)
+    assert handler.download_info[dl_id]["total_bytes"] == len(PAYLOAD)
+    task = handler.progress.tasks[0]
+    assert task.completed == task.total == len(PAYLOAD)
+
+
+@pytest.mark.parametrize("kind", ["cut", "cut-plain"])
+async def test_a_cut_stream_restarted_from_byte_0_records_the_file(
+    service, server, tmp_path, kind
+):
+    """A no-range download cut part-way starts over from byte 0 and ends with
+    downloaded bytes and total equal to the file's size, not the bytes the cut
+    transfer held; with validators or without."""
+    sub = await Subscriber.open(service)
+    dl_id = await _add_download(service, server.url(kind), tmp_path, "cut.bin")
+    await sub.until(_of(dl_id, EventType.COMPLETED, EventType.ERROR))
+    await sub.close()
+
+    assert server.transfers[kind] == 2, "the cut transfer was not started over"
+    path = tmp_path / "cut.bin"
+    _assert_holds_the_file(await _record(service, dl_id), path)
+    _assert_holds_the_file(await _listed(service, dl_id), path)
+
+
+# -- the downloader alone ------------------------------------------------------
+@pytest.mark.parametrize("chunks", [1, 4], ids=["serial", "parallel"])
+@pytest.mark.parametrize("kind", [*KINDS, "cut", "cut-plain"])
+async def test_the_downloader_reports_and_records_the_stream(
+    server, tmp_path, kind, chunks
+):
+    """The downloader alone, on its serial path and on the parallel one that
+    falls back to one stream: progress events while the stream arrives, and a
+    record in its database whose downloaded bytes and total are the file's
+    size."""
+    database = DownloadDatabase(tmp_path / "downloads.db")
+    database.connect()
+    events: list[DownloadProgress] = []
+    manager = DownloadManager(
+        ProgressCallbacks(on_download_progress=events.append), database
+    )
+    manager.set_max_concurrent_chunks(chunks)
+    path = tmp_path / f"{kind}.bin"
+    download = Download(url=server.url(kind), output_path=path, id=1)
+    config = DownloadConfig(retry_attempts=2, retry_backoff_max=0.1)
+    try:
+        await manager.download(download, config)
+        record = database.get_download(1)
+    finally:
+        database.close()
+
+    assert download.status is DownloadStatus.COMPLETED, download.error
+    assert path.read_bytes() == PAYLOAD
+    assert record.downloaded_bytes == record.total_bytes == len(PAYLOAD)
+    assert download.downloaded_bytes == download.total_bytes == len(PAYLOAD)
+    shown = [e.downloaded_bytes for e in events]
+    assert len(set(shown)) > 2 and shown[-1] == len(PAYLOAD)

@@ -582,6 +582,16 @@ class DownloadManager:
 
             download.downloaded_bytes = actual_size
 
+            # A stream that gave no size of the file (a compressed or a
+            # chunked answer) has the size it arrived at.
+            if download.total_bytes is None:
+                download.total_bytes = actual_size
+
+            # The record holds the bytes written, as the chunks' assembly
+            # writes them: the service records the completion from it.
+            if self._database:
+                self._database.update_download(download)
+
     async def download_parallel(
         self,
         download: Download,
@@ -616,6 +626,10 @@ class DownloadManager:
 
         retry_count = 0
         backoff = min(1.0, config.retry_backoff_max)
+        # A file at the output path after a failed attempt is the one stream's
+        # (chunks are assembled elsewhere and moved there whole): with no
+        # validator to resume it, the next attempt starts it over.
+        owns_partial_file = False
 
         download.status = DownloadStatus.DOWNLOADING
         download.error = None
@@ -628,6 +642,7 @@ class DownloadManager:
                             session,
                             download,
                             config,
+                            owns_partial_file,
                         )
 
                         download.status = DownloadStatus.COMPLETED
@@ -643,6 +658,9 @@ class DownloadManager:
                         aiohttp.ClientError,
                         asyncio.TimeoutError,
                     ) as exc:
+                        if output_path.exists():
+                            owns_partial_file = True
+
                         if retry_count >= config.retry_attempts:
                             raise DownloadError(
                                 f"Download failed after "
@@ -658,6 +676,9 @@ class DownloadManager:
                         )
 
                     except DownloadError as exc:
+                        if output_path.exists():
+                            owns_partial_file = True
+
                         if (
                             not exc.retryable
                             or retry_count >= config.retry_attempts
@@ -692,8 +713,13 @@ class DownloadManager:
         session: aiohttp.ClientSession,
         download: Download,
         config: DownloadConfig,
+        owns_partial_file: bool = False,
     ) -> None:
-        """Perform a parallel chunk download."""
+        """Perform a parallel chunk download.
+
+        A server without byte ranges sends the file in one stream instead
+        (:meth:`_download_with_session`, given ``owns_partial_file``).
+        """
 
         # Ensure the parent download exists before persisting chunks.
         existing_chunks = []
@@ -867,7 +893,7 @@ class DownloadManager:
                     session,
                     download,
                     config,
-                    owns_partial_file=False,
+                    owns_partial_file=owns_partial_file,
                 )
                 return
             temp_dir = self._get_chunk_temp_dir(download)
@@ -890,7 +916,7 @@ class DownloadManager:
                     session,
                     download,
                     config,
-                    owns_partial_file=False,
+                    owns_partial_file=owns_partial_file,
                 )
                 return
 

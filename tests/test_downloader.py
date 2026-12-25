@@ -1732,11 +1732,12 @@ async def test_preserve_known_total_when_content_range_reports_wildcard(
 
 
 @pytest.mark.asyncio
-async def test_keep_unknown_total_as_none_when_content_range_reports_wildcard(
+async def test_wildcard_content_range_total_ends_as_the_file_size(
     range_server_with_wildcard,
     tmp_path: Path,
 ) -> None:
-    """Keep an unknown total as None when Content-Range reports `*`."""
+    """A Content-Range total of `*` leaves the total unknown while the rest
+    arrives; the completed download's total is the file's size (#40)."""
 
     base_url, payload, _ = range_server_with_wildcard
 
@@ -1759,7 +1760,7 @@ async def test_keep_unknown_total_as_none_when_content_range_reports_wildcard(
     await manager.download(download, config)
 
     assert download.status == DownloadStatus.COMPLETED
-    assert download.total_bytes is None
+    assert download.total_bytes == download.downloaded_bytes == len(payload)
     assert output_path.read_bytes() == payload
 
 
@@ -5655,9 +5656,10 @@ async def test_download_falls_back_to_one_stream_when_probe_is_compressed_anyway
     assert get_ranges(requests) == ["bytes=0-0", None]
     assert identity_asked(requests)
 
-    # The compressed Content-Length is never taken as the file's size, and
+    # The compressed Content-Length is never taken as the file's size (the
+    # completed download's total is the size it decompressed to, #40), and
     # the compressed stream's validators are not kept to resume against.
-    assert download.total_bytes is None
+    assert download.total_bytes == len(COMPRESSIBLE_PAYLOAD)
     assert download.downloaded_bytes == len(COMPRESSIBLE_PAYLOAD)
     assert download.etag is None
     assert download.last_modified is None
@@ -5674,7 +5676,9 @@ async def test_one_stream_download_asks_for_identity(
     tmp_path: Path,
     always_gzip: bool,
 ) -> None:
-    """The one-stream GET asks for identity and sizes only identity answers."""
+    """The one-stream GET asks for identity and takes the size only from an
+    identity answer's Content-Length; a compressed one's total is the size it
+    decompressed to (#40)."""
 
     url, requests = await compressing_server(always_gzip=always_gzip)
     output_path = tmp_path / "README.md"
@@ -5691,11 +5695,10 @@ async def test_one_stream_download_asks_for_identity(
     assert get_ranges(requests) == [None]
     assert identity_asked(requests)
 
+    assert download.total_bytes == len(COMPRESSIBLE_PAYLOAD)
     if always_gzip:
-        assert download.total_bytes is None
         assert download.etag is None
     else:
-        assert download.total_bytes == len(COMPRESSIBLE_PAYLOAD)
         assert download.etag == STRONG_ETAG
 
 
