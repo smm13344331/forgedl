@@ -130,5 +130,11 @@ is made.
   and SHA-256, and its `info` shows the download's verification, as the CLI's `verify`
   and `info` do: a truncated, changed or missing file printed
   `Error verify download #N: None` (#66).
+- `download URL -o DIR`, DIR a folder that exists, saves the file in it under the
+  URL's file name, and the `Submitted` line and `info` name that file; it failed at
+  once with `File already exists and cannot be safely resumed: DIR`, which never
+  said DIR was a folder. A destination that is a folder when its download starts
+  fails with `Destination is a folder, not a file`. The interactive app's `download`
+  without `-o` no longer fails at once: the service named its file `.` (#53, #54).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

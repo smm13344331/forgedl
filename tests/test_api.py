@@ -145,6 +145,13 @@ class TestRequests:
             api.ServiceAPI(Wire(ADD_DOWNLOAD=answer)).add("https://example.com/a.bin")
         assert str(raised.value) == message
 
+    def test_add_gives_the_file_the_service_saves_to(self) -> None:
+        # A folder given gets the URL's file name in it, and the reply names
+        # that file (#54).
+        wire = Wire(ADD_DOWNLOAD=ok({"download_id": 7, "output_path": "/d/a.bin"}))
+        added = api.ServiceAPI(wire).add("https://example.com/a.bin", Path("/d"))
+        assert added == api.Added(7, "https://example.com/a.bin", Path("/d/a.bin"))
+
     def test_list_and_info_are_typed(self) -> None:
         wire = Wire(
             LIST_DOWNLOADS=ok({"downloads": [RECORD]}),

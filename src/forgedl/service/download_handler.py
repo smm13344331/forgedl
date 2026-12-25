@@ -597,6 +597,10 @@ class DownloadService:
         ``site``, when given, is what a browser handed over with the download
         (:class:`~forgedl.site_request.SiteRequest`): its requests send it,
         and the service keeps it in memory only.
+
+        An ``output_path`` that names an existing folder is where the file
+        goes, under the URL's file name (``-o ~/Downloads``); the reply's
+        ``output_path`` is the file the download saves to.
         """
         url = params.get("url")
         if not url:
@@ -606,9 +610,10 @@ class DownloadService:
         if refused is not None:
             return refused
 
-        output_path = Path(params.get("output_path", ""))
-        if not output_path:
-            output_path = Path(filename_from_url(url))
+        output_path = Path(params.get("output_path") or filename_from_url(url))
+        folder = output_path.expanduser()
+        if folder.is_dir():
+            output_path = folder / filename_from_url(url)
 
         if not self.database:
             return {"error": {"code": 500, "message": "Database not initialized"}}
@@ -632,6 +637,7 @@ class DownloadService:
         return {
             "download_id": download.id,
             "status": download.status.value,
+            "output_path": str(download.output_path),
         }
 
     def _commanded(

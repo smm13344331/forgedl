@@ -177,6 +177,23 @@ class DownloadManager:
         ):
             raise ValueError("bandwidth_limit must be positive")
 
+    @staticmethod
+    def _check_destination(download: Download, output_path: Path) -> None:
+        """Refuse a destination that is a folder, or a file with bytes that
+        cannot be safely resumed: neither is ever overwritten."""
+
+        if output_path.is_dir():
+            raise IsADirectoryError(
+                f"Destination is a folder, not a file: {output_path}"
+            )
+
+        if output_path.exists() and output_path.stat().st_size > 0:
+            if not download.etag and not download.last_modified:
+                raise FileExistsError(
+                    "File already exists and cannot be safely resumed: "
+                    f"{output_path}"
+                )
+
     @property
     def max_concurrent_chunks(self) -> int:
         """How many chunks a file may download in parallel (default 1)."""
@@ -228,12 +245,7 @@ class DownloadManager:
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
         # Never overwrite an existing file unless it can be safely resumed.
-        if output_path.exists() and output_path.stat().st_size > 0:
-            if not download.etag and not download.last_modified:
-                raise FileExistsError(
-                    "File already exists and cannot be safely resumed: "
-                    f"{output_path}"
-                )
+        self._check_destination(download, output_path)
 
         # Dispatch to the parallel-chunk path when configured. ``download_parallel``
         # plans chunks, transfers them concurrently, and emits per-chunk
@@ -601,12 +613,7 @@ class DownloadManager:
         download.output_path = output_path
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
-        if output_path.exists() and output_path.stat().st_size > 0:
-            if not download.etag and not download.last_modified:
-                raise FileExistsError(
-                    "File already exists and cannot be safely resumed: "
-                    f"{output_path}"
-                )
+        self._check_destination(download, output_path)
 
         timeout = aiohttp.ClientTimeout(
             total=None,

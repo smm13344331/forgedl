@@ -65,7 +65,7 @@ help                  Show the commands and keys
 list                  List the downloads
 info ID               Show one download in detail
 download URL          Add a download (a bare URL pasted at the prompt does the same)
-download -o PATH URL  Add a download saved to PATH
+download -o PATH URL  Add a download saved to PATH, or in PATH when it is a folder
 download -i FILE      Add a download for each URL in a text file
 pause ID              Pause a download
 resume ID             Resume a paused download
@@ -82,8 +82,9 @@ Ctrl+L                Clear the output area
 Ctrl+C                Leave the app
 ```
 
-Known problems in the app: `download` without `-o` fails (#53), and its output drops
-text in square brackets, so `list` shows no status (#48). See
+Known problems in the app: `download` without `-o` saves the URL's file name in the
+folder the service was started from (#37), and its output drops text in square
+brackets, so `list` shows no status (#48). See
 [DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md).
 
 ### The commands
@@ -93,7 +94,7 @@ command and option in full.
 
 | Command | Its options | What it does |
 |---------|-------------|--------------|
-| `forgedl download [URL]` | `-o`/`--output PATH`, `-i`/`--input-file FILE`, `-w`/`--watch` | Add a download, or one per URL in a file, to the service; `--output` names the file, `--watch` shows their progress |
+| `forgedl download [URL]` | `-o`/`--output PATH`, `-i`/`--input-file FILE`, `-w`/`--watch` | Add a download, or one per URL in a file, to the service; `--output` names the file, or a folder to save it in, `--watch` shows their progress |
 | `forgedl list` | | Show every download record |
 | `forgedl info ID` | | Show one download in detail |
 | `forgedl pause [ID]` | `-a`/`--all`, `-y`/`--yes` | Pause a pending or downloading download; `--all`, every downloading one |
