@@ -29,6 +29,7 @@ import time
 from pathlib import Path
 
 import pytest
+import typer
 from rich.console import Console
 from typer.testing import CliRunner
 
@@ -220,9 +221,16 @@ def test_flush_asks_of_them_for_more_than_one_record(
     assert sent == ["GET_HISTORY"]
 
 
-def test_an_answer_cut_short_changes_nothing(sent, terminal) -> None:
-    # End of input at the question, as Ctrl-D gives it.
-    result = CliRunner().invoke(cli.app, ["flush", "--all"], input="")
+def test_an_answer_cut_short_changes_nothing(sent, terminal, monkeypatch) -> None:
+    # Ctrl-D or Ctrl-C at the question makes click's confirm raise Abort.
+    # CliRunner gives end of input as an empty answer on click 8.1, so the
+    # Abort is raised here.
+    def cut_short(*args, **kwargs):
+        raise typer.Abort()
+
+    monkeypatch.setattr(typer, "confirm", cut_short)
+
+    result = CliRunner().invoke(cli.app, ["flush", "--all"])
 
     assert result.exit_code == 1, result.output
     assert result.output.rstrip().endswith("Nothing was done.")
