@@ -42,6 +42,17 @@ from .browser_server import FileServer
 ONE = bytes(range(256)) * 40
 TWO = bytes(reversed(range(256))) * 60
 
+
+@pytest.fixture(scope="module")
+def nowhere():
+    """Where the downloads a session starts point: a local server with no
+    file, so each fails at once (a 404 is not retried, so the service stops
+    without waiting for it) and no test fetches from another site."""
+    server = FileServer({}).start()
+    yield server.url("")
+    server.stop()
+
+
 # ---------------------------------------------------------------------------
 # PTY harness
 # ---------------------------------------------------------------------------
@@ -55,7 +66,9 @@ class PTYSession:
     can write keystrokes/pastes and read rendered output.
     """
 
-    def __init__(self, runtime_dir: Path, timeout: float = 10.0) -> None:
+    def __init__(
+        self, runtime_dir: Path, timeout: float = 10.0, cwd: Path | None = None
+    ) -> None:
         self.runtime_dir = runtime_dir
         self.timeout = timeout
         self.master: int | None = None
@@ -89,8 +102,11 @@ class PTYSession:
         env["XDG_DATA_HOME"] = str(runtime_dir / "data")
         env["XDG_CONFIG_HOME"] = str(runtime_dir / "config")
 
+        # The app saves a download in the folder it runs in: ``cwd``, or the
+        # test's runtime folder, never the checkout the tests run from.
         self.proc = subprocess.Popen(
             [sys.executable, "-m", "forgedl"],
+            cwd=cwd if cwd is not None else runtime_dir,
             env=env,
             stdin=self.slave,
             stdout=self.slave,
@@ -249,11 +265,20 @@ def runtime_env(tmp_path: Path) -> Path:
 
 @pytest.fixture
 def service_folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """The folder the service and the dashboard run in: a download without
-    ``-o`` is saved there, under the URL's file name."""
+    """The folder the service is started from: no download the app adds is
+    saved there (#37)."""
     folder = tmp_path / "work"
     folder.mkdir()
     monkeypatch.chdir(folder)
+    return folder
+
+
+@pytest.fixture
+def app_folder(tmp_path: Path) -> Path:
+    """The folder the dashboard runs in, other than the service's: a download
+    is saved there, under the URL's file name without ``-o`` (#37)."""
+    folder = tmp_path / "app"
+    folder.mkdir()
     return folder
 
 
@@ -444,8 +469,8 @@ class TestAppState:
 class TestInteractivePTY:
     """Full-stack PTY integration tests."""
 
-    def _start_session(self, runtime_dir: Path) -> PTYSession:
-        return PTYSession(runtime_dir)
+    def _start_session(self, runtime_dir: Path, cwd: Path | None = None) -> PTYSession:
+        return PTYSession(runtime_dir, cwd=cwd)
 
     def test_dashboard_starts_and_shows_service_status(self, started_service, runtime_env):
         """Dashboard starts, connects, and shows RUNNING service status."""
@@ -464,13 +489,23 @@ class TestInteractivePTY:
         ids=["without-o", "with-o"],
     )
     def test_download_url_saves_the_file(
-        self, started_service, runtime_env, service_folder, files, given, saved
+        self,
+        started_service,
+        runtime_env,
+        service_folder,
+        app_folder,
+        files,
+        given,
+        saved,
     ):
         """'download URL' without -o saves under the URL's file name: the
         service named the file '.', its own folder, and the download failed at
-        once (#53). With -o it saves under the name given, as before."""
+        once (#53). With -o it saves under the name given, as before. Either
+        is saved in the folder the app runs in, recorded as its absolute path,
+        and a file of that name in the service's folder plays no part (#37)."""
+        (service_folder / saved).write_bytes(b"the service's own")
         url = files.url("/files/one.bin")
-        session = self._start_session(runtime_env)
+        session = self._start_session(runtime_env, app_folder)
         try:
             session.wait_for("Forge-DL - CLI Dashboard", timeout=8.0)
             session.send_line(" ".join(["download", url, *given]))
@@ -479,16 +514,17 @@ class TestInteractivePTY:
         finally:
             session.send_ctrl_c()
             session.close()
-        assert _saved(downloads) == {url: (saved, "completed", None)}
-        assert (service_folder / saved).read_bytes() == ONE
+        assert _saved(downloads) == {url: (str(app_folder / saved), "completed", None)}
+        assert (app_folder / saved).read_bytes() == ONE
+        assert (service_folder / saved).read_bytes() == b"the service's own"
 
     def test_bare_url_input_starts_download(
-        self, started_service, runtime_env, service_folder, files
+        self, started_service, runtime_env, service_folder, app_folder, files
     ):
         """Typing a bare URL and pressing Enter downloads it under the URL's
-        file name (#53)."""
+        file name (#53), in the folder the app runs in (#37)."""
         url = files.url("/files/one.bin")
-        session = self._start_session(runtime_env)
+        session = self._start_session(runtime_env, app_folder)
         try:
             session.wait_for("Forge-DL - CLI Dashboard", timeout=8.0)
             session.write(url + "\n")
@@ -497,16 +533,18 @@ class TestInteractivePTY:
         finally:
             session.send_ctrl_c()
             session.close()
-        assert _saved(downloads) == {url: ("one.bin", "completed", None)}
-        assert (service_folder / "one.bin").read_bytes() == ONE
+        saved = app_folder / "one.bin"
+        assert _saved(downloads) == {url: (str(saved), "completed", None)}
+        assert saved.read_bytes() == ONE
+        assert not (service_folder / "one.bin").exists()
 
     def test_bare_url_paste_starts_download(
-        self, started_service, runtime_env, service_folder, files
+        self, started_service, runtime_env, service_folder, app_folder, files
     ):
         """Pasting a bare URL as bracketed paste downloads it under the URL's
-        file name (#53)."""
+        file name (#53), in the folder the app runs in (#37)."""
         url = files.url("/files/two.bin")
-        session = self._start_session(runtime_env)
+        session = self._start_session(runtime_env, app_folder)
         try:
             session.wait_for("Forge-DL - CLI Dashboard", timeout=8.0)
             # Bracketed paste: ESC [ 200 ~ ... ESC [ 201 ~
@@ -516,15 +554,17 @@ class TestInteractivePTY:
         finally:
             session.send_ctrl_c()
             session.close()
-        assert _saved(downloads) == {url: ("two.bin", "completed", None)}
-        assert (service_folder / "two.bin").read_bytes() == TWO
+        saved = app_folder / "two.bin"
+        assert _saved(downloads) == {url: (str(saved), "completed", None)}
+        assert saved.read_bytes() == TWO
+        assert not (service_folder / "two.bin").exists()
 
-    def test_list_command_shows_downloads(self, started_service, runtime_env):
+    def test_list_command_shows_downloads(self, started_service, runtime_env, nowhere):
         """After adding a download, 'list' shows it."""
         session = self._start_session(runtime_env)
         try:
             session.wait_for("Forge-DL - CLI Dashboard", timeout=8.0)
-            session.send_bracketed_paste("https://example.com/file.zip\r")
+            session.send_bracketed_paste(f"{nowhere}/file.zip\r")
             session.wait_for("Added", timeout=8.0)
             session.send_line("list")
             output = session.wait_for("Downloads:", timeout=8.0)
@@ -550,12 +590,12 @@ class TestInteractivePTY:
         finally:
             session.close()
 
-    def test_large_paste_not_lost(self, started_service, runtime_env):
+    def test_large_paste_not_lost(self, started_service, runtime_env, nowhere):
         """A large paste of many URLs is accepted without data loss."""
         session = self._start_session(runtime_env)
         try:
             session.wait_for("Forge-DL - CLI Dashboard", timeout=8.0)
-            urls = "\n".join(f"https://example.com/file{i}.zip" for i in range(20))
+            urls = "\n".join(f"{nowhere}/file{i}.zip" for i in range(20))
             session.send_bracketed_paste(urls + "\r")
             output = session.wait_for("Added", timeout=15.0)
             assert "Added" in output
@@ -563,12 +603,12 @@ class TestInteractivePTY:
             session.send_ctrl_c()
             session.close()
 
-    def test_crlf_handled(self, started_service, runtime_env):
+    def test_crlf_handled(self, started_service, runtime_env, nowhere):
         """Paste with CRLF line endings works."""
         session = self._start_session(runtime_env)
         try:
             session.wait_for("Forge-DL - CLI Dashboard", timeout=8.0)
-            session.write("https://example.com/crlf.zip\r\n")
+            session.write(f"{nowhere}/crlf.zip\r\n")
             output = session.wait_for("Added", timeout=8.0)
             assert "Added" in output
         finally:
@@ -610,14 +650,14 @@ class TestInteractivePTY:
             session.close()
 
     def test_download_minus_i_from_file(
-        self, started_service, runtime_env, service_folder, files, tmp_path
+        self, started_service, runtime_env, service_folder, app_folder, files, tmp_path
     ):
         """'download -i urls.txt' reads URLs from a file and saves each under
-        its URL's file name (#53)."""
+        its URL's file name (#53), in the folder the app runs in (#37)."""
         urls = [files.url("/files/one.bin"), files.url("/files/two.bin")]
         url_file = tmp_path / "urls.txt"
         url_file.write_text("\n".join(urls) + "\n")
-        session = self._start_session(runtime_env)
+        session = self._start_session(runtime_env, app_folder)
         try:
             session.wait_for("Forge-DL - CLI Dashboard", timeout=8.0)
             session.send_line(f"download -i {url_file}")
@@ -627,18 +667,19 @@ class TestInteractivePTY:
             session.send_ctrl_c()
             session.close()
         assert _saved(downloads) == {
-            urls[0]: ("one.bin", "completed", None),
-            urls[1]: ("two.bin", "completed", None),
+            urls[0]: (str(app_folder / "one.bin"), "completed", None),
+            urls[1]: (str(app_folder / "two.bin"), "completed", None),
         }
-        assert (service_folder / "one.bin").read_bytes() == ONE
-        assert (service_folder / "two.bin").read_bytes() == TWO
+        assert (app_folder / "one.bin").read_bytes() == ONE
+        assert (app_folder / "two.bin").read_bytes() == TWO
+        assert list(service_folder.iterdir()) == []
 
-    def test_info_command(self, started_service, runtime_env):
+    def test_info_command(self, started_service, runtime_env, nowhere):
         """'info <ID>' shows download details."""
         session = self._start_session(runtime_env)
         try:
             session.wait_for("Forge-DL - CLI Dashboard", timeout=8.0)
-            session.send_bracketed_paste("https://example.com/info.zip\r")
+            session.send_bracketed_paste(f"{nowhere}/info.zip\r")
             session.wait_for("Added", timeout=8.0)
             session.send_line("info 1")
             output = session.wait_for("Download #", timeout=8.0)
@@ -736,13 +777,13 @@ class TestInteractivePTY:
             session.send_ctrl_c()
             session.close()
 
-    def test_multiple_urls_paste(self, started_service, runtime_env):
+    def test_multiple_urls_paste(self, started_service, runtime_env, nowhere):
         """Pasting multiple URLs creates multiple downloads."""
         session = self._start_session(runtime_env)
         try:
             session.wait_for("Forge-DL - CLI Dashboard", timeout=8.0)
             session.send_bracketed_paste(
-                "https://example.com/a.zip\nhttps://example.com/b.zip\r"
+                f"{nowhere}/a.zip\n{nowhere}/b.zip\r"
             )
             output = session.wait_for("Added", timeout=10.0)
             assert "Added" in output

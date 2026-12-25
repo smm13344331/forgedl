@@ -256,8 +256,8 @@ async def test_the_cli_without_o_never_saves_in_a_folder_of_the_urls_name(
 ) -> None:
     # #77: forgedl download http://host/same, with ./same a folder, saved the
     # file as same/same: the CLI sent the URL's name as the destination, which
-    # the service read as a folder to save in. The app's download sends none,
-    # and the service refuses the folder in the way. The CLI now sends none.
+    # the service read as a folder to save in. The CLI now sends its own folder
+    # (#37), as with '-o .', and the service refuses the folder in the way.
     work = tmp_path / "work"
     (work / "same").mkdir(parents=True)
     server = FileServer({"/same": PAYLOAD}).start()
@@ -289,10 +289,10 @@ async def test_the_cli_without_o_never_saves_in_a_folder_of_the_urls_name(
     assert added.exit_code == 0, added.output
     assert list((work / "same").iterdir()) == []
     assert record.status == DownloadStatus.FAILED
-    assert record.error == "Destination is a folder, not a file: same"
-    assert record.output_path == Path("same")
-    assert f"ID 1: {url}  →  same\n" in added.output
-    assert sent == [{"url": url}]
+    assert record.error == f"Destination is a folder, not a file: {work / 'same'}"
+    assert record.output_path == work / "same"
+    assert f"ID 1: {url}  →  {work / 'same'}\n" in added.output
+    assert sent == [{"url": url, "output_path": str(work)}]
 
 
 @pytest.mark.parametrize("chunks", [1, 4], ids=["serial", "parallel"])

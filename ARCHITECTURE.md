@@ -413,8 +413,10 @@ section 5.1 says.
   never enters `_run_download`; its done callback (`_forget_task`) drops it, so it is
   not counted as active nor skipped by `--all` as `already active` (#69).
 
-The destination is used as the client sent it: the service resolves a relative path
-against its own working folder, the folder it was started from (#37).
+The destination is used as the client sent it. The API sends an absolute path, and the
+CLI and the app send their own folder when no `-o` is given (section 8), so the record
+holds an absolute path (#37); a relative path, or no destination, from another client
+is resolved against the service's own working folder, the folder it was started from.
 
 ### 6.4 Verification
 
@@ -665,9 +667,13 @@ prints once (#17, #44, #58). The hint after `download` prints with Rich's highli
 off: it reads the text from the first `<` to the last `>` as one tag, and bolded
 parts of each `<ID>` (#59).
 
-`download` without `--output` sends no destination, as the app's `download` does: the
-service saves under the URL's file name in its own working folder, and never reads
-that name as a folder to save in (section 6.3). The CLI sent the name as the
+A destination is the client's: `add` expands a leading `~` or `~user` to that home
+folder with `os.path.expanduser`, which leaves a `~name` that names no user as written,
+as the shell does (`Path.expanduser` raises on it), resolves a relative path against
+the folder the client runs in and sends it absolute, since the service runs in a
+folder of its own (section 6.3). `download` without `--output`, in the CLI or the app,
+sends that folder, as `-o .` would: the service saves under the URL's file name in it,
+and never reads that name as a folder to save in. The CLI sent the name as the
 destination, so with a folder of that name there the file was saved inside it (#77).
 
 ### `download --watch`

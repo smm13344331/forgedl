@@ -77,13 +77,20 @@ forgedl download https://example.com/file.zip --watch
 - A URL that is not HTTP or HTTPS is refused. In a URL file, one such line refuses the
   whole file before anything is added: `Error: Invalid URL on line(s): 3`.
 - Without `--output`, the file is named after the URL's last path segment
-  (`file.zip`), or `download.bin` when the URL has none. A folder of that name in the
-  way is refused (`Destination is a folder, not a file`), as in the interactive app;
-  the file is never saved inside it (#77). The service saves that name, and a relative
-  `--output` path, in its own working folder, the folder it was started from, not the
-  one the command runs in (#37). An absolute `--output` path avoids that.
-- The command prints one line per URL: `Submitted ID 3: URL → PATH`, or `Failed` with
-  the reason. If any URL failed, it exits 1, and `--watch` does not start.
+  (`file.zip`), or `download.bin` when the URL has none, in the folder the command
+  runs in, as with `-o .`. A folder of that name in the way is refused
+  (`Destination is a folder, not a file`), as in the interactive app; the file is
+  never saved inside it (#77).
+- A relative `--output` path is resolved against the folder the command runs in,
+  never the folder the service was started from; an absolute one is used as given. A
+  path that starts with `~/` names your home folder and one that starts with `~user/`
+  that user's, also when the shell leaves the `~` as written (`--output=~/file.zip`).
+  Any other path that starts with `~` is a name like any other, as in the shell:
+  `-o ~tmp.bin` saves `~tmp.bin` in the command's folder, unless a user is named
+  `tmp.bin`. The service gets the absolute path, and `list` and `info` show it (#37).
+- The command prints one line per URL: `Submitted ID 3: URL → PATH`, with the absolute
+  path, or `Failed` with the reason. If any URL failed, it exits 1, and `--watch` does
+  not start.
 - A destination that already holds a non-empty file is not overwritten: unless the
   download can resume that file (it has the server's ETag or Last-Modified), it fails
   with `File already exists and cannot be safely resumed: PATH`, which `info` shows.
@@ -93,8 +100,8 @@ forgedl download https://example.com/file.zip --watch
   the command exits 1. A file name taken from the URL (without `--output`, with an
   `--output` folder, and for each URL of `--input-file`) that such a download holds
   is saved under the first free numbered name instead, and a line under its
-  `Submitted` line says so: `setup.bin is already the destination of download 3
-  (pending): saved as setup (1).bin`. So two URLs of one name in a URL file, or one
+  `Submitted` line says so: `/home/me/setup.bin is already the destination of
+  download 3 (pending): saved as setup (1).bin`. So two URLs of one name in a URL file, or one
   URL twice, save two files. Once the other download has ended, its file is in the
   way as above.
 - An `--output` that names a folder that exists saves the file in it, under the name

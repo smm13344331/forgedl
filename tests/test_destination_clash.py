@@ -388,9 +388,9 @@ async def test_download_i_with_two_urls_of_one_name_saves_two_files(
 
     assert added.exit_code == 0, added.output
     lines = added.output.splitlines()
-    assert f"Submitted  ID 1: {urls[0]}  →  setup.bin" in lines
-    assert f"Submitted  ID 2: {urls[1]}  →  setup (1).bin" in lines
-    assert f"           {_held('setup.bin', 1)}: saved as setup (1).bin" in lines
+    assert f"Submitted  ID 1: {urls[0]}  →  {work / 'setup.bin'}" in lines
+    assert f"Submitted  ID 2: {urls[1]}  →  {work / 'setup (1).bin'}" in lines
+    assert f"           {_held(work / 'setup.bin', 1)}: saved as setup (1).bin" in lines
     assert [r.status for r in records] == [DownloadStatus.COMPLETED] * 2
     assert (work / "setup.bin").read_bytes() == BIG
     assert (work / "setup (1).bin").read_bytes() == (MED if "v2" in second else BIG)
@@ -436,7 +436,7 @@ async def test_the_app_says_the_free_name_and_the_refusal(
     drawn = dashboard._render(dashboard.state.snapshot).plain.splitlines()
     assert drawn[drawn.index("Output:") + 1 :] == [
         "Added 2 download(s).",
-        f"{_held('setup.bin', 1)}: saved as setup (1).bin",
+        f"{_held(tmp_path / 'setup.bin', 1)}: saved as setup (1).bin",
         "Added 0 download(s).",
-        f"Error: {_held('setup.bin', 1)}",
+        f"Error: {_held(tmp_path / 'setup.bin', 1)}",
     ]

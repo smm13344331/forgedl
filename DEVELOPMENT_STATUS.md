@@ -23,6 +23,9 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
 ### Downloads
 
 - HTTP and HTTPS downloads, run by the background service.
+- A download from the CLI or the app saves in the folder it runs in: the URL's file
+  name, or a relative `-o` path resolved there. The service gets the absolute path,
+  and `info` shows it (#37).
 - A file whose server takes byte ranges downloads in 4 MiB chunks, four at a time,
   each in its own file, then is assembled and renamed into place. Any other file
   downloads in one stream.
@@ -133,7 +136,7 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
   list, and commands run side by side (#7).
 - It shows when the service is gone and reconnects by itself.
 - Its `download URL`, a pasted URL and `download -i FILE`, without `-o`, save under
-  the URLs' file names (#53), in the service's folder, not the app's (#37, open).
+  the URLs' file names (#53), in the folder the app runs in (#37).
 - A file name or an error text that ends in a backslash prints with one, as in the
   CLI (#58).
 - Its `list` gives a total it does not know as `Unknown` (#58).
@@ -207,7 +210,6 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
 
 | Issue | What is broken |
 |-------|----------------|
-| #37 | A relative `-o` path and the default file name are saved in the service's folder, not the folder the command runs in. |
 | #45 | `pause --all` skips every running download and pauses none. |
 | #48 | The interactive app drops text in square brackets: its `list` shows no status, and a file name or error text loses its `[..]` parts. |
 | #50 | `flush` and the `--all` commands never ask for confirmation; `flush --all` leaves running downloads without their records. |
