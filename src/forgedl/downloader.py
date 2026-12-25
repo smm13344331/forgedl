@@ -1862,8 +1862,11 @@ class DownloadManager:
         ``XDG_DATA_HOME``. Each file a chunk names in the old folder moves to
         the current one, and the chunk names it there, so the resume keeps
         every byte; the old folder is then removed, since the cleanup after
-        assembly removes only the current one. A move that fails leaves the
-        rest of the files, and the old folder, where they are.
+        assembly removes only the current one, and so are the home ``chunks``
+        folder and the ``forgedl`` folder it is in, each only when it is left
+        empty: another paused download's chunks, or a database, keep them. A
+        move that fails leaves the rest of the files, and the old folder,
+        where they are.
         """
 
         old_dir = (
@@ -1904,6 +1907,13 @@ class DownloadManager:
 
         if moved:
             self._cleanup_temp_dir(str(old_dir))
+            # rmdir removes a folder only when it is empty, and nothing above
+            # ~/.local/share/forgedl is touched.
+            for folder in (old_dir.parent, old_dir.parent.parent):
+                try:
+                    folder.rmdir()
+                except OSError:
+                    break
 
     async def download_many(
         self,

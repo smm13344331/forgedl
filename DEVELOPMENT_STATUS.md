@@ -39,7 +39,8 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
   file name (#54).
 - A connection error names the host, the port and the cause (#43).
 - Chunk files follow `XDG_DATA_HOME`, beside the database, and a download paused with
-  them in the old home folder moves them on resume (#43).
+  them in the old home folder moves them on resume (#43), then removes the old
+  `chunks` and `forgedl` folders when it leaves them empty (#54).
 
 ### The service
 

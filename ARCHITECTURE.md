@@ -779,7 +779,9 @@ Chunk files were kept in `~/.local/share/forgedl/chunks` whatever `XDG_DATA_HOME
 A download paused then and resumed now first moves the files its saved chunks name
 there into its current chunk folder, keeping their bytes, and removes that old folder
 (`DownloadManager._adopt_home_chunk_files`); the cleanup after assembly removes only
-the current one.
+the current one. It then removes `~/.local/share/forgedl/chunks`, and the `forgedl`
+folder above it, when each is left empty; one that still holds something (another
+paused download's chunks, a database) is kept, and nothing above it is touched (#54).
 
 ### 10.3 The configuration (`config.py`)
 

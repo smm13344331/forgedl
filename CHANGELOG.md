@@ -136,5 +136,10 @@ is made.
   said DIR was a folder. A destination that is a folder when its download starts
   fails with `Destination is a folder, not a file`. The interactive app's `download`
   without `-o` no longer fails at once: the service named its file `.` (#53, #54).
+- A download paused with its chunk files under the home folder and resumed with
+  `XDG_DATA_HOME` set elsewhere removes `~/.local/share/forgedl/chunks`, and the
+  `forgedl` folder above it, when it leaves them empty; both stayed for good. One
+  that still holds something, such as another paused download's chunks, is kept
+  (#54).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD
