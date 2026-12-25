@@ -83,9 +83,11 @@ forgedl download https://example.com/file.zip --watch
   never saved inside it (#77).
 - A relative `--output` path is resolved against the folder the command runs in,
   never the folder the service was started from; an absolute one is used as given. A
-  path that starts with `~` names the home folder, also when the shell leaves the `~`
-  as written (`--output=~/file.zip`). The service gets the absolute path, and `list`
-  and `info` show it (#37).
+  path that starts with `~/` names your home folder and one that starts with `~user/`
+  that user's, also when the shell leaves the `~` as written (`--output=~/file.zip`).
+  Any other path that starts with `~` is a name like any other, as in the shell:
+  `-o ~tmp.bin` saves `~tmp.bin` in the command's folder, unless a user is named
+  `tmp.bin`. The service gets the absolute path, and `list` and `info` show it (#37).
 - The command prints one line per URL: `Submitted ID 3: URL → PATH`, with the absolute
   path, or `Failed` with the reason. If any URL failed, it exits 1, and `--watch` does
   not start.

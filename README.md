@@ -86,8 +86,9 @@ Ctrl+C                Leave the app
 ```
 
 `download` saves in the folder the app was started from: the URL's file name, or a
-relative `-o` path resolved there; an absolute `-o` path is used as given, and one
-that starts with `~` names the home folder.
+relative `-o` path resolved there; an absolute `-o` path is used as given. One that
+starts with `~/` names your home folder and `~user/` that user's, as in the shell;
+any other `~` name, as `~tmp.bin`, is a file in the app's folder.
 
 Known problem in the app: its output drops text in square brackets, so `list` shows
 no status (#48). See [DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md).

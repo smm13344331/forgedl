@@ -158,6 +158,23 @@ class TestRequests:
             ("ADD_DOWNLOAD", {"url": "https://example.com/a.bin", "output_path": f"{home}/x.bin"})
         ]
 
+    def test_add_names_a_tilde_name_of_no_user_in_this_folder(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A ``~name`` that names no user is kept as written, as the shell
+        keeps it: ``Path.expanduser`` raised and nothing was sent."""
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        monkeypatch.chdir(tmp_path)
+        wire = Wire(ADD_DOWNLOAD=ok({"download_id": 7}))
+        added = api.ServiceAPI(wire).add("https://example.com/a.bin", Path("~tmp.bin"))
+        assert added.output_path == tmp_path / "~tmp.bin"
+        assert wire.sent == [
+            (
+                "ADD_DOWNLOAD",
+                {"url": "https://example.com/a.bin", "output_path": f"{tmp_path}/~tmp.bin"},
+            )
+        ]
+
     async def test_the_async_add_names_a_relative_path_in_this_folder(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -686,8 +703,8 @@ class TestTheAppUsesTheAPI:
         """#37: the app's download sends an absolute path in the folder it runs
         in, not the service's: with no -o that folder, where the service saves
         under the URL's file name, a relative -o resolved there, an absolute
-        one as given, a ``~`` one in the home folder; and -i sends the folder
-        for each URL."""
+        one as given, a ``~/`` one in the home folder, a ``~name`` that names
+        no user as a name there; and -i sends the folder for each URL."""
         home = tmp_path / "home"
         monkeypatch.setenv("HOME", str(home))
         monkeypatch.chdir(tmp_path)
@@ -700,6 +717,7 @@ class TestTheAppUsesTheAPI:
             "download https://example.com/b.bin -o sub/rel.bin",
             "download https://example.com/b.bin -o /abs/x.bin",
             "download https://example.com/b.bin -o ~/x.bin",
+            "download https://example.com/b.bin -o ~tmp.bin",
             "download -i urls.txt",
         ):
             assert "Added" in (await self._run(wire, text)).plain
@@ -708,6 +726,7 @@ class TestTheAppUsesTheAPI:
             f"{tmp_path}/sub/rel.bin",
             "/abs/x.bin",
             f"{home}/x.bin",
+            f"{tmp_path}/~tmp.bin",
             str(tmp_path),
             str(tmp_path),
         ]

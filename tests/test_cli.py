@@ -2193,8 +2193,19 @@ class TestDestinationFolder:
             # home folder, not a folder named '~' here.
             (["-o", "~/x.bin"], "{home}/x.bin"),
             (["--output=~/x.bin"], "{home}/x.bin"),
+            # A '~name' that names no user is a name here, as the shell keeps
+            # it: it neither stops the command nor goes to a home folder.
+            (["-o", "~tmp.bin"], "{here}/~tmp.bin"),
         ],
-        ids=["relative", "dot-dot", "default", "absolute", "home", "home-after-equals"],
+        ids=[
+            "relative",
+            "dot-dot",
+            "default",
+            "absolute",
+            "home",
+            "home-after-equals",
+            "tilde-name",
+        ],
     )
     def test_download_sends_an_absolute_path(
         self,

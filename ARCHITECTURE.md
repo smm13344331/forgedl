@@ -667,13 +667,14 @@ prints once (#17, #44, #58). The hint after `download` prints with Rich's highli
 off: it reads the text from the first `<` to the last `>` as one tag, and bolded
 parts of each `<ID>` (#59).
 
-A destination is the client's: `add` expands a leading `~` to the home folder, resolves
-a relative path against the folder the client runs in and sends it absolute, since the
-service runs in a folder of its own (section 6.3). `download` without `--output`, in
-the CLI or the app, sends that folder, as `-o .` would: the service saves under the
-URL's file name in it, and never reads that name as a folder to save in. The CLI sent
-the name as the destination, so with a folder of that name there the file was saved
-inside it (#77).
+A destination is the client's: `add` expands a leading `~` or `~user` to that home
+folder with `os.path.expanduser`, which leaves a `~name` that names no user as written,
+as the shell does (`Path.expanduser` raises on it), resolves a relative path against
+the folder the client runs in and sends it absolute, since the service runs in a
+folder of its own (section 6.3). `download` without `--output`, in the CLI or the app,
+sends that folder, as `-o .` would: the service saves under the URL's file name in it,
+and never reads that name as a folder to save in. The CLI sent the name as the
+destination, so with a folder of that name there the file was saved inside it (#77).
 
 ### `download --watch`
 

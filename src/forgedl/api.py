@@ -28,6 +28,7 @@ module imports no Rich, Typer or prompt_toolkit.
 from __future__ import annotations
 
 import math
+import os
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, fields
@@ -582,11 +583,13 @@ def _add(url: str, output_path: Path | None, site: SiteRequest | None = None) ->
     if output_path is not None:
         # The service runs in a folder of its own, so a relative path would
         # be read against that one: it goes as the sender's absolute path.
-        # A leading ``~`` names the home folder, as it would in a shell, so
-        # it is expanded first rather than read as a folder named ``~``.
+        # A leading ``~`` or ``~user`` names a home folder, as it would in a
+        # shell, so it is expanded first rather than read as a folder named
+        # ``~``. ``os.path.expanduser`` leaves a ``~name`` that names no user
+        # as written, as the shell does, where ``Path.expanduser`` raises.
         # ``absolute`` keeps any ``..``, so the path names what opening it
         # from here would.
-        output_path = Path(output_path).expanduser().absolute()
+        output_path = Path(os.path.expanduser(output_path)).absolute()
         params["output_path"] = str(output_path)
     _site_params(params, site)
 
@@ -712,9 +715,10 @@ class ServiceAPI:
     ) -> Added:
         """Add a download of ``url``; the service starts it at once.
 
-        A leading ``~`` in ``output_path`` names the home folder, and a
-        relative path is resolved against the folder this runs in, not the
-        service's: the request names the absolute path. An ``output_path``
+        A leading ``~/`` or ``~user/`` in ``output_path`` names that home
+        folder (any other ``~name`` is kept as written, as the shell keeps
+        it), and a relative path is resolved against the folder this runs in,
+        not the service's: the request names the absolute path. An ``output_path``
         that is an existing folder saves the file in it, under the URL's file
         name: the CLI and the app send this folder without ``-o``. With no
         ``output_path`` the request names none and the service saves under the
