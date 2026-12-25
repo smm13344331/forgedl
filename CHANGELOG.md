@@ -104,5 +104,10 @@ is made.
   why and marks the download failed as `verify` does, and every failed verification
   exits 1: a checksum mismatch exited 0. `list` and `info` show a download whose last
   verify failed as failed (`✗`), not verified (#36).
+- The browser extension's popup counts every download being fetched, and adds up
+  their speed, also those its list leaves out: with 3,600 downloading at once it said
+  `3600 downloads · 3428 active`. Its list fits those being fetched before those
+  waiting for a free slot, so a few running ahead of thousands queued are no longer
+  pushed out by the newest queued (#61).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

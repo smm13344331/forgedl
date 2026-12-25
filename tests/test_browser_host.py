@@ -570,17 +570,24 @@ def test_downloads_are_the_popups_rows():
         "progress": 25.0, "speed": 0.0, "error": "HTTP 403",
     }
     assert reply["total"] == 1
+    assert reply["active"] == 0 and reply["speed"] == 0.0
 
 
-def _many(count: int, folder: str = "/data/" + "d" * 150) -> list[DownloadState]:
-    """``count`` completed downloads whose rows are some 300 bytes each, as
-    QA's 3,543 rows of 296 bytes."""
+def _many(
+    count: int,
+    folder: str = "/data/" + "d" * 150,
+    status: str = "completed",
+    speed: float = 0.0,
+) -> list[DownloadState]:
+    """``count`` downloads whose rows are some 300 bytes each, as QA's 3,543
+    rows of 296 bytes; completed unless ``status`` says otherwise."""
+    done = 1000 if status == "completed" else 500
     return [
         DownloadState(
             id=i, url=f"http://127.0.0.1/files/{i:06d}.iso",
-            output_path=f"{folder}/{i:06d}.iso", status="completed",
-            downloaded_bytes=1000, total_bytes=1000, progress=100.0,
-            speed_bytes_per_sec=0.0, error=None, created_at=0.0, updated_at=0.0,
+            output_path=f"{folder}/{i:06d}.iso", status=status,
+            downloaded_bytes=done, total_bytes=1000, progress=done / 10,
+            speed_bytes_per_sec=speed, error=None, created_at=0.0, updated_at=0.0,
         )
         for i in range(1, count + 1)
     ]
@@ -601,13 +608,41 @@ def test_a_list_too_long_for_one_message_leaves_the_oldest_out():
     assert ids == list(range(3543, 3543 - len(ids), -1)), "the newest, newest first"
 
 
-def test_downloads_being_fetched_are_never_left_out():
+def test_downloads_being_fetched_go_first_then_those_waiting():
     downloads = _many(3543)
     downloads[0] = _state(1, "/data/a.iso", status="downloading", total=100, done=10)
     downloads[1] = _state(2, "/data/b.iso", status="pending")
+    downloads[2] = _state(3, "/data/c.iso", status="downloading", total=100, done=10)
     listed = host.listing(downloads)["downloads"]
-    assert [r["id"] for r in listed[:2]] == [2, 1]
-    assert listed[2]["id"] == 3543
+    assert [r["id"] for r in listed[:3]] == [3, 1, 2]
+    assert listed[3]["id"] == 3543
+
+
+def test_thousands_being_fetched_at_once_are_all_counted():
+    # QA's case: 3,600 downloading at once (before max_concurrent_files holds
+    # the rest back); the oldest 172 or so do not fit in the message.
+    downloads = _many(3600, status="downloading", speed=2000.0)
+    listed = host.listing(downloads)
+    assert len(encode_message({"event": "downloads", "running": True, **listed})) - 4 \
+        <= host.MAX_MESSAGE - host.ENVELOPE
+    ids = [r["id"] for r in listed["downloads"]]
+    assert 2500 < len(ids) < 3600, "some are left out"
+    assert ids == list(range(3600, 3600 - len(ids), -1)), "the newest, newest first"
+    assert listed["total"] == 3600
+    assert listed["active"] == 3600, "the rows left out are counted too"
+    assert listed["speed"] == 3600 * 2000.0
+
+
+def test_the_few_being_fetched_fit_before_thousands_waiting():
+    # With max_concurrent_files at work the oldest are fetched and the newest
+    # wait; the newest waiting must not push those being fetched out.
+    downloads = _many(3600, status="pending")
+    downloads[:5] = _many(5, status="downloading", speed=100.0)
+    listed = host.listing(downloads)
+    assert [r["id"] for r in listed["downloads"][:5]] == [5, 4, 3, 2, 1]
+    assert listed["downloads"][5]["id"] == 3600
+    assert listed["active"] == 5 and listed["speed"] == 500.0
+    assert listed["total"] == 3600
 
 
 def test_a_row_too_long_alone_leaves_the_others_in():
@@ -680,6 +715,8 @@ def test_watch_sends_the_downloads_and_their_changes(tmp_path):
     assert sent[0]["downloads"][0]["status"] == "pending"
     assert sent[-1]["downloads"][0]["status"] == "downloading"
     assert sent[-1]["downloads"][0]["progress"] == 10.0
+    assert sent[0]["active"] == 0
+    assert sent[-1]["active"] == 1 and sent[-1]["speed"] == 5.0
 
 
 def test_run_answers_each_request_in_order():
