@@ -69,8 +69,11 @@ FLUSHABLE_STATUSES = (
 # How long ``download`` gives a service it has just started before its first
 # request.
 START_SETTLE = 0.5
-# How much longer than its shutdown timeout ``service stop`` waits for the
-# service to go, and ``service restart`` before it starts a new one.
+# How long a stop lets the running downloads finish before the service pauses
+# the rest and exits, unless it is told otherwise (``service stop --timeout``).
+SHUTDOWN_TIMEOUT = _lifecycle.SHUTDOWN_TIMEOUT
+# How much longer than that the service is given to go: ``service stop``, and
+# ``service restart`` before it starts a new one.
 STOP_GRACE = 2.0
 RESTART_STOP_GRACE = 3.0
 # How often a stop looks whether the service has gone.
@@ -414,16 +417,18 @@ def start_service(
 
 
 def stop_service(
-    timeout: float = 5.0,
+    timeout: float = SHUTDOWN_TIMEOUT,
     lifecycle: _lifecycle.ServiceLifecycle | None = None,
     *,
     grace: float = STOP_GRACE,
 ) -> bool:
     """Ask the service to shut down, then wait for it to go.
 
-    The shutdown waits up to ``timeout`` seconds for the service's answer;
-    the service then has ``timeout + grace`` seconds to go. Returns False when
-    it was not running.
+    ``timeout`` goes with the request: the service waits up to that many
+    seconds for its running downloads to finish, then pauses the rest and
+    exits. Once it has accepted, this waits ``timeout + grace`` seconds for it
+    to go, so it never gives up while the service still waits. Returns False
+    when it was not running.
 
     :raises ShutdownFailed: when the service did not accept the shutdown.
     :raises StopTimeout: when it was still running at the end.

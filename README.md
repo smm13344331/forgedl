@@ -270,8 +270,10 @@ app and to `download --watch`. One runs per user. `forgedl download` and the app
 it when it is not running; `forgedl service start` starts it on its own. It goes on
 when they end, until `forgedl service stop`.
 
-A download that was running when the service stopped is paused at the service's next
-start; `forgedl resume` goes on with it.
+`forgedl service stop` lets running downloads finish for its `--timeout` (5 seconds
+by default), then pauses the rest. A download that was running when the service
+stopped, by a stop or otherwise, is paused by its next start at the latest;
+`forgedl resume` goes on with it.
 
 ### Where its files are
 

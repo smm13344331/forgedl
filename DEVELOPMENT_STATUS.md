@@ -49,6 +49,10 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
   swallowed, and no event is dropped silently (#8).
 - At its start, downloads that were running when it stopped are paused, ready to
   resume.
+- `service stop` and `service restart` succeed while downloads run: the service lets
+  them finish for the command's `--timeout` (5 s for `stop`, 10 s for `restart`),
+  pauses the rest and exits, and the command waits for it; `resume` goes on with a
+  paused one (#39).
 - `pause`, `resume`, `cancel` and `retry` refuse a download in a state that does not
   allow them, and change nothing (#15).
 - `cancel` of a running download leaves it cancelled, with `Cancelled by user`, and
@@ -159,7 +163,6 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
 | Issue | What is broken |
 |-------|----------------|
 | #37 | A relative `-o` path and the default file name are saved in the service's folder, not the folder the command runs in. |
-| #39 | `service stop` and `restart` fail while a download runs: the CLI waits 5 s, the service 30 s. |
 | #40 | Downloads from servers without byte ranges show no progress and are recorded as 0 bytes. |
 | #41 | Two downloads to the same destination at once both report completed; one file replaces the other. |
 | #42 | A download in chunks shows no progress and no speed until a chunk ends. |

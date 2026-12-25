@@ -828,7 +828,39 @@ class TestServiceStop:
         assert result.exit_code == 0
         assert "not running" in result.output.lower()
 
+    @pytest.mark.parametrize(
+        ("args", "sent"),
+        [([], 5.0), (["--timeout", "40"], 40.0), (["-t", "0"], 0.0)],
+    )
+    def test_service_stop_sends_its_timeout(
+        self, monkeypatch: pytest.MonkeyPatch, args: list[str], sent: float
+    ) -> None:
+        """#39: --timeout is the service's own wait for its downloads."""
 
+        class MockLifecycle:
+            _running = True
+            timeouts: list[float] = []
+
+            def is_service_running(self):
+                return self._running
+
+            def send_shutdown(self, timeout=5.0):
+                self.timeouts.append(timeout)
+                self._running = False
+                return True
+
+        mock_lifecycle = MockLifecycle()
+        monkeypatch.setattr(api, "get_lifecycle", lambda: mock_lifecycle)
+
+        result = CliRunner().invoke(cli.app, ["service", "stop", *args])
+
+        assert result.exit_code == 0, result.output
+        assert mock_lifecycle.timeouts == [sent]
+
+    def test_service_stop_refuses_a_negative_timeout(self) -> None:
+        result = CliRunner().invoke(cli.app, ["service", "stop", "--timeout", "-1"])
+
+        assert result.exit_code == 2, result.output
 
 
 class TestServiceRestart:
@@ -882,6 +914,26 @@ class TestServiceRestart:
 
         assert result.exit_code == 0
         assert "restarted" in result.output.lower()
+
+    @pytest.mark.parametrize(("args", "sent"), [([], 10.0), (["-t", "3"], 3.0)])
+    def test_service_restart_sends_its_timeout(
+        self, monkeypatch: pytest.MonkeyPatch, args: list[str], sent: float
+    ) -> None:
+        """#39: the stop's wait for downloads is the restart's --timeout."""
+        stops: list[tuple] = []
+
+        def stop(timeout, lifecycle=None, *, grace=api.STOP_GRACE):
+            stops.append((timeout, grace))
+            return True
+
+        monkeypatch.setattr(api, "is_running", lambda lifecycle=None: True)
+        monkeypatch.setattr(api, "stop_service", stop)
+        monkeypatch.setattr(api, "start_service", lambda *a, **k: True)
+
+        result = CliRunner().invoke(cli.app, ["service", "restart", *args])
+
+        assert result.exit_code == 0, result.output
+        assert stops == [(sent, api.RESTART_STOP_GRACE)]
 
 
 class TestServiceStatus:
@@ -1669,6 +1721,50 @@ class TestPrintedAsWritten:
         assert result.exit_code == 1, result.output
         assert isinstance(result.exception, SystemExit), result.exception
         assert result.output.strip() == printed
+
+    @pytest.mark.parametrize(
+        ("error", "printed"),
+        [
+            (api.ShutdownFailed("x"), "Error: Failed to send shutdown request."),
+            (api.StopTimeout("x"), "Error: Service did not stop within timeout."),
+            (
+                RuntimeError("socket [hd] gone"),
+                "Error stopping service: socket [hd] gone",
+            ),
+        ],
+    )
+    def test_service_restart_stop_errors_print_as_written(
+        self, wide, monkeypatch: pytest.MonkeyPatch, error: Exception, printed: str
+    ) -> None:
+        """#39: the restart's errors are styled text, never their markup."""
+
+        def fail(*args, **kwargs):
+            raise error
+
+        monkeypatch.setattr(api, "is_running", lambda lifecycle=None: True)
+        monkeypatch.setattr(api, "stop_service", fail)
+        result = CliRunner().invoke(cli.app, ["service", "restart"])
+
+        assert result.exit_code == 1, result.output
+        assert isinstance(result.exception, SystemExit), result.exception
+        assert result.output.splitlines() == ["Stopping existing service...", printed]
+
+    def test_service_restart_start_error_prints_as_written(
+        self, wide, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def fail(*args, **kwargs):
+            raise api.ServiceStartFailed("log at /x/[hd].log")
+
+        monkeypatch.setattr(api, "is_running", lambda lifecycle=None: False)
+        monkeypatch.setattr(api, "start_service", fail)
+        result = CliRunner().invoke(cli.app, ["service", "restart"])
+
+        assert result.exit_code == 1, result.output
+        assert result.output.splitlines() == [
+            "Starting new service...",
+            "Error: Failed to start service: log at /x/[hd].log",
+            "Service is now stopped.",
+        ]
 
 
 # A file name ending in a backslash (#44).
