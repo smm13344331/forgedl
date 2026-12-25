@@ -71,7 +71,7 @@ from .. import api
 from ..config import ConfigManager
 from ..service.events import Outcome, StreamState
 from ..site_request import SiteRequest
-from ..utils import filename_from_url
+from ..utils import filename_from_url, safe_filename
 
 logger = logging.getLogger(__name__)
 
@@ -178,13 +178,7 @@ def safe_name(name: object) -> str:
     part, no control characters; empty when nothing is left."""
     if not isinstance(name, str):
         return ""
-    name = name.replace("\\", "/").rsplit("/", 1)[-1]
-    name = "".join(c for c in name if c.isprintable()).strip()
-    if name in ("", ".", ".."):
-        return ""
-    while len(name.encode("utf-8")) > 255:
-        name = name[:-1]
-    return name
+    return safe_filename(name)
 
 
 def numbered(path: Path, number: int) -> Path:

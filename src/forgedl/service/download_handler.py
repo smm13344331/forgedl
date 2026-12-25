@@ -253,27 +253,45 @@ class DownloadService:
         downloads = self.database.list_downloads()
         return Snapshot(tuple(self._download_state(d) for d in downloads))
 
+    def _running(self, download: Download) -> bool:
+        """Whether the download runs in a task of the service now."""
+        return download.id in self.download_tasks and download.status in (
+            DownloadStatus.PENDING,
+            DownloadStatus.DOWNLOADING,
+        )
+
+    def _live_numbers(
+        self, download: Download, downloaded_bytes: int
+    ) -> tuple[int, int | None, float, float]:
+        """A download's downloaded bytes, total, percentage and speed: its
+        record's (``downloaded_bytes`` and its total), or a running download's
+        live ones from its telemetry. The record of a download sent in one
+        stream holds its bytes only once it ends."""
+        total_bytes = download.total_bytes
+        progress = download.progress
+        speed = 0.0
+        live = (
+            self._telemetry_collector.get(download.id)
+            if self._running(download)
+            else None
+        )
+        if live is not None:
+            downloaded_bytes = live.downloaded_bytes
+            if live.total_bytes is not None:
+                total_bytes = live.total_bytes
+            progress = live.progress
+            speed = live.speed_bytes_per_sec
+        return downloaded_bytes, total_bytes, progress, speed
+
     def _download_state(self, download: Download) -> DownloadState:
         """A download's record for the stream: the database's, with the live
         numbers of a running download laid over it."""
         status = download.status.value
-        downloaded_bytes = download.total_downloaded_bytes
-        total_bytes = download.total_bytes
-        progress = download.progress
-        speed = 0.0
-        live_chunks = {}
-        running = download.id in self.download_tasks and download.status in (
-            DownloadStatus.PENDING,
-            DownloadStatus.DOWNLOADING,
+        downloaded_bytes, total_bytes, progress, speed = self._live_numbers(
+            download, download.total_downloaded_bytes
         )
-        if running:
-            live = self._telemetry_collector.get(download.id)
-            if live is not None:
-                downloaded_bytes = live.downloaded_bytes
-                if live.total_bytes is not None:
-                    total_bytes = live.total_bytes
-                progress = live.progress
-                speed = live.speed_bytes_per_sec
+        live_chunks = {}
+        if self._running(download):
             live_chunks = self._telemetry_collector.chunks(download.id)
 
         chunks = []
@@ -508,7 +526,12 @@ class DownloadService:
         return self._with_shared_lock(do_list)
 
     def _download_to_dict(self, download: Download) -> dict:
-        """Convert a Download to dictionary for IPC response."""
+        """Convert a Download to dictionary for IPC response: a running
+        download's with its live bytes, total and percentage, as the stream
+        shows them."""
+        downloaded_bytes, total_bytes, progress, _ = self._live_numbers(
+            download, download.downloaded_bytes
+        )
         chunks_data = []
         for chunk in download.chunks:
             chunks_data.append({
@@ -527,10 +550,10 @@ class DownloadService:
             "url": download.url,
             "output_path": str(download.output_path),
             "status": download.status.value,
-            "downloaded_bytes": download.downloaded_bytes,
-            "total_bytes": download.total_bytes,
+            "downloaded_bytes": downloaded_bytes,
+            "total_bytes": total_bytes,
             "error": download.error,
-            "progress": download.progress,
+            "progress": progress,
             "created_at": download.created_at,
             "updated_at": download.updated_at,
             # Chunks information for detailed progress tracking
@@ -652,10 +675,16 @@ class DownloadService:
         if refused is not None:
             return refused
 
-        output_path = Path(params.get("output_path") or filename_from_url(url))
-        folder = output_path.expanduser()
-        if folder.is_dir():
-            output_path = folder / filename_from_url(url)
+        given = params.get("output_path")
+        if given:
+            output_path = Path(given)
+            folder = output_path.expanduser()
+            if folder.is_dir():
+                output_path = folder / filename_from_url(url)
+        else:
+            # The URL's name in the service's folder, even where a folder of
+            # that name is there: it is never read as a folder to save in.
+            output_path = Path(filename_from_url(url))
 
         if not self.database:
             return {"error": {"code": 500, "message": "Database not initialized"}}
