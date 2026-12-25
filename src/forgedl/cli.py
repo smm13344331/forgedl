@@ -803,8 +803,12 @@ def flush(
         console.print("[yellow]WARNING: This will delete ALL download records, including active downloads.[/]")
 
     # --all: every download; otherwise (--completed is the default) the
-    # completed, verified, cancelled and failed ones.
-    downloads = client.flushable(delete_all=delete_all)
+    # completed, verified, cancelled and failed ones. A list that could not be
+    # read is an error, not nothing to delete.
+    try:
+        downloads = client.flushable(delete_all=delete_all)
+    except api.ServiceError as exc:
+        _fail(exc)
 
     if not downloads:
         console.print("[yellow]No downloads to delete.[/]")
@@ -1115,6 +1119,10 @@ def verify(
                 console.print(
                     f"  Expected SHA-256:   {_escape(result.expected_sha256)}"
                 )
+            elif result.sha256:
+                console.print(f"  SHA-256: {_escape(result.sha256)}")
+            if result.size_mismatch:
+                raise typer.Exit(code=1)
         return
 
     # 4) Fallback: we never reached a defined outcome. Never imply success just

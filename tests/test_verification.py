@@ -504,3 +504,164 @@ def test_no_unintended_files_created(svc):
     allowed_new = {"forgedl-db.lock"}
     new_files = after - before
     assert new_files <= allowed_new
+
+
+# ---------------------------------------------------------------------------
+# 15. A file larger than its download (#35).
+# ---------------------------------------------------------------------------
+def test_verify_file_larger_than_its_record(svc):
+    """#35: verify wrote the file's size as the bytes downloaded, above the
+    total, and no record could be read back. It is a size mismatch now, and
+    the record keeps its bytes."""
+    payload = b"downloaded-content"
+    download = _make_download(svc, "grown.bin", payload, status=DownloadStatus.COMPLETED)
+    grown = payload + b"extra\n"
+    download.output_path.write_bytes(grown)
+
+    result = svc.verify_download({"download_id": 1})
+
+    assert result["verified"] is False
+    assert result["size_mismatch"] is True
+    assert result["verification_error"] == (
+        f"Size mismatch: expected {len(payload)} bytes, the file has {len(grown)}"
+    )
+    assert result["actual_size"] == len(grown)
+    assert result["sha256"] == _sha(grown)
+
+    row = svc.database.connection.execute(
+        "SELECT downloaded_bytes, total_bytes FROM downloads WHERE id = 1"
+    ).fetchone()
+    assert (row["downloaded_bytes"], row["total_bytes"]) == (len(payload), len(payload))
+    reloaded = svc.database.get_download(1)
+    assert reloaded.status == DownloadStatus.FAILED
+    assert reloaded.verification_error.startswith("Size mismatch")
+    assert reloaded.verified_at is None
+
+    # The service still reads every record: list, info and the stream.
+    assert [d["id"] for d in svc.list_downloads({})["downloads"]] == [1]
+    assert svc.get_download({"download_id": 1})["download"]["status"] == "failed"
+    assert [d.id for d in svc.stream_snapshot().downloads] == [1]
+
+
+def test_a_record_over_its_total_is_still_served(svc, caplog):
+    """#35: a record an earlier verify left with more bytes than its total
+    blocks no other: the service lists, shows and streams them all."""
+    payload = b"downloaded-content"
+    _make_download(svc, "grown.bin", payload, status=DownloadStatus.VERIFIED)
+    svc.database.add_download(
+        Download(
+            id=2,
+            url="https://example.com/other.bin",
+            output_path=svc.database.db_path.parent / "other.bin",
+            total_bytes=10,
+            downloaded_bytes=10,
+            status=DownloadStatus.COMPLETED,
+        )
+    )
+    svc.database.connection.execute(
+        "UPDATE downloads SET downloaded_bytes = ? WHERE id = 1", (len(payload) + 6,)
+    )
+    svc.database.connection.commit()
+
+    with caplog.at_level("WARNING", logger="forgedl.database"):
+        listed = svc.list_downloads({})["downloads"]
+        history = svc.get_history({"statuses": ["verified", "completed"]})["downloads"]
+        info = svc.get_download({"download_id": 1})["download"]
+        snapshot = svc.stream_snapshot()
+
+    assert sorted(d["id"] for d in listed) == [1, 2]
+    assert sorted(d["id"] for d in history) == [1, 2]
+    assert info["downloaded_bytes"] == info["total_bytes"] == len(payload)
+    assert sorted(d.id for d in snapshot.downloads) == [1, 2]
+    assert any("Download 1" in r.getMessage() for r in caplog.records)
+
+
+@pytest.fixture
+def grown_download(tmp_path: Path):
+    """A completed download of 10,240 bytes whose file grew by 6, and a second
+    one, in the service's database before the service starts; the service
+    then runs and is stopped after the test."""
+    from forgedl import api
+    from forgedl.utils import get_database_path
+
+    database = DownloadDatabase(get_database_path())
+    database.connect()
+    grown = tmp_path / "grown.bin"
+    grown.write_bytes(b"x" * 10240 + b"extra\n")
+    other = tmp_path / "other.bin"
+    other.write_bytes(b"y" * 100)
+    for download_id, path, size in ((1, grown, 10240), (2, other, 100)):
+        database.add_download(
+            Download(
+                id=download_id,
+                url=f"http://127.0.0.1:9/{path.name}",
+                output_path=path,
+                total_bytes=size,
+                downloaded_bytes=size,
+                status=DownloadStatus.COMPLETED,
+            )
+        )
+    database.close()
+
+    lifecycle = api.get_lifecycle()
+    api.start_service(timeout=10.0, lifecycle=lifecycle)
+    try:
+        yield lifecycle
+    finally:
+        api.stop_service(lifecycle=lifecycle)
+
+
+async def test_after_verify_of_a_larger_file_every_command_and_the_app_work(
+    grown_download, monkeypatch
+):
+    """#35, the CLI against a running service: verify reports the mismatch and
+    exits 1; list, info, the app's snapshot and flush then all still work and
+    show the download, where before each failed for every download."""
+    from rich.console import Console
+    from typer.testing import CliRunner
+
+    from forgedl import cli
+    from forgedl.api import AsyncEventStream
+    from forgedl.interactive.app_state import AppState
+    from forgedl.interactive.producer import ServiceProducer
+
+    monkeypatch.setattr(
+        cli, "console", Console(width=300, force_terminal=False, color_system=None)
+    )
+    runner = CliRunner()
+
+    verified = runner.invoke(cli.app, ["verify", "1"])
+    assert verified.exit_code == 1, verified.output
+    assert (
+        "Download 1 verification failed: Size mismatch: expected 10240 bytes, "
+        "the file has 10246"
+    ) in verified.output
+
+    listed = runner.invoke(cli.app, ["list"])
+    assert listed.exit_code == 0, listed.output
+    rows = [line for line in listed.output.splitlines() if ".bin" in line]
+    assert len(rows) == 2
+    assert "failed" in next(row for row in rows if "grown.bin" in row)
+
+    info = runner.invoke(cli.app, ["info", "1"])
+    assert info.exit_code == 0, info.output
+    assert "Download ID: 1" in info.output
+    assert "Status: failed" in info.output
+    assert "Downloaded: 10,240 bytes" in info.output
+
+    # The interactive app: it connects, and its snapshot holds both downloads.
+    state = AppState()
+    producer = ServiceProducer(
+        state, grown_download, AsyncEventStream.at(grown_download.get_socket_path())
+    )
+    try:
+        assert await producer.connect()
+    finally:
+        await producer.stop()
+    assert state.snapshot.connection.service_connected
+    assert state.snapshot.download(1).status == "failed"
+    assert state.snapshot.download(2) is not None
+
+    flushed = runner.invoke(cli.app, ["flush", "--yes"])
+    assert flushed.exit_code == 0, flushed.output
+    assert "Deleted 2 download records" in flushed.output
