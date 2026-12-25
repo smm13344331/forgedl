@@ -1673,7 +1673,9 @@ async def test_a_retry_drops_a_failed_verify_s_result(downloading, cli_on, tmp_p
 class _Idle:
     """Stands in for the downloader: a download runs until it is cancelled."""
 
-    async def download(self, download, config, site=None) -> None:
+    async def download(
+        self, download, config, site=None, owns_partial_file=False
+    ) -> None:
         await asyncio.Event().wait()
 
 
@@ -1755,7 +1757,9 @@ class _Writes:
         self.database = database
         self.payload = payload
 
-    async def download(self, download, config, site=None) -> None:
+    async def download(
+        self, download, config, site=None, owns_partial_file=False
+    ) -> None:
         download.output_path.write_bytes(self.payload)
         download.downloaded_bytes = len(self.payload)
         download.status = DownloadStatus.COMPLETED

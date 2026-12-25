@@ -240,8 +240,9 @@ is made.
 - `retry` and `retry --all` start over a cancelled download from a server that sends
   no byte ranges and no ETag or Last-Modified: they refused it (`cannot be safely
   resumed`, exit 1) though the partial file is the download's own, and only deleting
-  the file let it run. A file the download did not write is still never overwritten
-  (#69).
+  the file let it run. The file stays until the server sends the file again, so a
+  retry whose link no longer serves (a 404) fails and leaves it. A file the download
+  did not write is still never overwritten (#69).
 - A download whose retry or resume is followed at once by a cancel or a pause, both
   handled in one turn of the service's loop (two requests in one write), is no longer
   kept as running: `service status` showed `Active downloads: 1` with nothing running,

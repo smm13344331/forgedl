@@ -92,13 +92,18 @@ def _refusal(command: DownloadCommand, status: DownloadStatus, download_id=1) ->
 
 class _Downloader:
     """Stands in for the DownloadManager: a download runs until it is cancelled,
-    and its copy of the record says paused then, as the real one's does."""
+    and its copy of the record says paused then, as the real one's does. It
+    records whether each was told the file at its destination is its own."""
 
     def __init__(self) -> None:
         self.started: list[int] = []
+        self.owned: list[bool] = []
 
-    async def download(self, download: Download, config, site=None) -> None:
+    async def download(
+        self, download: Download, config, site=None, owns_partial_file=False
+    ) -> None:
         self.started.append(download.id)
+        self.owned.append(owns_partial_file)
         download.status = DownloadStatus.DOWNLOADING
         download.error = None
         try:
@@ -519,17 +524,21 @@ async def test_a_retry_starts_over_the_partial_file_its_download_wrote(
 ) -> None:
     # A download cancelled or cut part-way keeps the partial file it wrote,
     # which it cannot resume with no validator: retry refused it as one that
-    # 'cannot be safely resumed', and only deleting the file let it run.
+    # 'cannot be safely resumed', and only deleting the file let it run. The
+    # retry leaves the file to the downloader, told it is the download's own,
+    # which writes over it only once the server sends the file: a retry that
+    # removed it at once lost a whole file whose verify had failed, when the
+    # link no longer served.
     path = _add_with_file(service, status, 5, b"12345")
     method, params = RETRIES[how]
 
     getattr(service.service, method)(params)
     await asyncio.sleep(0)
 
-    assert not path.exists()
+    assert path.read_bytes() == b"12345"
     assert service.downloader.started == [1]
+    assert service.downloader.owned == [True]
     assert service.record().status == S.PENDING
-    assert service.record().downloaded_bytes == 0
 
 
 @pytest.mark.parametrize("how", RETRIES)

@@ -142,13 +142,16 @@ with aiohttp. The service makes one for its lifetime.
 
 ### 5.1 One stream or chunks
 
-`DownloadManager.download(download, config)`:
+`DownloadManager.download(download, config, site, owns_partial_file)`:
 
 1. refuses a URL that is not HTTP or HTTPS, and creates the destination's folder;
 2. refuses a destination that is a folder (`IsADirectoryError`, `Destination is a
    folder, not a file`), and one that holds a non-empty file, unless the download has
    a validator (ETag or Last-Modified) to resume it with: `FileExistsError`, `File
-   already exists and cannot be safely resumed`;
+   already exists and cannot be safely resumed`. A file the caller says is the
+   download's own (`owns_partial_file`, a retry's, section 6.3) is not refused: with no
+   validator it is written over from byte 0 only once the server answers 200 (chunks:
+   once they are assembled), so a link that no longer serves leaves it as it was (#69);
 3. with `max_concurrent_chunks` above 1, downloads in chunks
    (`download_parallel`); else in one stream. The service sets it from
    `max_concurrent_chunks_per_file` (4), so its downloads take the chunk path.
@@ -374,8 +377,11 @@ section 5.1 says.
   pending, with no verification result (section 6.4), and refuses (409) a destination
   that holds a non-empty file it cannot resume (no ETag or Last-Modified), unless that
   is the download's own partial file, its size the record's `downloaded_bytes`: that
-  one it removes, and the download starts over, as with no file there
-  (`_unresumable_file`, #69). `retry --all` skips what `retry` refuses. Both refuse
+  one the download starts over, as with no file there (`_unresumable_file`, #69). The
+  retry leaves the file to the downloader (`owns_partial_file`, section 5.1), which
+  writes over it only once the server sends the file: a retry whose link no longer
+  serves fails and leaves the file, as it does with a validator. `retry --all` skips
+  what `retry` refuses. Both refuse
   (409) a destination another download holds, and their `--all` forms skip such a
   download, naming the other (#41).
 - A task that ends records the download as completed (with the bytes and total the

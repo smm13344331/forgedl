@@ -62,10 +62,13 @@ class OneStreamServer:
     - ``cut``: as ``norange``, but the first transfer (a GET that is not the
       one-byte range probe) drops after :data:`CUT` bytes;
     - ``cut-plain``: as ``cut``, with no ETag and no Last-Modified date.
+
+    A kind in :attr:`gone` answers 404, as a link that no longer serves.
     """
 
     def __init__(self) -> None:
         self.transfers: dict[str, int] = {}
+        self.gone: set[str] = set()
         self._runner: web.AppRunner | None = None
         self.base = ""
 
@@ -90,6 +93,8 @@ class OneStreamServer:
 
     async def handle(self, request: web.Request) -> web.StreamResponse:
         kind = request.match_info["kind"]
+        if kind in self.gone:
+            return web.Response(status=404)
         body = COMPRESSED if kind == "gzip" else PAYLOAD
         headers = {"Content-Type": "application/octet-stream"}
         if kind != "chunked":
@@ -351,6 +356,42 @@ async def test_retry_of_a_cancelled_stream_with_no_validator_starts_it_over(
     assert server.transfers["plain"] == 2
 
 
+@pytest.mark.parametrize(
+    "method", ["RETRY_DOWNLOAD", "BULK_RETRY_DOWNLOADS"], ids=["retry", "retry-all"]
+)
+async def test_a_retry_whose_link_no_longer_serves_keeps_the_file(
+    service, server, tmp_path, method
+):
+    """#69: a download from a server with no ETag or Last-Modified completes,
+    a verify with a mistyped -e fails it with its size unchanged, and its link
+    then answers 404. The retry took the whole file for the download's own
+    partial one and removed it before asking the server, so it failed on the
+    404 with no file left. The file now stays until the server sends it."""
+    path = tmp_path / "plain.bin"
+    dl_id = await _add_download(service, server.url("plain"), tmp_path, "plain.bin")
+    await _until_record(service, dl_id, lambda r: r["status"] == "completed")
+    verified = await _request(
+        service,
+        "v",
+        "VERIFY_DOWNLOAD",
+        {"download_id": dl_id, "expected_sha256": "0" * 64},
+    )
+    assert verified["result"]["verified"] is False, verified
+    record = await _record(service, dl_id)
+    assert record["status"] == "failed"
+    assert record["downloaded_bytes"] == path.stat().st_size == len(PAYLOAD)
+    server.gone.add("plain")
+
+    await _request(service, "r", method, {"download_id": dl_id})
+
+    record = await _until_record(
+        service, dl_id, lambda r: r["status"] not in ("pending", "downloading")
+    )
+    assert record["status"] == "failed"
+    assert "404" in record["error"]
+    assert path.read_bytes() == PAYLOAD
+
+
 # -- the downloader alone ------------------------------------------------------
 @pytest.mark.parametrize("chunks", [1, 4], ids=["serial", "parallel"])
 @pytest.mark.parametrize("kind", [*KINDS, "cut", "cut-plain"])
@@ -383,3 +424,43 @@ async def test_the_downloader_reports_and_records_the_stream(
     assert download.downloaded_bytes == download.total_bytes == len(PAYLOAD)
     shown = [e.downloaded_bytes for e in events]
     assert len(set(shown)) > 2 and shown[-1] == len(PAYLOAD)
+
+
+@pytest.mark.parametrize("chunks", [1, 4], ids=["serial", "parallel"])
+@pytest.mark.parametrize("served", [True, False], ids=["served", "gone"])
+async def test_the_downloader_writes_over_its_own_file_once_the_server_sends_it(
+    server, tmp_path, chunks, served
+):
+    """#69: told the file at the destination is the download's own
+    (``owns_partial_file``, as a retry finds it), the downloader with no
+    validator to resume it downloads the file again over it, and only once
+    the server sends the file: a link that answers 404 leaves it as it was.
+    Not told, it refuses the file."""
+    old = b"the file a verify failed"
+    path = tmp_path / "plain.bin"
+    path.write_bytes(old)
+    if not served:
+        server.gone.add("plain")
+    manager = DownloadManager()
+    manager.set_max_concurrent_chunks(chunks)
+    config = DownloadConfig(retry_attempts=2, retry_backoff_max=0.1)
+
+    def download() -> Download:
+        return Download(
+            url=server.url("plain"), output_path=path, id=1, downloaded_bytes=len(old)
+        )
+
+    with pytest.raises(FileExistsError):
+        await manager.download(download(), config)
+    assert path.read_bytes() == old
+
+    owned = download()
+    await manager.download(owned, config, owns_partial_file=True)
+
+    if served:
+        assert owned.status is DownloadStatus.COMPLETED, owned.error
+        assert path.read_bytes() == PAYLOAD
+    else:
+        assert owned.status is DownloadStatus.FAILED
+        assert owned.error == "Unexpected HTTP response: 404"
+        assert path.read_bytes() == old

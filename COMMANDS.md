@@ -263,7 +263,9 @@ or Last-Modified from the server) is not overwritten: the retry is refused with
 `Cannot retry: destination file 'NAME' exists and cannot be safely resumed. Delete or
 rename the file to retry.`, and exits 1. The partial file the download wrote itself,
 as one cancelled or cut part-way leaves it (its size is the bytes the download
-recorded), is not refused: the retry removes it and starts the file over. A retry
+recorded), is not refused: the retry starts the file over, writing over it once the
+server sends the file. Until then the file stays, so a retry whose link no longer
+serves (a 404) fails and leaves the file as it was. A retry
 whose destination another pending, downloading or paused download saves to is
 refused: `Cannot retry: PATH is already the destination of download 4 (pending)`
 (#41).
