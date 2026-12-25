@@ -36,12 +36,14 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
   answer) shows its bytes growing in `--watch`, the app and `list` while it runs, and
   records the file's size as its downloaded bytes and its total once complete; one cut
   part-way starts over from byte 0, with a validator or without (#40). `list` and
-  `info` show it `downloading` while it runs (#89).
+  `info` show it `downloading` while it runs (#89). `--watch` ends a completed file of
+  0 bytes at 100%, as any other (#90).
 - A download in chunks shows its bytes, percentage and speed moving as its chunks
   write, in `--watch`, the app, `list` and `info`, not only when a chunk ends; its
   bytes are the sum of the bytes its chunks have written, and its speed is measured
   over the last second (#42). A download whose bytes stop, in chunks or in one
-  stream, has no speed a second after its last bytes (#90). Paused or failed, `list` and `info` show the bytes its
+  stream, has no speed a second after its last bytes (#90); one whose bytes come in
+  bursts seconds apart keeps their speed between them. Paused or failed, `list` and `info` show the bytes its
   chunk files hold, as the app does (#69).
 - Pause and resume: a resumed download keeps its completed chunks, and an unfinished
   chunk goes on after the bytes it kept, when the server's file is unchanged (ETag or
@@ -126,8 +128,9 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
 - `verify` and `verify --all` fail a file smaller than its download, and one changed
   since its last passing verify; a failure keeps the size and SHA-256 that verify
   recorded, `verify --all` names each failure, and every failed verification exits 1
-  (#36). `verify --all` skips a failed or cancelled download with no file, such as a
-  404, and it does not make it exit 1 (#59); a folder or an empty file at its
+  (#36). `verify --all` skips a download whose transfer failed or was cancelled with
+  no file, such as a 404, and it does not make it exit 1 (#59), as its help and
+  question say (#90); a folder or an empty file at its
   destination counts as no file (#77). An empty file passes `verify` and
   `verify --all` when the download has 0 bytes, as a 200 with `Content-Length: 0`
   (#77). `verify` and `verify --all` name a destination that is a folder

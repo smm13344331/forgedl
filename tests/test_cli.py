@@ -666,6 +666,21 @@ def test_verify_help_says_an_expected_sha256_is_kept() -> None:
     assert "the download keeps it for later verifies." in text
 
 
+def test_verify_help_says_a_failed_verify_is_checked_again() -> None:
+    """#90: verify --help said --all skips 'a failed or cancelled one with no
+    file', but one a verify failed after its transfer completed is checked
+    again, its file still gone a missing file (#65). Only one whose transfer
+    failed or was cancelled with no file of its own is skipped."""
+    text = " ".join(_help(["verify"]).replace("│", " ").split())
+
+    assert (
+        "Verify every completed, verified, failed or cancelled download; one whose "
+        "transfer failed or was cancelled with no file of its own is skipped, and "
+        "one that failed a verify after its transfer completed is checked again."
+    ) in text
+    assert "a failed or cancelled one with no file is skipped" not in text
+
+
 class TestVerifyAllNamesEachFailure:
     """#36: verify --all passed truncated and changed files and exited 0
     whatever failed. It names each failure and why, and exits 1 when one

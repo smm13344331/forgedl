@@ -22,6 +22,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from itertools import pairwise
 from pathlib import Path
 
 # A download's speed is the bytes it gained over the last SPEED_WINDOW seconds
@@ -32,6 +33,10 @@ from pathlib import Path
 # bytes have stopped, as from a server that holds the connection and sends
 # nothing, and a stall sends no report that would measure it again.
 SPEED_WINDOW = 1.0
+# One whose bytes come in bursts further apart than SPEED_WINDOW (a server that
+# sends 16 KiB every 2 s) keeps its speed for this many times the longest wait
+# between the reports its speed spans, so it has a speed between two bursts.
+SPEED_STALL_FACTOR = 2.0
 # The shortest time a speed is measured over: the bytes of a download's first
 # reports, a few milliseconds apart, count as gained over this long, so its
 # speed is set from its first bytes and never far above what arrives.
@@ -207,13 +212,15 @@ class TelemetryCollector:
 
         One that has reported nothing for :data:`SPEED_WINDOW` has no speed:
         the one measured at its last report is dropped, rather than held for
-        as long as its bytes stay stopped."""
+        as long as its bytes stay stopped. One whose reports come further
+        apart keeps it longer (:meth:`_stall_after`)."""
         with self._lock:
             download = self._downloads.get(download_id)
             if (
                 download is not None
                 and download.speed_bytes_per_sec
-                and time.monotonic() - download.timestamp >= SPEED_WINDOW
+                and time.monotonic() - download.timestamp
+                >= self._stall_after(download_id)
             ):
                 download.speed_bytes_per_sec = 0.0
             return download
@@ -289,6 +296,15 @@ class TelemetryCollector:
         if since >= now:
             return 0.0
         return (downloaded_bytes - base) / max(now - since, SPEED_MIN_SPAN)
+
+    def _stall_after(self, download_id: int) -> float:
+        """How long the download may report nothing before it has no speed:
+        :data:`SPEED_WINDOW`, or :data:`SPEED_STALL_FACTOR` times the longest
+        wait between the reports its speed spans when that is longer, as for
+        bytes that come in bursts seconds apart. Call it holding the lock."""
+        samples = self._samples.get(download_id, ())
+        waits = (later[0] - earlier[0] for earlier, later in pairwise(samples))
+        return max(SPEED_WINDOW, SPEED_STALL_FACTOR * max(waits, default=0.0))
 
     def _calculate_chunk_progress(
         self,

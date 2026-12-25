@@ -615,7 +615,10 @@ is not a gap.
     no speed; its first bytes after a chunk's start do. Bytes that fall (a chunk that
     starts its file over) start the measurement again, and a download that stops
     has none; nor has one that has reported nothing for `SPEED_WINDOW`, as when its
-    server holds the connection and sends nothing (#90).
+    server holds the connection and sends nothing (#90). One whose reports come
+    further apart, as bytes a server sends in bursts seconds apart, keeps its speed
+    until it has reported nothing for `SPEED_STALL_FACTOR` (2) times the longest wait
+    between the reports its speed spans, rather than showing none between bursts.
 - **`coalescer.py`** - `ProgressCoalescer`: a running download reports every 64 KiB a
   chunk writes, far more often than a client can use. The progress callbacks mark
   which downloads and which of their chunks changed; once an interval the coalescer
@@ -629,8 +632,10 @@ is not a gap.
     Each download sends at most one update an interval.
   - Nothing changes, nothing is sent: no timer runs while no change waits.
   - A download whose last update had a speed gets one more once it has been quiet
-    for `SPEED_WINDOW` (`quiet`), with no speed: a stall sends no report, so a client
-    kept the last speed for as long as the stall lasted (#90).
+    for `SPEED_WINDOW` (`quiet`), and another each `quiet` after while the telemetry
+    still gives it a speed; once it gives none, that update has no speed: a stall
+    sends no report, so a client kept the last speed for as long as the stall lasted
+    (#90).
   - An event that carries a download's whole record (`completed`, `paused`, `removed`
     ...) drops its waiting changes, which the record holds, so no update follows it
     with older numbers.
@@ -743,7 +748,9 @@ the snapshot and then each `added`, `progress` and record event. Its speed colum
 own estimate, which needs two updates of the bar and holds its last value while no
 byte arrives, stands in only for a completed download, as its average (#42). A
 download with bytes and no speed shows `0 bytes/s`, as a stalled one does a second
-after its last bytes (#90). A download's bar ends
+after its last bytes (#90). Its percentage column (`cli.WatchPercentageColumn`)
+shows 100% for a total of 0, as Rich's full bar does there, where Rich's own gives 0%,
+so a completed download of 0 bytes ends at 100% (#90). A download's bar ends
 when it completes, fails, is cancelled or is removed: a failed or removed one as
 `FAILED` and the reason, in red, and a cancelled one as `CANCELLED`, in the grey of a
 cancelled download, since a cancel is no failure. The watch ends when every one has,

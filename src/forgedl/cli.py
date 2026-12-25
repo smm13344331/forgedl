@@ -312,6 +312,18 @@ class ServiceSpeedColumn(TransferSpeedColumn):
         )
 
 
+class WatchPercentageColumn(TaskProgressColumn):
+    """A watched download's percentage. Rich's gives 0% for a total of 0
+    while its bar is full, so a download of 0 bytes ended at ``0/0 bytes``
+    and 0% though it completed; all of its 0 bytes are there, so it shows
+    100%, as its bar does."""
+
+    def render(self, task) -> Text:
+        if task.total == 0:
+            return Text("100%", style="progress.percentage", justify=self.justify)
+        return super().render(task)
+
+
 class WatchProgressHandler:
     """Handles live progress display for watched downloads.
 
@@ -345,7 +357,7 @@ class WatchProgressHandler:
             BarColumn(),
             DownloadColumn(),
             ServiceSpeedColumn(),
-            TaskProgressColumn(),
+            WatchPercentageColumn(),
             console=console,
             disable=False,
         )
@@ -1218,6 +1230,16 @@ def retry(
         console.print("[yellow]Download may not be in a retryable state[/]")
 
 
+# What verify --all checks, as its help and its question say it. One a verify
+# failed after its transfer completed had a file of its own, so it is checked
+# again however its file is now (#65).
+VERIFY_ALL = (
+    "every completed, verified, failed or cancelled download; one whose transfer "
+    "failed or was cancelled with no file of its own is skipped, and one that "
+    "failed a verify after its transfer completed is checked again."
+)
+
+
 @app.command(name="verify")
 def verify(
     download_id: int | None = typer.Argument(
@@ -1228,10 +1250,7 @@ def verify(
         False,
         "--all",
         "-a",
-        help=(
-            "Verify every completed, verified, failed or cancelled download; "
-            "a failed or cancelled one with no file is skipped."
-        ),
+        help=f"Verify {VERIFY_ALL}",
     ),
     expected_sha256: str | None = typer.Option(
         None,
@@ -1270,12 +1289,7 @@ def verify(
     # Handle bulk verify with --all
     if all:
         if not yes:
-            _ask_before_all(
-                "This will verify every completed, verified, failed or "
-                "cancelled download; a failed or cancelled one with no file is "
-                "skipped.",
-                "Verify",
-            )
+            _ask_before_all(f"This will verify {VERIFY_ALL}", "Verify")
         _bulk_verify()
         return
 

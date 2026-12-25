@@ -141,3 +141,41 @@ def test_a_download_that_reports_nothing_for_a_window_has_no_speed(
     clock.now = 100.5 + SPEED_WINDOW
     assert collector.get(1).speed_bytes_per_sec == 0.0
     assert report(collector, clock, 3.0, 60_000) == pytest.approx(10_000 / 2.5)
+
+
+def test_bytes_in_bursts_seconds_apart_keep_their_speed_between_them(
+    clock: Clock,
+) -> None:
+    """#90: a server that sends 16 KiB every 2 s. Each burst is measured over
+    the 2 s since the last, and the speed stays between two bursts rather than
+    falling to nothing a second after each: twice the longest wait between the
+    reports it spans. Once the bursts stop, it falls after that long."""
+    collector = TelemetryCollector()
+    report(collector, clock, 0.0, 16384)
+    for burst in range(1, 6):
+        at = 2.0 * burst
+        assert report(collector, clock, at, (burst + 1) * 16384) == pytest.approx(8192)
+        for quiet in (0.5, 1.0, 1.5, 1.99):
+            clock.now = 100.0 + at + quiet
+            assert collector.get(1).speed_bytes_per_sec == pytest.approx(8192)
+    clock.now = 100.0 + 10.0 + 2 * 2.0 - 0.01
+    assert collector.get(1).speed_bytes_per_sec == pytest.approx(8192)
+    clock.now = 100.0 + 10.0 + 2 * 2.0
+    assert collector.get(1).speed_bytes_per_sec == 0.0
+
+
+def test_a_burst_read_in_several_reports_keeps_the_wait_before_it(
+    clock: Clock,
+) -> None:
+    """A burst that arrives as reports over 0.3 s still counts the 2 s wait
+    before it: its speed is kept until twice that wait after its last report,
+    not dropped a second after it."""
+    collector = TelemetryCollector()
+    report(collector, clock, 0.0, 0)
+    report(collector, clock, 0.1, 16384)
+    for n in range(4):
+        report(collector, clock, 2.1 + n * 0.1, 16384 + (n + 1) * 4096)
+    clock.now = 100.0 + 2.4 + 1.5
+    assert collector.get(1).speed_bytes_per_sec > 0
+    clock.now = 100.0 + 2.4 + 2 * 2.0 + 0.01
+    assert collector.get(1).speed_bytes_per_sec == 0.0
