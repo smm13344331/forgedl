@@ -206,9 +206,9 @@ forgedl cancel DOWNLOAD_ID
 ```
 
 Cancel a download that is pending, downloading or paused. Its record stays, as
-cancelled, with the error `Cancelled by user`, and `retry` can start it again.
-Cancelling a running download leaves it paused today, and `retry` then refuses it
-(#38).
+cancelled, with the error `Cancelled by user`, and `retry` can start it again. A
+running download stays cancelled once its transfer has stopped, with the bytes it
+had (#38).
 
 ### `forgedl retry`
 

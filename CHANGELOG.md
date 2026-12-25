@@ -109,5 +109,8 @@ is made.
   `3600 downloads · 3428 active`. Its list fits those being fetched before those
   waiting for a free slot, so a few running ahead of thousands queued are no longer
   pushed out by the newest queued (#61).
+- `cancel` of a running download leaves it cancelled, with `Cancelled by user`, and
+  `retry` starts it again; its task ended by writing it paused, over the cancel, and
+  `retry` then refused it (#38).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

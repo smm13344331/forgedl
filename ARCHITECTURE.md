@@ -229,7 +229,8 @@ ranges of the compressed stream instead of the file.
 - The failures a download expects are `EXPECTED_FAILURES`: `DownloadError`, aiohttp's
   errors, a timeout, `OSError` and `ValueError`. Any failure ends the download as
   failed, with its text in `error`; it never ends the caller. A cancellation (a pause,
-  a cancel, the service's stop) leaves the download paused.
+  a cancel, the service's stop) leaves its copy of the download paused; the service's
+  task then records the state the command gave it (section 6.3).
 
 ### 5.5 Resuming a download
 
@@ -339,9 +340,13 @@ given runs at once: no limit applies to how many (section 14).
   resume.
 - A task that ends records the download as completed or failed (with its error), from
   the downloader's report, then publishes `completed` or `error`.
-- A task that is cancelled records the download as paused and publishes `paused`. It
-  does so after a `cancel` too, which is why a running download that is cancelled ends
-  paused (#38).
+- A task that is cancelled ends after the command that cancelled it, and records the
+  bytes it holds with the state the command gave the download: cancelled, with its
+  error, after a `cancel`, then publishes `cancelled`; paused after a `pause` or the
+  service's stop, then publishes `paused` (#38).
+- Every task runs one coroutine, `_run_download`, whichever command started it. A task
+  that a newer one has replaced in `download_tasks` (a `retry` given while it was
+  still ending) records nothing when it ends.
 
 The destination is used as the client sent it: the service resolves a relative path
 against its own working folder, the folder it was started from (#37).
