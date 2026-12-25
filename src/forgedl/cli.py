@@ -559,6 +559,11 @@ def download(
             f"ID {added.download_id}: {_escape(url)}  →  "
             f"{_escape(str(saved_to))}"
         )
+        # Saved under a free name: another download holds the URL's (#41).
+        if added.note:
+            console.print(
+                f"           [yellow]{_escape(added.note)}[/]", highlight=False
+            )
 
     console.print()
 

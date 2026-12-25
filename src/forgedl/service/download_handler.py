@@ -36,7 +36,13 @@ from ..models import (
 )
 from ..progress import ChunkProgress, DownloadProgress, ProgressCallbacks
 from ..site_request import SiteRequest
-from ..utils import filename_from_url, get_database_path, get_next_download_id
+from ..utils import (
+    destination_key,
+    filename_from_url,
+    get_database_path,
+    get_next_download_id,
+    unique_path,
+)
 from .coalescer import ProgressCoalescer
 from .events import (
     ChunkState,
@@ -679,6 +685,14 @@ class DownloadService:
         An ``output_path`` that names an existing folder is where the file
         goes, under the URL's file name (``-o ~/Downloads``); the reply's
         ``output_path`` is the file the download saves to.
+
+        No two downloads that may still write a file save to one destination
+        (#41): the one that ended last replaced the other's file, and both
+        were recorded completed. A file named that another download holds
+        (:data:`~forgedl.database.HOLDING_STATUSES`) is refused (409, naming
+        that download). A URL's file name another holds is saved under the
+        first free numbered name (``setup (1).bin``), and the reply's
+        ``note`` says so.
         """
         url = params.get("url")
         if not url:
@@ -688,12 +702,15 @@ class DownloadService:
         if refused is not None:
             return refused
 
+        named = False
         given = params.get("output_path")
         if given:
             output_path = Path(given)
             folder = output_path.expanduser()
             if folder.is_dir():
                 output_path = folder / filename_from_url(url)
+            else:
+                named = True
         else:
             # The URL's name in the service's folder, even where a folder of
             # that name is there: it is never read as a folder to save in.
@@ -701,6 +718,20 @@ class DownloadService:
 
         if not self.database:
             return {"error": {"code": 500, "message": "Database not initialized"}}
+
+        # Requests are handled one at a time on the service's loop, so no
+        # other download can take the destination between this look and the
+        # record below.
+        held = self._held_destinations()
+        holder = held.get(destination_key(output_path))
+        note = None
+        if holder is not None:
+            clash = _held_by(output_path, holder)
+            if named:
+                return {"error": {"code": 409, "message": clash}}
+            free = unique_path(output_path, held)
+            note = f"{clash}: saved as {free.name}"
+            output_path = free
 
         next_id = get_next_download_id(self.database)
 
@@ -718,11 +749,38 @@ class DownloadService:
         self._start_task(download, self.config or DownloadConfig())
         self._publish_download(EventType.ADDED, download.id)
 
-        return {
+        reply = {
             "download_id": download.id,
             "status": download.status.value,
             "output_path": str(download.output_path),
         }
+        if note is not None:
+            reply["note"] = note
+        return reply
+
+    def _held_destinations(
+        self, excluding: int | None = None
+    ) -> dict[Path, tuple[int, DownloadStatus]]:
+        """Each destination a download holds, as
+        :func:`~forgedl.utils.destination_key` gives it, with that download's
+        id and status: the lowest id's where two hold one. ``excluding`` is a
+        download whose own hold does not count."""
+        held: dict[Path, tuple[int, DownloadStatus]] = {}
+        for download_id, path, status in self.database.held_destinations():
+            if download_id != excluding:
+                held.setdefault(destination_key(path), (download_id, status))
+        return held
+
+    def _clash(self, download: Download) -> str | None:
+        """Another download's hold on ``download``'s destination, in words;
+        None when none holds it. A retry or a resume would have both write
+        one file (#41)."""
+        if not download.output_path:
+            return None
+        holder = self._held_destinations(excluding=download.id).get(
+            destination_key(download.output_path)
+        )
+        return None if holder is None else _held_by(download.output_path, holder)
 
     def _commanded(
         self, command: DownloadCommand, params: dict
@@ -785,6 +843,9 @@ class DownloadService:
         download, refused = self._commanded(DownloadCommand.RESUME, params)
         if refused is not None:
             return refused
+        clash = self._clash(download)
+        if clash is not None:
+            return {"error": {"code": 409, "message": f"Cannot resume: {clash}"}}
         if site is not None:
             self._sites[download.id] = site
 
@@ -826,6 +887,9 @@ class DownloadService:
         download, refused = self._commanded(DownloadCommand.RETRY, params)
         if refused is not None:
             return refused
+        clash = self._clash(download)
+        if clash is not None:
+            return {"error": {"code": 409, "message": f"Cannot retry: {clash}"}}
 
         # Check if destination file exists and cannot be safely resumed
         # A download cannot be retried if the output file exists, is not
@@ -1319,6 +1383,18 @@ class DownloadService:
                 skipped += 1
                 continue
 
+            # Another download, one retried just before it among them, holds
+            # its destination.
+            clash = self._clash(download)
+            if clash is not None:
+                results.append({
+                    "download_id": download.id,
+                    "status": "skipped",
+                    "reason": clash,
+                })
+                skipped += 1
+                continue
+
             # Reset status and schedule download
             try:
                 if partial is not None:
@@ -1385,6 +1461,17 @@ class DownloadService:
                     "download_id": download.id,
                     "status": "skipped",
                     "reason": "already active",
+                })
+                skipped += 1
+                continue
+
+            # Another download holds its destination.
+            clash = self._clash(download)
+            if clash is not None:
+                results.append({
+                    "download_id": download.id,
+                    "status": "skipped",
+                    "reason": clash,
                 })
                 skipped += 1
                 continue
@@ -1686,6 +1773,17 @@ class DownloadService:
             "sha256": sha256,
             "size": size,
         }
+
+
+def _held_by(path: Path, holder: tuple[int, DownloadStatus]) -> str:
+    """Words for ``path`` held by another download, ``holder`` its id and
+    status: ``same.bin is already the destination of download 3
+    (downloading)``."""
+    download_id, status = holder
+    return (
+        f"{path} is already the destination of download {download_id} "
+        f"({status.value})"
+    )
 
 
 def _no_file_reason(download: Download) -> str | None:

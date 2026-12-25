@@ -77,7 +77,7 @@ src/forgedl/
 ├── models.py           Download, Chunk, their states, DownloadConfig, DOWNLOAD_COMMANDS (section 4)
 ├── config.py           ConfigManager: reads and writes config.toml (section 10.3)
 ├── logs.py             Where the logs go, at what level (section 11.6)
-├── utils.py            Shared helpers: the data folder, the database path, the next ID, file names, URL files, times
+├── utils.py            Shared helpers: the data folder, the database path, the next ID, file names and free numbered ones, URL files, times
 ├── settings.py         Friendly names, parsing and formatting of the settings; no command uses it yet
 └── theme.py            Rich colour styles; no command uses it yet
 ```
@@ -335,7 +335,8 @@ lower-cased, names the `ServiceHandler` method that answers it, which hands it t
 A reply carries `result`, or `error` as `{"code": ..., "message": ...}`: 400 for a
 request it refuses (a missing parameter, a state the command does not accept, a bad
 checksum), 404 for an unknown download or method, 409 for a retry whose destination
-cannot be resumed, 500 for the service's own failure. A handler that raises is
+cannot be resumed and for a destination another download holds (section 6.3), 500
+for the service's own failure. A handler that raises is
 answered with a 500 and its error is logged; the service goes on serving.
 
 ### 6.3 The downloads' tasks
@@ -350,6 +351,23 @@ request with no destination as the URL's file name; it was recorded as `.`, the
 service's folder, and failed at once (#53). That name is never itself read as a
 folder to save in, so its path's parent is always the service's folder (#84).
 
+A download that is pending, downloading, verifying or paused may still write its file,
+so it holds its destination (`database.HOLDING_STATUSES`) and no other download is
+given it (#41). The downloader's own check (section 5.1) runs when a download starts,
+before either of two such downloads has written, and the one that ended last replaced
+the other's file while both were recorded completed. `ADD_DOWNLOAD` compares the
+destination with every held one (`held_destinations`), each as
+`utils.destination_key` gives it (`~` expanded, made absolute against the service's
+folder, links followed), so `same.bin`, `./same.bin` and its absolute path are one. A
+destination the request names as a file is refused (409, `PATH is already the
+destination of download 3 (pending)`). One taken from the URL's file name (no
+destination, or a folder) gets the first numbered name that is neither held nor a
+file (`utils.unique_path`: `setup (1).bin`, `a (1).tar.gz`), and the reply's `note`
+says so, which `download` and the app print. Requests are handled one at a time on
+the service's loop, so nothing takes the destination between the look and the
+record. A download that ended holds nothing: its file, if there, is in the way as
+section 5.1 says.
+
 - `pause` cancels the download's task and records it as paused; `cancel` does the same
   and records it as cancelled, with the error `Cancelled by user`.
 - `resume` and `retry` start a new task for the download; `retry` first sets it back to
@@ -357,7 +375,9 @@ folder to save in, so its path's parent is always the service's folder (#84).
   that holds a non-empty file it cannot resume (no ETag or Last-Modified), unless that
   is the download's own partial file, its size the record's `downloaded_bytes`: that
   one it removes, and the download starts over, as with no file there
-  (`_unresumable_file`, #69). `retry --all` skips what `retry` refuses.
+  (`_unresumable_file`, #69). `retry --all` skips what `retry` refuses. Both refuse
+  (409) a destination another download holds, and their `--all` forms skip such a
+  download, naming the other (#41).
 - A task that ends records the download as completed (with the bytes and total the
   downloader wrote, section 5.1) or failed (with its error), from the downloader's
   report, then publishes `completed` or `error`.
@@ -659,7 +679,8 @@ extension (browser/extension/)  --native messaging (stdin/stdout)-->  helper
   Each command that needs the service starts it first when it is not running
   (`api.start_service`). `add` picks the path: the folder given, else ForgeDL's
   `output-dir` (`download_dir` in `config.toml`, else the desktop's Downloads
-  folder), the name the browser suggests or the URL's, numbered when taken. A
+  folder), the name the browser suggests or the URL's, numbered when a file or
+  any download's destination has it (`utils.unique_path`). A
   browser download the switch took names its file (`browser_path`); saved in
   that file's folder (as by default, when ForgeDL's folder and the browser's
   are the desktop's Downloads folder), ForgeDL takes that very path while
@@ -804,6 +825,9 @@ CREATE TABLE chunks (
 - At the service's start, every download that was downloading or verifying, and each
   of its chunks that was, is marked paused (`recover_interrupted_downloads`). Nothing
   resumes it until a `resume`.
+- `held_destinations` gives the id, destination and status of every download that
+  may still write its file (`HOLDING_STATUSES`), for the service's check that no two
+  save to one (section 6.3, #41).
 - `find_resumable_download` and `compact` exist, but nothing calls them yet.
 - A row with more `downloaded_bytes` than its `total_bytes` breaks the model's rule,
   and loading it as it is would fail every read that meets it. It is read with

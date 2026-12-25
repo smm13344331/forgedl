@@ -71,7 +71,7 @@ from .. import api
 from ..config import ConfigManager
 from ..service.events import Outcome, StreamState
 from ..site_request import SiteRequest
-from ..utils import filename_from_url, safe_filename
+from ..utils import destination_key, filename_from_url, safe_filename, unique_path
 
 logger = logging.getLogger(__name__)
 
@@ -99,8 +99,6 @@ ACTIVE = ("pending", "downloading")
 RANK = {"downloading": 0, "pending": 1}
 # What ``add`` did with a hand-over (its reply's ``result``).
 RESULTS = ("added", "resumed", "active")
-# The suffixes kept whole when a file name gets a number: "a (1).tar.gz".
-DOUBLE_SUFFIXES = (".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst", ".tar.lz")
 
 
 class ProtocolError(Exception):
@@ -179,26 +177,6 @@ def safe_name(name: object) -> str:
     if not isinstance(name, str):
         return ""
     return safe_filename(name)
-
-
-def numbered(path: Path, number: int) -> Path:
-    """``path`` with ``(number)`` before its suffix: ``a (1).iso``."""
-    name = path.name
-    lowered = name.lower()
-    suffix = next((s for s in DOUBLE_SUFFIXES if lowered.endswith(s)), path.suffix)
-    stem = name[: len(name) - len(suffix)] if suffix else name
-    return path.with_name(f"{stem} ({number}){suffix}")
-
-
-def unique_path(path: Path, taken: set[Path]) -> Path:
-    """``path``, or the first numbered one that is neither a file nor taken
-    by another download."""
-    candidate = path
-    number = 0
-    while candidate in taken or candidate.exists():
-        number += 1
-        candidate = numbered(path, number)
-    return candidate
 
 
 def browser_file(value: object) -> Path | None:
@@ -454,11 +432,11 @@ class Host:
                 # A file in the way, say: it is added again under a new name.
                 logger.info("Download %s cannot be resumed: %s", again.id, exc)
         if download_id is None:
-            taken = {Path(d.output_path) for d in downloads if d.output_path}
+            taken = {destination_key(d.output_path) for d in downloads if d.output_path}
             if (
                 browser is not None
                 and browser.parent == folder
-                and browser not in taken
+                and destination_key(browser) not in taken
                 and free_for_takeover(browser)
             ):
                 # The browser's own name. Should the browser finish first, the

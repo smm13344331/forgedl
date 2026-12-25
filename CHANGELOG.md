@@ -217,6 +217,13 @@ is made.
   Rich read `[cmd]` as a tag. `help COMMAND`, such as `help verify` or `help q`,
   shows only that command's rows, and an unknown one says so; it showed the whole
   help (#80).
+- Two downloads to one destination at once no longer both end completed with one
+  file, the one that ended last having replaced the other's. While a download is
+  pending, downloading or paused, an `-o` naming its file is refused with
+  `PATH is already the destination of download 3 (pending)`, and a URL's file name
+  it holds (without `-o`, an `-o` folder, each URL of `download -i`) is saved under
+  the first free numbered name, `setup (1).bin`, which `download` and the app say. A
+  retry or a resume whose destination another download holds is refused (#41).
 - `retry` and `retry --all` drop a verify's result: after a verify that failed with
   `Destination file does not exist`, a retry downloaded the file again, and `list`
   still showed `completed ✗` and `info` `Verification: FAILED` for a file that is
