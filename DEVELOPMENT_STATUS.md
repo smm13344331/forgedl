@@ -134,7 +134,7 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
   list, and commands run side by side (#7).
 - It shows when the service is gone and reconnects by itself.
 - Its `download URL`, a pasted URL and `download -i FILE`, without `-o`, save under
-  the URLs' file names (#53), in the service's folder, not the app's (#37, open).
+  the URLs' file names (#53), in the folder the app runs in (#37).
 - A file name or an error text that ends in a backslash prints with one, as in the
   CLI (#58).
 - Its `list` gives a total it does not know as `Unknown` (#58).
