@@ -209,5 +209,13 @@ is made.
 - `service stop` and `service restart` refuse `--timeout inf` with exit 2 and say
   why, as they refuse `nan`. It passed their check, the service refused it, and the
   command printed only `Error: Failed to send shutdown request.` (#69).
+- The interactive app's `q`, and `exit` or `quit` in any case, such as `EXIT` or
+  `Quit`, leave the app: they printed `Exiting dashboard...` and the app stayed open,
+  as only a lower-case `exit` or `quit` left (#80).
+- The interactive app's `help` names `clear`, `download -o PATH` and
+  `exit, quit, q`, and its first row shows `help [cmd]`, not `help` and a gap where
+  Rich read `[cmd]` as a tag. `help COMMAND`, such as `help verify` or `help q`,
+  shows only that command's rows, and an unknown one says so; it showed the whole
+  help (#80).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

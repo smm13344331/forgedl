@@ -20,7 +20,7 @@ from forgedl.interactive.app import (
     _FeedbackLogHandler,
 )
 from forgedl.interactive.app_state import AppState
-from forgedl.interactive.command_interface import ParsedCommand
+from forgedl.interactive.command_interface import COMMANDS, ParsedCommand
 
 # A download saved as ``back\`` that failed before its size came.
 RECORD = {
@@ -169,6 +169,88 @@ class TestClear:
 
         assert "Unknown command" not in self.screen(dashboard)
         assert dashboard.command.peek_feedback() == []
+
+
+class TestExit:
+    """``exit``, ``quit`` and ``q``, in any case, leave the app, as their answer
+    says; ``q``, ``EXIT`` and ``Quit`` said so and stayed (#80)."""
+
+    @staticmethod
+    def enter(typed: str) -> InteractiveDashboard:
+        dashboard = InteractiveDashboard(
+            app_state=AppState(), executor=CommandExecutor(None)
+        )
+        dashboard.command.set_text(typed)
+        dashboard._on_enter(None)
+        return dashboard
+
+    @pytest.mark.parametrize("typed", ["exit", "quit", "q", "Q", "EXIT", "Quit", " q "])
+    def test_leaves(self, typed: str) -> None:
+        dashboard = self.enter(typed)
+
+        assert dashboard._should_exit
+        assert TestClear.screen(dashboard).splitlines()[-1] == "Exiting dashboard..."
+
+    @pytest.mark.parametrize("typed", ["exits", "qq", "help q", "list"])
+    def test_another_command_stays(self, typed: str) -> None:
+        dashboard = self.enter(typed)
+
+        assert not dashboard._should_exit
+        assert "Exiting dashboard..." not in TestClear.screen(dashboard)
+
+
+class TestHelp:
+    """``help`` names every command and key, and shows ``help [cmd]`` as
+    written; ``help CMD`` shows only CMD's rows. It left out ``clear``,
+    ``download -o`` and ``q``, showed ``help`` and a gap, and ``help verify``
+    showed the whole help (#80)."""
+
+    async def test_the_whole_help(self, run) -> None:
+        shown = await run("help")
+        usages = [line.split("  ")[1] for line in shown if line.startswith("  ")]
+
+        assert usages[0] == "help [cmd]"
+        for usage in ("clear", "exit, quit, q", "download -o PATH <URL>", "Ctrl+L"):
+            assert usage in usages
+        assert "Ctrl+C / exit" not in usages
+
+    @pytest.mark.parametrize("command", sorted(COMMANDS))
+    async def test_each_command(self, run, command: str) -> None:
+        """Each command has its rows, which the whole help shows."""
+        shown = await run(f"help {command}")
+        whole = await run("help")
+
+        assert shown
+        assert all(line.startswith(f"  {command}") for line in shown)
+        assert all(line in whole for line in shown)
+
+    async def test_one_command(self, run) -> None:
+        shown = await run("help verify")
+
+        assert [line.split() for line in shown] == [
+            ["verify", "<ID>", "Verify", "a", "completed", "download"]
+        ]
+
+    async def test_every_form_of_a_command(self, run) -> None:
+        shown = await run("help download")
+
+        assert [line.split("  ")[1] for line in shown] == [
+            "download <URL>",
+            "download -o PATH <URL>",
+            "download -i FILE",
+        ]
+
+    @pytest.mark.parametrize("alias", ["q", "Quit", "EXIT"])
+    async def test_an_alias(self, run, alias: str) -> None:
+        assert await run(f"help {alias}") == await run("help exit")
+
+    async def test_an_unknown_command(self, run) -> None:
+        shown = await run("help config [x]")
+
+        assert shown == [
+            "Unknown command: 'config' (type 'help' for commands)",
+            "Unknown command: '[x]' (type 'help' for commands)",
+        ]
 
 
 class TestNoNone:
