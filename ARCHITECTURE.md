@@ -333,8 +333,8 @@ lower-cased, names the `ServiceHandler` method that answers it, which hands it t
 | Method | What it does | Sent by |
 |--------|--------------|---------|
 | `HEALTH` | Running, or stopping and the seconds its stop still waits; pid, lock held, how many downloads run | `service status` |
-| `LIST_DOWNLOADS` | Every download record, or those of some states; a running download's with its live numbers | `list`, `flush --all`, the app's `list` and `flush` |
-| `GET_DOWNLOAD` | One download record; a running download's with its live numbers | `info`, the app's `info` |
+| `LIST_DOWNLOADS` | Every download record, or those of some states; a running download's with its live numbers, another in chunks with the sum of its chunks' bytes, as the event stream's snapshot | `list`, `flush --all`, the app's `list` and `flush` |
+| `GET_DOWNLOAD` | One download record, its numbers as `LIST_DOWNLOADS` gives them | `info`, the app's `info` |
 | `ADD_DOWNLOAD` | Record a download and start it; an optional `site` (section 8, "The browser extension") | `download`, the app's `download`, the browser extension's helper |
 | `PAUSE_DOWNLOAD`, `RESUME_DOWNLOAD`, `CANCEL_DOWNLOAD`, `RETRY_DOWNLOAD` | The commands of section 4; `RESUME_DOWNLOAD` and `RETRY_DOWNLOAD` take an optional `site` | `pause`, `resume`, `cancel`, `retry`, and the app's; the helper |
 | `VERIFY_DOWNLOAD` | Verify one download's file (section 6.4) | `verify`, the app's `verify` |
@@ -939,9 +939,10 @@ These are apart:
   more. The service and its downloads go on.
 - `forgedl service stop` sends `SHUTDOWN` with its `--timeout` (5 s), the service's
   wait for running downloads (section 6.1), and waits for the socket to close: that
-  long and 2 seconds more (`STOP_GRACE`), so it never gives up while the service still
-  waits. `service restart` does the same with its own `--timeout` (10 s) and 3 seconds
-  more (`RESTART_STOP_GRACE`) before it starts a new service, whose start waits that
+  long and up to 30 seconds more (`STOP_GRACE`), so it never gives up while the
+  service still waits or pauses the rest, which takes seconds on a busy machine (nine
+  downloads took up to 7 s at a load of 11, #69). `service restart` does the same with
+  its own `--timeout` (10 s) before it starts a new service, whose start waits that
   long too, and at least `START_TIMEOUT` (10 s, `service start`'s). A download the stop
   paused stays paused until `forgedl resume` (#39).
 

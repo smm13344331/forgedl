@@ -76,9 +76,11 @@ START_TIMEOUT = 10.0
 # the rest and exits, unless it is told otherwise (``service stop --timeout``).
 SHUTDOWN_TIMEOUT = _lifecycle.SHUTDOWN_TIMEOUT
 # How much longer than that the service is given to go: ``service stop``, and
-# ``service restart`` before it starts a new one.
-STOP_GRACE = 2.0
-RESTART_STOP_GRACE = 3.0
+# ``service restart`` before it starts a new one. At its timeout the service
+# pauses the downloads still running, then exits; on a busy machine the pause
+# takes seconds (nine downloads took up to 7 s at a load of 11), so this is
+# ample. A stop ends as soon as the service has gone.
+STOP_GRACE = 30.0
 # How often a stop looks whether the service has gone.
 _STOP_POLL = 0.1
 
@@ -426,8 +428,15 @@ def start_service(
     ``log_level`` is the service's log level (:data:`forgedl.logs.LOG_LEVELS`);
     None leaves its default. Returns False when it was already running.
 
+    :raises ValueError: when ``timeout`` is not a number of seconds more than
+        0: a start given 0 fails before the service can answer, one given inf
+        could wait for ever.
     :raises ServiceStartFailed: when it could not be started.
     """
+    if not (math.isfinite(timeout) and timeout > 0):
+        raise ValueError(
+            f"timeout must be a number of seconds, more than 0, not {timeout}"
+        )
     if lifecycle is None:
         lifecycle = get_lifecycle()
     if lifecycle.is_service_running():
@@ -450,9 +459,9 @@ def stop_service(
 
     ``timeout`` goes with the request: the service waits up to that many
     seconds for its running downloads to finish, then pauses the rest and
-    exits. Once it has accepted, this waits ``timeout + grace`` seconds for it
-    to go, so it never gives up while the service still waits. Returns False
-    when it was not running.
+    exits. Once it has accepted, this waits up to ``timeout + grace`` seconds
+    for it to go, so it never gives up while the service still waits or
+    pauses the rest. Returns False when it was not running.
 
     :raises ValueError: when ``timeout`` is not a number of seconds, 0 or more,
         which the service would refuse.

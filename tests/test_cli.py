@@ -781,6 +781,43 @@ class TestServiceStart:
         assert result.exit_code == 0
         assert "already running" in result.output.lower()
 
+    @pytest.mark.parametrize(
+        "value", ["-1", "0", "-0", "nan", "inf", "-inf", "1e999"]
+    )
+    def test_a_timeout_that_is_not_seconds_more_than_0_is_refused(
+        self, monkeypatch: pytest.MonkeyPatch, value: str
+    ) -> None:
+        """#69: ``service start -t -1``, ``-t nan`` and ``-t 0`` started a
+        service, gave up on it at once with 'Service failed to start within
+        timeout' and exit 1, and stopped it. They are refused with exit 2
+        before any start, as ``service stop`` refuses a negative or nan."""
+        starts: list = []
+        monkeypatch.setattr(
+            api, "start_service", lambda *a, **k: starts.append(a) or True
+        )
+
+        result = CliRunner().invoke(cli.app, ["service", "start", "-t", value])
+
+        # Typer colours its error box where the environment asks (CI does),
+        # and wraps its lines.
+        output = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+        said = " ".join(re.sub(r"[│╭╮╰╯─]", " ", output).split())
+        assert result.exit_code == 2, output
+        assert "Invalid value for '--timeout'" in said
+        assert "is not a number of seconds more than 0." in said
+        assert starts == []
+
+    def test_a_short_timeout_is_the_starts(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        starts: list = []
+        monkeypatch.setattr(
+            api, "start_service", lambda *a, **k: starts.append(a) or True
+        )
+
+        result = CliRunner().invoke(cli.app, ["service", "start", "-t", "0.5"])
+
+        assert result.exit_code == 0, result.output
+        assert starts == [(0.5,)]
+
 
 class TestServiceStop:
     """Tests for forgedl service stop command."""
@@ -971,7 +1008,7 @@ class TestServiceRestart:
         result = CliRunner().invoke(cli.app, ["service", "restart", *args])
 
         assert result.exit_code == 0, result.output
-        assert stops == [(sent, api.RESTART_STOP_GRACE)]
+        assert stops == [(sent, api.STOP_GRACE)]
         assert starts == [start_wait]
 
 

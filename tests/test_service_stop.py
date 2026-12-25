@@ -442,7 +442,7 @@ def test_a_shorter_stop_sent_while_a_stop_waits_stops_the_service_now(
 
     assert stopped.exit_code == 0, stopped.output
     assert stopped.output.strip() == "Service stopped successfully."
-    assert took < api.STOP_GRACE, took
+    assert took < 2.0, took
     assert first == [True]
     assert not api.is_running()
     _run("service", "start")
@@ -501,3 +501,63 @@ def test_status_while_a_stop_waits_says_stopping(slow_server, service, tmp_path)
         assert wrong not in status.output, status.output
     assert stopped.exit_code == 0, stopped.output
     assert first == [True]
+
+
+# -- a service slow to pause its downloads ----------------------------------
+# Seconds the stand-in takes to pause its downloads at its deadline: more than
+# the 2 s (a restart's 3 s) the commands gave the service past their timeout.
+PAUSING = 3.5
+
+
+class _SlowToPause(_QuietService):
+    """Stands in for the DownloadService: at its deadline it pauses its
+    downloads for :data:`PAUSING` seconds, its loop busy all along, as nine
+    downloads took up to 7 s on a machine at a load of 11."""
+
+    def __init__(self) -> None:
+        super().__init__(0)
+
+    async def shutdown(self, timeout=None, deadline=None) -> dict:
+        time.sleep(PAUSING)
+        return {"status": "shutdown_complete"}
+
+
+@pytest.fixture
+def slow_to_pause():
+    """The stand-in, serving at the commands' socket on a loop of its own."""
+    shutdown = Shutdown()
+    loop = asyncio.new_event_loop()
+    serving = run_service(api.get_lifecycle(), _SlowToPause(), shutdown)
+    thread = threading.Thread(target=loop.run_until_complete, args=(serving,))
+    thread.start()
+    _until(api.is_running, "serving")
+    yield
+    if thread.is_alive():
+        loop.call_soon_threadsafe(shutdown.request, 0)
+    thread.join(timeout=PAUSING + 5)
+    loop.close()
+
+
+def test_a_stop_waits_for_a_service_slow_to_pause(slow_to_pause):
+    """#69: ``service stop -t 2`` with nine downloads on a busy machine said
+    'Service did not stop within timeout.' and exited 1, though the service
+    paused them all and exited seconds later."""
+    started = time.monotonic()
+    stopped = _run("service", "stop", "-t", "0")
+    took = time.monotonic() - started
+
+    assert stopped.exit_code == 0, stopped.output
+    assert stopped.output.strip() == "Service stopped successfully."
+    assert took >= PAUSING
+    assert not api.is_running()
+
+
+def test_a_restart_waits_for_a_service_slow_to_pause(slow_to_pause):
+    """#69: ``service restart -t 1`` on a busy machine said the same, exited 1
+    and started no service."""
+    restarted = _run("service", "restart", "-t", "0")
+
+    assert restarted.exit_code == 0, restarted.output
+    assert "Existing service stopped." in restarted.output
+    assert "Service restarted successfully." in restarted.output
+    assert api.ServiceAPI().health().running
