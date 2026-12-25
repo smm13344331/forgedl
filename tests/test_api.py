@@ -129,10 +129,6 @@ class TestRequests:
         api.ServiceAPI(wire).add("https://example.com/a.bin")
         assert wire.sent == [("ADD_DOWNLOAD", {"url": "https://example.com/a.bin"})]
 
-    def test_default_output_path_is_the_urls_file_name(self) -> None:
-        assert api.default_output_path("https://example.com/d/a%20b.iso") == Path("a b.iso")
-        assert api.default_output_path("https://example.com/") == Path("download.bin")
-
     @pytest.mark.parametrize(
         ("answer", "error", "message"),
         [

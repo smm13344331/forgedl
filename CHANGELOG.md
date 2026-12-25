@@ -181,5 +181,10 @@ is made.
 - `download --watch` ends a download cancelled, from this terminal or another, as
   `ID 1: CANCELLED` in grey, not as a red `ID 1: FAILED: Cancelled by user`: the watch
   counted a cancel as a failure. COMMANDS says how the watch shows each end (#77).
+- `download URL` without `-o` no longer saves into a folder named as the URL's file:
+  with `./same` a folder, `download http://host/same` saved `same/same`, where the
+  interactive app's `download` refuses it (`Destination is a folder, not a file`). The
+  CLI sent the URL's file name as the destination, which the service read as a folder
+  to save in; it now sends none, as the app does (#77).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

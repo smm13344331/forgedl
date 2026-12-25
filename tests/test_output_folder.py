@@ -208,6 +208,51 @@ async def test_verify_all_skips_a_download_refused_as_a_folder(
     assert "Errno 21" not in checked.output
 
 
+@pytest.mark.parametrize("from_file", [False, True], ids=["url", "input-file"])
+async def test_the_cli_without_o_never_saves_in_a_folder_of_the_urls_name(
+    service, tmp_path, monkeypatch, from_file
+) -> None:
+    # #77: forgedl download http://host/same, with ./same a folder, saved the
+    # file as same/same: the CLI sent the URL's name as the destination, which
+    # the service read as a folder to save in. The app's download sends none,
+    # and the service refuses the folder in the way. The CLI now sends none.
+    work = tmp_path / "work"
+    (work / "same").mkdir(parents=True)
+    server = FileServer({"/same": PAYLOAD}).start()
+    url = server.url("/same")
+    sent: list[dict] = []
+
+    def send(method: str, params: dict):
+        sent.append(params)
+        return True, getattr(service, method.lower())(params), None
+
+    monkeypatch.chdir(work)
+    monkeypatch.setattr(cli, "console", Console(width=400, color_system=None))
+    monkeypatch.setattr(cli, "client", api.ServiceAPI(send))
+    monkeypatch.setattr(api, "get_lifecycle", lambda: None)
+    monkeypatch.setattr(api, "ensure_service", lambda *args, **kwargs: True)
+    monkeypatch.setattr(api, "is_running", lambda *args: True)
+    if from_file:
+        (tmp_path / "urls.txt").write_text(f"{url}\n", encoding="utf-8")
+        args = ["download", "-i", str(tmp_path / "urls.txt")]
+    else:
+        args = ["download", url]
+
+    try:
+        added = CliRunner().invoke(cli.app, args)
+        record = await _finished(service, 1)
+    finally:
+        server.stop()
+
+    assert added.exit_code == 0, added.output
+    assert list((work / "same").iterdir()) == []
+    assert record.status == DownloadStatus.FAILED
+    assert record.error == "Destination is a folder, not a file: same"
+    assert record.output_path == Path("same")
+    assert f"ID 1: {url}  →  same\n" in added.output
+    assert sent == [{"url": url}]
+
+
 @pytest.mark.parametrize("chunks", [1, 4], ids=["serial", "parallel"])
 async def test_the_downloader_names_a_folder_as_a_folder(
     server, tmp_path, monkeypatch, chunks
