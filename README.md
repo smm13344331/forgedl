@@ -105,13 +105,19 @@ command and option in full.
 | `forgedl cancel ID` | | Cancel a pending, downloading or paused download |
 | `forgedl retry [ID]` | `-a`/`--all`, `-y`/`--yes` | Start a failed or cancelled download again; `--all`, every one |
 | `forgedl verify [ID]` | `-e`/`--expected-sha256 SHA256`, `-a`/`--all`, `-y`/`--yes` | Check a download's file and record its SHA-256; `--expected-sha256`, the one it must have; `--all`, every finished download |
-| `forgedl flush` | `-c`/`--completed`, `-a`/`--all`, `-y`/`--yes` | Delete the records of finished downloads (`--completed`, the default) or, with `--all`, every record; the files stay |
+| `forgedl flush` | `-c`/`--completed`, `-a`/`--all`, `-y`/`--yes` | Delete the records of finished downloads (`--completed`, the default) or, with `--all`, every record, cancelling running downloads first; their chunk files go too, the downloaded files stay |
 | `forgedl service start` | `-t`/`--timeout SECONDS`, `--log-level LEVEL` | Start the background service |
 | `forgedl service stop` | `-t`/`--timeout SECONDS` | Stop it |
 | `forgedl service restart` | `-t`/`--timeout SECONDS`, `--log-level LEVEL` | Stop it and start it again |
 | `forgedl service status` | | Say whether it runs, and how it is |
 | `forgedl browser install` | `-b`/`--browser NAME`, `--no-open`, `--xpi FILE` | Register the browser extension's helper with each installed browser, and open the extension in it (see [Browser Extension](#browser-extension)) |
 | `forgedl browser uninstall` | | Remove the helper from every browser |
+
+`flush` and the `--all` forms of `pause`, `resume`, `retry` and `verify` ask before
+they act: `Delete them? [y/N]`. Only a yes acts; a no or an empty answer prints
+`Nothing was done.` With no terminal to ask in (a script, a pipe) they act only with
+`--yes` (`-y`): without it they change nothing and exit 1. `flush --all` cancels each
+running or queued download first, and deletes its record once it has stopped.
 
 `forgedl` itself takes `--version`, which prints the installed version;
 `--install-completion`, which installs tab completion for your shell;

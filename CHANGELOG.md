@@ -338,5 +338,12 @@ is made.
   and a file name, URL, path, error text or typed argument keeps its `[..]` parts,
   as `[hd] clip.mp4` in a download's row. A download's row shows a file name that
   ends in a backslash as written, where it showed `back\` as `back[/]` (#48).
+- `flush` and the `--all` forms of `pause`, `resume`, `retry` and `verify` ask before
+  they act, and only a yes acts; `--yes` acts without asking, and without it and a
+  terminal to ask in they change nothing and exit 1. They printed
+  `Use --yes to skip confirmation.` and acted at once. `flush --all` cancels each
+  running or queued download and deletes its record once it has stopped: the
+  download ran on without its record, which no command could reach, until it failed.
+  A deleted record's chunk files go with it (#50).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

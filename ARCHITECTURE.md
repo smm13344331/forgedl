@@ -176,7 +176,7 @@ it:
 
 A chunk that fails for good fails the download; when several fail, a permanent error
 is reported before a temporary one. The chunk files are kept when a download fails or
-is paused, so it can go on from them.
+is paused, so it can go on from them, until its record is deleted (section 10.2).
 
 The one stream (`_download_with_session`) writes straight to the destination, 64 KiB
 at a time. It checks the length against the expected size at the end, and applies
@@ -345,7 +345,7 @@ lower-cased, names the `ServiceHandler` method that answers it, which hands it t
 | `VERIFY_DOWNLOAD` | Verify one download's file (section 6.4) | `verify`, the app's `verify` |
 | `BULK_PAUSE_DOWNLOADS`, `BULK_RESUME_DOWNLOADS`, `BULK_RETRY_DOWNLOADS`, `BULK_VERIFY_DOWNLOADS` | The `--all` forms | `pause --all`, `resume --all`, `retry --all`, `verify --all` |
 | `GET_HISTORY` | The records of some states (by default completed, failed, cancelled) | `flush` without `--all` |
-| `DELETE_HISTORY` | Delete records by id; publishes `removed` | `flush` |
+| `DELETE_HISTORY` | Delete records by id, and their chunk files (section 10.2); a running or queued download among them is cancelled first, and the records go once its task has ended (section 6.3); publishes `removed` | `flush` |
 | `GET_PROGRESS` | One download's numbers from its record | nothing |
 | `GET_CONFIG`, `SET_CONFIG` | Read the settings; check and save new ones, and apply `progress_interval_ms` at once. In a running service `SET_CONFIG` fails after saving, before it applies anything (see [DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md)) | nothing |
 | `SHUTDOWN` | Stop the service (section 6.1); `timeout`, seconds (0 or more), bounds its wait for running downloads | `service stop`, `service restart` |
@@ -356,8 +356,11 @@ request it refuses (a missing parameter, a state the command does not accept, a 
 checksum), 404 for an unknown download or method, 409 for a retry whose destination
 cannot be resumed and for a destination another download holds (section 6.3), 500
 for the service's own failure, 503 for a request that would start a download while a
-stop waits (section 6.1). A handler that raises is
-answered with a 500 and its error is logged; the service goes on serving.
+stop waits (section 6.1) and for a delete whose cancelled download did not stop in
+time (section 6.3). A handler that raises is
+answered with a 500 and its error is logged; the service goes on serving. A handler
+that is a coroutine (`DELETE_HISTORY`, which waits for tasks to end) is awaited, and
+the other connections are served meanwhile.
 
 ### 6.3 The downloads' tasks
 
@@ -418,6 +421,15 @@ section 5.1 says.
   the loop as the `retry` or `resume` that started it (two requests in one write),
   never enters `_run_download`; its done callback (`_forget_task`) drops it, so it is
   not counted as active nor skipped by `--all` as `already active` (#69).
+- `DELETE_HISTORY` (`flush`) stops a download before it deletes its record
+  (`_stop_tasks`). Each download among the ids that has a task is cancelled, as
+  `cancel` does when its state allows it (its task is cancelled only otherwise), and
+  the request waits until every such task has ended, one started meanwhile (a `retry`)
+  too, then deletes the records and their chunk files. A record deleted under its
+  task was gone at the task's next write: the download failed then, the service
+  counted it active until it did, and no command could reach it (#50). When a task
+  has not ended within `DELETE_STOP_TIMEOUT` (10 s, inside a client's 30 s wait), no
+  record is deleted, and the reply is an error (503) naming the download.
 
 The destination is used as the client sent it. The API sends an absolute path, and the
 CLI and the app send their own folder when no `-o` is given (section 8), so the record
@@ -680,6 +692,12 @@ Brackets meant as text, as around the status in the app's `list`, are escaped (#
 off: it reads the text from the first `<` to the last `>` as one tag, and bolded
 parts of each `<ID>` (#59).
 
+`flush` and the `--all` forms ask before they send what acts, unless given `--yes`
+(`_ask_first`, `typer.confirm` with no as the default): only a yes goes on. With no
+terminal to ask in (`_can_ask`: standard input is not a TTY) they ask nothing, send
+nothing more and exit 1. The `--all` forms print their one-line description and fetch
+nothing to ask; `flush` lists the records it fetched to delete (#50).
+
 A destination is the client's: `add` expands a leading `~` or `~user` to that home
 folder with `os.path.expanduser`, which leaves a `~name` that names no user as written,
 as the shell does (`Path.expanduser` raises on it), resolves a relative path against
@@ -900,7 +918,10 @@ A download's unfinished chunks are files in the data folder too, in
 `chunks/download_<id>_<destination>/` (the destination with every character but
 letters, digits, `-` and `_` made `_`), one file `chunk_<start>_<end>.tmp` per chunk.
 The folder is removed once the file is assembled; it is kept while the download is
-paused or failed.
+paused, cancelled or failed, and removed with its record (`flush`,
+`downloader.remove_chunk_files`), with each chunk file the record names elsewhere and
+the folder holding it when that folder is named as a chunk folder (an old home one,
+below). Before, a deleted record left its chunk files, and nothing named them (#50).
 
 Chunk files were kept in `~/.local/share/forgedl/chunks` whatever `XDG_DATA_HOME` said.
 A download paused then and resumed now first moves the files its saved chunks name
