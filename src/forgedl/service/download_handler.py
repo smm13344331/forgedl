@@ -633,10 +633,16 @@ class DownloadService:
         if refused is not None:
             return refused
 
-        output_path = Path(params.get("output_path") or filename_from_url(url))
-        folder = output_path.expanduser()
-        if folder.is_dir():
-            output_path = folder / filename_from_url(url)
+        given = params.get("output_path")
+        if given:
+            output_path = Path(given)
+            folder = output_path.expanduser()
+            if folder.is_dir():
+                output_path = folder / filename_from_url(url)
+        else:
+            # The URL's name in the service's folder, even where a folder of
+            # that name is there: it is never read as a folder to save in.
+            output_path = Path(filename_from_url(url))
 
         if not self.database:
             return {"error": {"code": 500, "message": "Database not initialized"}}
