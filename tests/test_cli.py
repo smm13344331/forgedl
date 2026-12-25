@@ -1579,6 +1579,26 @@ class TestPrintedAsWritten:
         assert "[]" not in result.output
         assert "<bool>" not in result.output
 
+    def test_the_download_hint_styles_every_id_alike(self, service, monkeypatch) -> None:
+        # #59: in colour, Rich's highlighter read the hint from the first '<' to
+        # the last '>' as one XML tag and bolded '<ID' in one command, '>' in
+        # another.
+        monkeypatch.setattr(
+            cli,
+            "console",
+            Console(width=200, force_terminal=True, color_system="standard", no_color=False),
+        )
+
+        result = CliRunner().invoke(cli.app, ["download", "https://example.com/a.bin"])
+
+        assert result.exit_code == 0, result.output
+        hint = [line for line in result.output.splitlines() if line.startswith("Use ")]
+        assert len(hint) == 2
+        for command in ("list", "info <ID>", "pause <ID>", "resume <ID>", "cancel <ID>"):
+            assert f"\x1b[36mforgedl {command}\x1b[0m" in result.output
+        for line in hint:
+            assert set(STYLE_CODE.findall(line)) == {"\x1b[36m", "\x1b[0m"}, repr(line)
+
     def test_a_tagged_url_and_file_print_as_written(self, wide, service) -> None:
         result = CliRunner().invoke(cli.app, ["download", TAGGED_URL, "-o", TAGGED_FILE])
 

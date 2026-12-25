@@ -113,5 +113,9 @@ is made.
   and names it `Skipped`, not `Missing file`: such a download made it exit 1 although
   every file it checked passed. A completed download whose file is gone still fails
   (#59).
+- In a colour terminal, the hint after `download` shows every `<ID>` in the same
+  cyan: Rich's highlighter read the text from the first `<` to the last `>` as one
+  tag, so `forgedl pause <ID>` showed `<ID` in bold and `forgedl cancel <ID>` only
+  its `>` (#59).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD
