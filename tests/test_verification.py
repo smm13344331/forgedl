@@ -9,6 +9,7 @@ existing test files.
 import asyncio
 import errno
 import hashlib
+import os
 import time
 from pathlib import Path
 
@@ -2256,3 +2257,285 @@ def test_verify_all_still_skips_a_404_a_verify_failed(svc, cli_on):
 
     assert code == 0, lines
     assert "ID 1: Skipped — the download failed and has no file" in lines
+
+
+# ---------------------------------------------------------------------------
+# 23. The steps of #70: verify --all after verify passed two downloads' files.
+# ---------------------------------------------------------------------------
+SERVED = bytes(i % 239 for i in range(10_240))
+
+
+def _row_of(lines: list[str], download_id: int) -> list[str]:
+    """The cells of ``list``'s row for download ``download_id``."""
+    rows = ([cell.strip() for cell in line.split("│") if cell.strip()] for line in lines)
+    return next(cells for cells in rows if cells and cells[0] == str(download_id))
+
+
+def _emptied_file(path: Path) -> tuple[str, str]:
+    path.write_bytes(b"")
+    reason = "Destination file is empty"
+    return reason, f"ID 2: Error — {reason}"
+
+
+def _unreadable_file(path: Path) -> tuple[str, str]:
+    path.chmod(0)
+    reason = (
+        "Cannot read destination file for verification: "
+        f"[Errno 13] Permission denied: '{path}'"
+    )
+    return reason, f"ID 2: Error — {reason}"
+
+
+@pytest.mark.parametrize(
+    "break_second",
+    [
+        pytest.param(_emptied_file, id="empty"),
+        pytest.param(
+            _unreadable_file,
+            id="unreadable",
+            marks=pytest.mark.skipif(os.geteuid() == 0, reason="root reads any file"),
+        ),
+    ],
+)
+async def test_the_steps_of_70_verify_all_fails_what_verify_passed(
+    downloading, cli_on, tmp_path, break_second
+):
+    """#70: download file.bin and other.bin, verify 1 and verify 2 (both pass,
+    list shows both ✓), delete file.bin, empty other.bin or take its read
+    permission away, verify --all. It named both as failing and exited 1, but
+    list kept both ``verified ✓`` and info 1 ``Status: VERIFIED``. Each is
+    failed with verify's reason: list shows ✗, info FAILED and the reason."""
+    from .browser_server import FileServer
+
+    paths = [tmp_path / "file.bin", tmp_path / "other.bin"]
+    server = FileServer({"/file.bin": SERVED, "/other.bin": SERVED[::-1]}).start()
+    try:
+        for download_id, path in enumerate(paths, 1):
+            code, added = cli_on("download", server.url(f"/{path.name}"), "-o", str(path))
+            assert code == 0, added
+            record = await _finished(downloading, download_id)
+            assert record.status == DownloadStatus.COMPLETED, record.error
+    finally:
+        server.stop()
+    for download_id in (1, 2):
+        code, lines = cli_on("verify", str(download_id))
+        assert code == 0, lines
+    code, listed = cli_on("list")
+    assert [_row_of(listed, download_id)[1:3] for download_id in (1, 2)] == [
+        ["verified", "✓"],
+        ["verified", "✓"],
+    ]
+    passes = [downloading.database.get_download(i).verified_at for i in (1, 2)]
+
+    paths[0].unlink()
+    second, second_line = break_second(paths[1])
+    reasons = [f"Destination file does not exist: {paths[0]}", second]
+    try:
+        code, lines = cli_on("verify", "--all", "--yes")
+        assert code == 1, lines
+        assert "ID 1: Missing file — destination does not exist" in lines
+        assert second_line in lines
+
+        code, listed = cli_on("list")
+        assert code == 0, listed
+        for download_id, reason, last_passed in zip(
+            (1, 2), reasons, passes, strict=True
+        ):
+            record = downloading.database.get_download(download_id)
+            assert (record.status, record.verification_error) == (
+                DownloadStatus.FAILED,
+                reason,
+            )
+            assert _row_of(listed, download_id)[1:3] == ["failed", "✗"]
+            code, info = cli_on("info", str(download_id))
+            assert code == 0, info
+            assert "Status: failed" in info
+            assert info[info.index("Verification:") :] == [
+                "Verification:",
+                "  Status: FAILED",
+                f"  Verification error: {reason}",
+                f"  Last passed: {format_time(last_passed)}",
+            ]
+            assert "VERIFIED" not in "\n".join(info)
+    finally:
+        paths[1].chmod(0o644)
+
+
+# ---------------------------------------------------------------------------
+# 24. A download that failed as another file was at its destination has no
+#     file of its own (#76).
+# ---------------------------------------------------------------------------
+SMALL = b"s" * 10_240
+MID = bytes(i % 233 for i in range(300_000))
+SERVED_76 = {"/small.bin": SMALL, "/mid.bin": MID, "/a/same.bin": SMALL, "/b/same.bin": MID}
+
+
+async def _same_url_twice(server, cli_on, service, folder: Path) -> tuple[int, bytes]:
+    """small.bin downloaded to same.bin, then the same URL to it again."""
+    for download_id in (1, 2):
+        code, added = cli_on(
+            "download", server.url("/small.bin"), "-o", str(folder / "same.bin")
+        )
+        assert code == 0, added
+        await _finished(service, download_id)
+    return 2, SMALL
+
+
+async def _same_file_name(server, cli_on, service, folder: Path) -> tuple[int, bytes]:
+    """/a/same.bin, then /b/same.bin, another file, both to the folder."""
+    for download_id, path in ((1, "/a/same.bin"), (2, "/b/same.bin")):
+        code, added = cli_on("download", server.url(path), "-o", str(folder))
+        assert code == 0, added
+        await _finished(service, download_id)
+    return 2, MID
+
+
+async def _put_by_hand(server, cli_on, service, folder: Path) -> tuple[int, bytes]:
+    """mid.bin downloaded to same.bin, where a file was put by hand."""
+    (folder / "same.bin").write_bytes(SMALL)
+    code, added = cli_on("download", server.url("/mid.bin"), "-o", str(folder / "same.bin"))
+    assert code == 0, added
+    await _finished(service, 1)
+    return 1, MID
+
+
+def _record_76(service: DownloadService, download_id: int) -> tuple:
+    """Every value of the record a verify or a refused retry could change."""
+    r = service.database.get_download(download_id)
+    return (
+        r.status,
+        r.error,
+        r.verification_error,
+        r.verified_at,
+        r.sha256,
+        r.expected_sha256,
+        r.actual_size,
+        r.downloaded_bytes,
+        r.total_bytes,
+        r.updated_at,
+    )
+
+
+@pytest.mark.parametrize(
+    "retry", [("retry", "{id}"), ("retry", "--all", "--yes")], ids=["retry", "retry-all"]
+)
+@pytest.mark.parametrize(
+    "found_another",
+    [_same_url_twice, _same_file_name, _put_by_hand],
+    ids=["same-url", "same-file-name", "by-hand"],
+)
+async def test_a_download_that_found_another_file_is_never_verified_with_it(
+    downloading, cli_on, tmp_path, found_another, retry
+):
+    """#76: a download failed as ``File already exists`` when a file it did
+    not write was at its destination (the same URL twice, two URLs with one
+    file name, a file put there by hand). verify N and verify --all took that
+    file as its own: the download was ``verified ✓`` with that file's size and
+    SHA-256, and retry refused it as verified. verify N refuses it naming why,
+    verify --all skips it, neither records anything, and it stays failed:
+    retry gets the guard's refusal while the file is there, and downloads its
+    own file once it is moved."""
+    from .browser_server import FileServer
+
+    target = tmp_path / "same.bin"
+    server = FileServer(SERVED_76).start()
+    try:
+        download_id, own = await found_another(server, cli_on, downloading, tmp_path)
+        failed = downloading.database.get_download(download_id)
+        assert failed.status == DownloadStatus.FAILED
+        assert failed.error == (
+            f"File already exists and cannot be safely resumed: {target}"
+        )
+        assert target.read_bytes() == SMALL
+        before = _record_76(downloading, download_id)
+
+        def shows_it_failed_and_not_verified() -> None:
+            assert _record_76(downloading, download_id) == before
+            code, listed = cli_on("list")
+            assert code == 0, listed
+            assert _row_of(listed, download_id)[1:3] == ["failed", "-"]
+            code, info = cli_on("info", str(download_id))
+            assert code == 0, info
+            assert "Status: failed" in info
+            assert info[-1] == "Verification: Not performed"
+            shown = "\n".join(info)
+            assert "VERIFIED" not in shown
+            assert "FAILED" not in shown
+            assert _sha(SMALL) not in shown
+            assert f"{len(SMALL):,}" not in shown
+
+        for given in ((), ("-e", _sha(SMALL))):
+            code, refused = cli_on("verify", str(download_id), *given)
+            assert code == 1, refused
+            assert refused == [
+                f"Verification Error: Cannot verify download {download_id}: it "
+                f"failed before writing a file of its own ({failed.error})",
+                "Retry the download once the file at its destination is moved or "
+                "deleted.",
+            ]
+            shows_it_failed_and_not_verified()
+
+        code, every = cli_on("verify", "--all", "--yes")
+        assert code == 0, every
+        assert (
+            f"ID {download_id}: Skipped — the download failed before writing a file "
+            "of its own"
+        ) in every
+        assert "  Skipped (no file): 1" in every
+        for counted in ("Missing files", "Inaccessible", "Errors", "Size mismatch"):
+            assert f"  {counted}: 0" in every
+        shows_it_failed_and_not_verified()
+
+        code, refused = cli_on("retry", str(download_id))
+        assert code == 1, refused
+        assert refused[0] == (
+            "Error: Cannot retry: destination file 'same.bin' exists and cannot be "
+            "safely resumed. Delete or rename the file to retry."
+        )
+        assert "verified state" not in "\n".join(refused)
+        code, skipped = cli_on("retry", "--all", "--yes")
+        assert code == 0, skipped
+        assert (
+            f"ID {download_id}: Skipped — destination file exists and cannot be "
+            "safely resumed"
+        ) in skipped
+        shows_it_failed_and_not_verified()
+
+        target.rename(tmp_path / "moved.bin")
+        code, retried = cli_on(*(arg.format(id=download_id) for arg in retry))
+        assert code == 0, retried
+        record = await _finished(downloading, download_id)
+    finally:
+        server.stop()
+
+    assert record.status == DownloadStatus.COMPLETED, record.error
+    assert target.read_bytes() == own
+    code, passed = cli_on("verify", str(download_id))
+    assert code == 0, passed
+    assert passed[1] == f"  SHA-256: {_sha(own)}"
+
+
+def test_a_failed_download_s_own_file_is_still_verified(svc, cli_on):
+    """#76 keeps verify of a failed download's own file: one whose transfer
+    failed after it wrote its file is verified by verify and by verify --all,
+    as before. Only a ``File already exists and cannot be safely resumed``
+    failure, which wrote no file, is refused."""
+    _make_download(svc, "one.bin", PASSED, error="Download failed after 1 attempts")
+    _make_download(
+        svc,
+        "two.bin",
+        PASSED[::-1],
+        error="Incomplete download: expected 100 bytes, received 100",
+        download_id=2,
+    )
+
+    code, lines = cli_on("verify", "1")
+    assert code == 0, lines
+    assert lines[0] == "✓ Download 1 verified successfully."
+    code, lines = cli_on("verify", "--all", "--yes")
+    assert code == 0, lines
+    assert f"ID 2: Verified (SHA-256: {_sha(PASSED[::-1])}, Size: 100 bytes)" in lines
+    assert [svc.database.get_download(i).status for i in (1, 2)] == [
+        DownloadStatus.VERIFIED,
+        DownloadStatus.VERIFIED,
+    ]

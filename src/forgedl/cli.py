@@ -1205,9 +1205,13 @@ def verify(
         if exc.code == 404:
             console.print(f"[red]Verification Error:[/] Download ID {download_id} not found.")
         elif exc.code == 409:
+            # The download failed before writing a file: the one at its
+            # destination is not its own (#76).
             console.print(f"[red]Verification Error:[/] {_escape(str(exc))}")
-            console.print("[yellow]The destination file exists and cannot be safely resumed. "
-                         "Resolve the conflict (verify against the existing file) and retry.[/]")
+            console.print(
+                "[yellow]Retry the download once the file at its destination is "
+                "moved or deleted.[/]"
+            )
         else:
             console.print(f"[red]Verification Error:[/] {_escape(str(exc))}")
         raise typer.Exit(code=1) from exc

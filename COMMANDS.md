@@ -319,8 +319,14 @@ forgedl verify [OPTIONS] [DOWNLOAD_ID]
 
 Check a download's file and record the result. The download must not be pending,
 downloading, paused or verifying: such a one is refused with `Cannot verify download
-in paused state; ...` (naming its state), left as it was, and the command exits 1. The
-check:
+in paused state; ...` (naming its state), left as it was, and the command exits 1. A
+failed download is checked, as the file it wrote may be whole, unless it failed with
+`File already exists and cannot be safely resumed`: a file it did not write was at its
+destination (another download's, one put there by hand), so it wrote none, and that
+file is never taken as its own. It is refused with `Cannot verify download N: it
+failed before writing a file of its own (File already exists ...)`, left failed with
+nothing recorded, and the command exits 1; `retry` downloads its file once the other
+file is moved or deleted. The check:
 
 1. the file exists, is a file (a folder, such as one refused as the destination, is
    `Destination is not a file: PATH`, with no size), can be read and is not empty,
@@ -371,7 +377,9 @@ recorded. The reasons:
   destination is a folder (`... and its destination is not a file`) and one that left
   an empty file, as when the server closed before the first byte
   (`... and its file is empty`); a download of 0 bytes is checked, and its empty file
-  passes. A completed or verified download whose file is gone is a missing file, and
+  passes. One that failed with `File already exists` is skipped too, whatever is at
+  its destination (`Skipped — the download failed before writing a file of its own`).
+  A completed or verified download whose file is gone is a missing file, and
   fails, and one whose file is empty (when the download has more than 0 bytes) is an
   error. A download a verify failed after it completed, or after a verify passed it,
   had a file of its own: it is checked again, never skipped, so a file still gone is
