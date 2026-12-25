@@ -278,10 +278,12 @@ given; the service's callbacks feed its telemetry and event stream (section 7).
 
 - A chunk reports when it starts, after every 64 KiB it writes, and when it completes,
   fails or is paused (`on_chunk_progress`).
-- A download in chunks reports its own bytes, the sum of its chunks', when a chunk
-  completes; the one stream reports after every 64 KiB (`on_download_progress`). Each
-  report carries a speed smoothed over the download's recent reports
-  (`SpeedCalculator`).
+- A download in chunks reports its own bytes, the sum of the bytes its chunks hold,
+  as each chunk starts and after every 64 KiB a chunk writes, right after that chunk's
+  own report, so its bytes always equal its chunks' (#42); the one stream reports
+  after every 64 KiB (`on_download_progress`). Each report carries a speed smoothed
+  over the download's recent reports (`SpeedCalculator`); the service measures its
+  own (section 7.3).
 - A download's end is reported once: `on_download_complete` or `on_download_error`.
 
 `download_many` downloads several files at once, at most `max_concurrent_files`; the
@@ -553,8 +555,15 @@ is not a gap.
   downloads from the progress callbacks. It feeds the stream: the service builds its
   `progress` updates from it and lays it over the database's records in a snapshot,
   and in the `LIST_DOWNLOADS` and `GET_DOWNLOAD` replies (the bytes, the total and
-  the percentage), since a download in one stream writes its record only when it ends
-  (#40).
+  the percentage, and each chunk's bytes), since a download in one stream writes its
+  record only when it ends (#40) and a chunk only when it ends (#42).
+  - A download's speed is the bytes it gained over its last second of reports
+    (`SPEED_WINDOW`), over at least 0.1 s (`SPEED_MIN_SPAN`): a download in chunks
+    reports after each block any of its chunks writes, often several within a
+    millisecond, so the rate between two reports means nothing. Its first report has
+    no speed; its first bytes after a chunk's start do. Bytes that fall (a chunk that
+    starts its file over) start the measurement again, and a download that stops
+    has none.
 - **`coalescer.py`** - `ProgressCoalescer`: a running download reports every 64 KiB a
   chunk writes, far more often than a client can use. The progress callbacks mark
   which downloads and which of their chunks changed; once an interval the coalescer
@@ -570,7 +579,8 @@ is not a gap.
   - An event that carries a download's whole record (`completed`, `paused`, `removed`
     ...) drops its waiting changes, which the record holds, so no update follows it
     with older numbers.
-  - A download in chunks reports its own bytes when a chunk ends; until it first does,
+  - A download in chunks reports its own bytes with each change of its chunks' bytes,
+    so each update's bytes are the sum of its chunks' (#42); until its first report,
     its updates carry the numbers of its database record.
 - **`download_handler.py`** - `DownloadService` publishes a download's whole record
   after the database holds the change, so a snapshot taken after an event always holds
@@ -655,7 +665,10 @@ destination, so with a folder of that name there the file was saved inside it (#
 
 `cli.WatchProgressHandler` opens its own connection with the synchronous client,
 subscribes, and draws a Rich progress bar for each download the command added, from
-the snapshot and then each `added`, `progress` and record event. A download's bar ends
+the snapshot and then each `added`, `progress` and record event. Its speed column
+(`cli.ServiceSpeedColumn`) shows the speed the stream carries, the service's; Rich's
+own estimate, which needs two updates of the bar, stands in only when the stream sends
+none, as for a download that has ended (#42). A download's bar ends
 when it completes, fails, is cancelled or is removed: a failed or removed one as
 `FAILED` and the reason, in red, and a cancelled one as `CANCELLED`, in the grey of a
 cancelled download, since a cancel is no failure. The watch ends when every one has,

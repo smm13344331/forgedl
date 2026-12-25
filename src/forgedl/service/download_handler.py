@@ -417,8 +417,9 @@ class DownloadService:
     def _track(self, download_id: int) -> None:
         """Give the telemetry a download whose chunks report before it does.
 
-        A download in chunks reports its own bytes when a chunk ends; until
-        then its update carries the numbers of its record.
+        A download in chunks reports its own bytes, the sum of its chunks',
+        as each chunk starts and after each block one writes; until its
+        first, its update carries the numbers of its record.
         """
         if self.database is None:
             return
@@ -544,14 +545,17 @@ class DownloadService:
 
     def _download_to_dict(self, download: Download) -> dict:
         """Convert a Download to dictionary for IPC response: a running
-        download's with its live bytes, total and percentage, as the stream
-        shows them."""
+        download's with its live bytes, total and percentage, and its chunks'
+        live bytes, as the stream shows them."""
         downloaded_bytes, total_bytes, progress, _ = self._live_numbers(
             download, download.downloaded_bytes
         )
+        live_chunks = {}
+        if self._running(download):
+            live_chunks = self._telemetry_collector.chunks(download.id)
         chunks_data = []
         for chunk in download.chunks:
-            chunks_data.append({
+            entry = {
                 "id": chunk.id,
                 "start_byte": chunk.start_byte,
                 "end_byte": chunk.end_byte,
@@ -560,8 +564,19 @@ class DownloadService:
                 "retries": chunk.retries,
                 "error": chunk.error,
                 "progress": chunk.progress,
-            })
-        
+            }
+            live_chunk = live_chunks.get(chunk.id)
+            if live_chunk is not None:
+                # The bytes its file holds now: its record has them once it ends.
+                entry.update(
+                    downloaded_bytes=live_chunk.downloaded_bytes,
+                    status=live_chunk.status,
+                    retries=live_chunk.retries,
+                    error=live_chunk.error,
+                    progress=live_chunk.progress,
+                )
+            chunks_data.append(entry)
+
         result = {
             "id": download.id,
             "url": download.url,

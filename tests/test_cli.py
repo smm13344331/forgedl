@@ -1206,6 +1206,31 @@ class TestWatchProgressHandler:
         assert task.completed == 100
         assert 2 not in handler.download_tasks  # not watched
 
+    def test_watch_handler_shows_the_service_speed(self) -> None:
+        """#42: the bar's speed is the one the stream carries, from the first
+        progress update with bytes; Rich's own estimate needs two updates and
+        showed ``?`` there. A download with no speed shows ``?``."""
+        from pathlib import Path
+
+        from forgedl.cli import ServiceSpeedColumn, WatchProgressHandler
+        from forgedl.service.events import EventType, Progress
+
+        handler = WatchProgressHandler(Console(quiet=True), Path("/tmp/test.socket"))
+        snapshot, progress = self._stream(
+            (EventType.PROGRESS, Progress(1, 40, 100, 40.0, 5000.0, "downloading")),
+        )
+        [speed_column] = [
+            c for c in handler.progress.columns if isinstance(c, ServiceSpeedColumn)
+        ]
+
+        handler.handle_message(snapshot, {1})
+        task = handler.progress.tasks[0]
+        assert speed_column.render(task).plain == "?"  # no bytes yet
+
+        handler.handle_message(progress, {1})
+        assert task.completed == 40
+        assert speed_column.render(task).plain == "5.0 kB/s"
+
     def test_watch_handler_error_tracking(self) -> None:
         """``error`` ends the bar as failed, with the error's text."""
         from pathlib import Path

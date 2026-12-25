@@ -20,8 +20,22 @@ Architecture:
 
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
+
+# A download's speed is the bytes it gained over the last SPEED_WINDOW seconds
+# of its reports, divided by the time they took. A download in chunks reports
+# after each block any of its chunks writes, often several within a
+# millisecond, so the rate between two reports says nothing of its speed.
+SPEED_WINDOW = 1.0
+# The shortest time a speed is measured over: the bytes of a download's first
+# reports, a few milliseconds apart, count as gained over this long, so its
+# speed is set from its first bytes and never far above what arrives.
+SPEED_MIN_SPAN = 0.1
+# A report closer than this to the last one kept is not kept: within the
+# window it adds nothing to the speed.
+SPEED_SAMPLE_GAP = 0.05
 
 
 @dataclass
@@ -73,9 +87,9 @@ class TelemetryCollector:
     def __init__(self):
         self._downloads: dict[int, DownloadTelemetry] = {}
         self._chunks: dict[tuple[int, int], ChunkTelemetry] = {}  # (download_id, chunk_id) -> telemetry
-        self._last_bytes: dict[int, int] = {}  # download_id -> last recorded bytes
-        self._last_time: dict[int, float] = {}  # download_id -> last measurement time
-        self._speed_cache: dict[int, float] = {}  # download_id -> cached speed
+        # download_id -> the (time, bytes) of its reports its speed is measured
+        # over, oldest first
+        self._samples: dict[int, deque[tuple[float, int]]] = {}
         self._lock = threading.Lock()
 
     def update_chunk(
@@ -120,31 +134,12 @@ class TelemetryCollector:
     ) -> DownloadTelemetry:
         """Update telemetry for a download; return the download's telemetry.
 
-        The speed is a moving average of the bytes between updates.
+        Its speed is measured over its last reports (:data:`SPEED_WINDOW`).
         """
         now = time.monotonic()
 
-        # Calculate speed from delta
         with self._lock:
-            last_bytes = self._last_bytes.get(download_id, 0)
-            last_time = self._last_time.get(download_id, now)
-
-            time_delta = now - last_time
-            bytes_delta = max(0, downloaded_bytes - last_bytes)
-
-            if time_delta > 0:
-                instant_speed = bytes_delta / time_delta
-                # Apply exponential moving average (alpha=0.3)
-                last_speed = self._speed_cache.get(download_id, instant_speed)
-                alpha = 0.3
-                speed = alpha * instant_speed + (1 - alpha) * last_speed
-                self._speed_cache[download_id] = speed
-            else:
-                speed = self._speed_cache.get(download_id, 0.0)
-
-            # Cache for next calculation
-            self._last_bytes[download_id] = downloaded_bytes
-            self._last_time[download_id] = now
+            speed = self._measure_speed(download_id, downloaded_bytes, now)
 
         download = DownloadTelemetry(
             id=download_id,
@@ -161,8 +156,15 @@ class TelemetryCollector:
         )
 
         with self._lock:
+            # A download in chunks reports after each block a chunk writes:
+            # its chunk list, which update_chunk keeps, is carried over rather
+            # than gathered from every chunk again.
+            previous = self._downloads.get(download_id)
             self._downloads[download_id] = download
-            self._sync_download_chunks(download_id)
+            if previous is not None:
+                download.chunks = previous.chunks
+            else:
+                self._sync_download_chunks(download_id)
 
         return download
 
@@ -227,8 +229,7 @@ class TelemetryCollector:
                 download.error = error
             if status != "downloading":
                 download.speed_bytes_per_sec = 0.0
-                self._speed_cache.pop(download_id, None)
-                self._last_time.pop(download_id, None)
+                self._samples.pop(download_id, None)
 
     def complete_download(self, download_id: int) -> None:
         """Mark a download as complete."""
@@ -249,13 +250,31 @@ class TelemetryCollector:
         """Remove a download from telemetry."""
         with self._lock:
             self._downloads.pop(download_id, None)
-            self._last_bytes.pop(download_id, None)
-            self._last_time.pop(download_id, None)
-            self._speed_cache.pop(download_id, None)
+            self._samples.pop(download_id, None)
             # Also remove associated chunks
             keys_to_remove = [k for k in self._chunks.keys() if k[0] == download_id]
             for k in keys_to_remove:
                 self._chunks.pop(k)
+
+    def _measure_speed(self, download_id: int, downloaded_bytes: int, now: float) -> float:
+        """The download's speed at a report of ``downloaded_bytes`` at ``now``:
+        the bytes gained since its oldest report in the window, over the time
+        since (at least :data:`SPEED_MIN_SPAN`). Its first report has none.
+        Bytes that fall (a chunk that starts its file over) start the
+        measurement again from them. Call it holding the lock."""
+        samples = self._samples.setdefault(download_id, deque())
+        if samples and downloaded_bytes < samples[-1][1]:
+            samples.clear()
+        if not samples or now - samples[-1][0] >= SPEED_SAMPLE_GAP:
+            samples.append((now, downloaded_bytes))
+        # The oldest report kept is the last one at or before the window's
+        # start, so the speed spans the whole window once it has run that long.
+        while len(samples) > 1 and samples[1][0] <= now - SPEED_WINDOW:
+            samples.popleft()
+        since, base = samples[0]
+        if since >= now:
+            return 0.0
+        return (downloaded_bytes - base) / max(now - since, SPEED_MIN_SPAN)
 
     def _calculate_chunk_progress(
         self,

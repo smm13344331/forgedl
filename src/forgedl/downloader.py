@@ -1415,7 +1415,7 @@ class DownloadManager:
         kept = self._chunk_resume_offset(download, chunk, temp_dir)
         chunk.downloaded_bytes = kept
 
-        # Report chunk start
+        # Report chunk start, and the download's bytes with the ones it keeps
         if self._progress_tracker:
             self._progress_tracker.update_chunk(
                 download.id,
@@ -1427,6 +1427,7 @@ class DownloadManager:
                 chunk.retries,
                 chunk.error,
             )
+            self._report_chunked_download(download)
 
         while True:
             try:
@@ -1587,6 +1588,24 @@ class DownloadManager:
         for chunk in download.chunks:
             total += chunk.downloaded_bytes
         return total
+
+    def _report_chunked_download(self, download: Download) -> None:
+        """Report a download in chunks as its chunks hold it now.
+
+        Its bytes are :meth:`_aggregate_downloaded_bytes`, reported as each
+        chunk starts (with the bytes it keeps) and after each block a chunk
+        writes, so its bytes, percentage and speed move as data arrives, not
+        only when a chunk ends. A chunk that pauses or fails reports only
+        itself: the download's status is the service's to set then.
+        """
+        self._progress_tracker.update_download(
+            download.id,
+            download.url,
+            download.output_path.name,
+            self._aggregate_downloaded_bytes(download),
+            download.total_bytes,
+            download.status.value,
+        )
 
     async def _download_chunk_attempt(
         self,
@@ -1759,7 +1778,12 @@ class DownloadManager:
                     bytes_written += len(chunk_data)
                     chunk.downloaded_bytes = bytes_written
 
-                    # Report incremental chunk progress
+                    # Report incremental chunk progress, then the download's:
+                    # the sum of the bytes every chunk holds in its own range.
+                    # The ranges never overlap and a retried chunk resumes
+                    # after its kept bytes (or starts its file over), so the
+                    # sum counts no byte twice and can never exceed
+                    # ``download.total_bytes``.
                     if self._progress_tracker:
                         self._progress_tracker.update_chunk(
                             download.id,
@@ -1771,6 +1795,7 @@ class DownloadManager:
                             chunk.retries,
                             chunk.error,
                         )
+                        self._report_chunked_download(download)
 
             if bytes_written != expected_size:
                 # A short body is a dropped transfer: the next attempt
@@ -1782,21 +1807,6 @@ class DownloadManager:
                 )
 
             chunk.downloaded_bytes = bytes_written
-
-            # Report the running aggregate download progress: the sum of the
-            # bytes every chunk holds in its own range. The ranges never
-            # overlap and a retried chunk resumes after its kept bytes (or
-            # starts its file over), so the sum counts no byte twice and can
-            # never exceed ``download.total_bytes``.
-            if self._progress_tracker:
-                self._progress_tracker.update_download(
-                    download.id,
-                    download.url,
-                    download.output_path.name,
-                    self._aggregate_downloaded_bytes(download),
-                    download.total_bytes,
-                    download.status.value,
-                )
 
     async def _assemble_chunks(
         self,

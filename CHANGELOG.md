@@ -268,5 +268,14 @@ is made.
   accepted just before the service stopped listening was left half made. The service
   now takes the waiting connections before it closes its socket, and closes each
   (#69).
+- A download in chunks shows its bytes, percentage and speed moving as data arrives,
+  in `download --watch`, the app, `list` and `info`: it reported its bytes only when a
+  chunk ended, so `--watch` showed `0.0/41.9 MB ? 0%` for 21 seconds and then jumped
+  to 40%, and `list` and `info` showed `Downloaded: 0 bytes` while the chunk files
+  held 14 MB. Its bytes are the sum of the bytes its chunks have written, and so are
+  `list`'s and `info`'s, with each chunk's bytes as it writes them. The service
+  measures a download's speed over its last second, so reports a few microseconds
+  apart no longer read as hundreds of megabytes a second, and `--watch` shows that
+  speed from the first bytes instead of `?` (#42).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD
