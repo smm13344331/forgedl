@@ -247,7 +247,7 @@ async def test_cancel_and_delete_drop_the_site(held, tmp_path):
         ))
         held._sites[download_id] = _site()
     held.cancel_download({"download_id": 1})
-    held.delete_history({"download_ids": [2]})
+    await held.delete_history({"download_ids": [2]})
     assert held._sites == {}
 
 

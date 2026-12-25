@@ -670,6 +670,7 @@ def _info(download_id: int) -> _Call:
 
 def _delete(download_ids: Sequence[int]) -> _Call:
     def read(result: dict | None) -> int:
+        _check(result)
         return result.get("deleted", 0) if result else 0
 
     return _Call(DELETE_HISTORY, {"download_ids": list(download_ids)}, read)
@@ -811,7 +812,13 @@ class ServiceAPI:
     def delete(self, download_ids: Sequence[int]) -> int:
         """Delete these download records (not their files); return how many went.
 
+        A running or queued one is cancelled first, and the records go once
+        its download has stopped; each record that goes takes its chunk files
+        with it.
+
         :raises RequestFailed: when no reply came.
+        :raises ServiceRefused: when the service deleted none: a download it
+            cancelled did not stop in time.
         """
         return self._call(_delete(download_ids))
 

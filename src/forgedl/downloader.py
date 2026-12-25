@@ -1908,10 +1908,7 @@ class DownloadManager:
         """Get a stable temporary directory for chunk storage."""
         # Use a deterministic path based on download ID and output path, in
         # the data folder beside the database (it honours XDG_DATA_HOME)
-        base_dir = get_data_dir() / "chunks"
-        base_dir.mkdir(parents=True, exist_ok=True)
-
-        temp_dir = base_dir / self._chunk_dir_name(download)
+        temp_dir = chunk_folder(download)
         temp_dir.mkdir(parents=True, exist_ok=True)
 
         return str(temp_dir)
@@ -2032,3 +2029,52 @@ class DownloadManager:
         await asyncio.gather(
             *(run_one(item) for item in downloads)
         )
+
+
+def chunk_folder(download: Download) -> Path:
+    """Where a download keeps its chunk files: a folder named for its ID and
+    output path, in ``chunks`` of the data folder (it honours XDG_DATA_HOME)."""
+    return get_data_dir() / "chunks" / DownloadManager._chunk_dir_name(download)
+
+
+def remove_chunk_files(download: Download) -> None:
+    """Remove a download's chunk files, for a record that is deleted (#50).
+
+    Its chunk folder goes (:func:`chunk_folder`), and so does each file its
+    chunks name elsewhere. The folder holding such a file goes too when it
+    bears the download's chunk folder name: a download paused before chunk
+    files followed ``XDG_DATA_HOME`` still names files in the home chunk
+    folder. A folder of any other name is left. A cancelled, failed or paused
+    download keeps its chunk files to resume from, and no command could remove
+    them once its record had gone. A file or a folder that cannot be removed
+    is logged and left.
+    """
+    name = DownloadManager._chunk_dir_name(download)
+    folders = {chunk_folder(download)}
+    for chunk in download.chunks:
+        if chunk.temp_path is None:
+            continue
+        temp_path = Path(chunk.temp_path)
+        try:
+            temp_path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning(
+                "Could not remove chunk file %s of download %s: %s",
+                temp_path,
+                download.id,
+                exc,
+            )
+        if temp_path.parent.name == name:
+            folders.add(temp_path.parent)
+    for folder in folders:
+        try:
+            shutil.rmtree(folder)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            logger.warning(
+                "Could not remove chunk folder %s of download %s: %s",
+                folder,
+                download.id,
+                exc,
+            )
