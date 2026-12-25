@@ -240,9 +240,10 @@ class WatchProgressHandler:
     :class:`~forgedl.api.EventStream`: the typed stream the
     interactive app reads too (:mod:`forgedl.service.events`), a snapshot of
     every download and then each change. A watched download's bar follows its
-    ``progress`` events; ``completed`` or ``verified`` finishes it, and
-    ``error``, ``cancelled`` or ``removed`` ends it as failed. A gap in the
-    stream's sequence numbers asks the service for a fresh snapshot.
+    ``progress`` events; ``completed`` or ``verified`` finishes it,
+    ``cancelled`` ends it as cancelled, and ``error`` or ``removed`` ends it as
+    failed. A gap in the stream's sequence numbers asks the service for a
+    fresh snapshot.
     """
 
     # How long one read_events() call waits for the next event.
@@ -251,7 +252,8 @@ class WatchProgressHandler:
     SUBSCRIBE_TIMEOUT = 5.0
 
     _DONE = ("completed", "verified")
-    _FAILED = ("failed", "cancelled")
+    _CANCELLED = "cancelled"
+    _FAILED = ("failed",)
 
     def __init__(self, console: Console, socket_path: Path):
         from .service.events import StreamState
@@ -271,6 +273,7 @@ class WatchProgressHandler:
         self.download_info: dict[int, dict] = {}
         self.completed_downloads: set[int] = set()
         self.error_downloads: set[int] = set()
+        self.cancelled_downloads: set[int] = set()
         # The connection: the client API's event stream. (The name is from
         # when the handler opened a socket of its own.)
         self._socket: api.EventStream | None = None
@@ -364,7 +367,7 @@ class WatchProgressHandler:
         """Bring each watched download's bar up to the stream's state."""
         watched = set(self._stream.downloads) if download_ids is None else download_ids
         for download_id in sorted(watched):
-            if download_id in self.completed_downloads or download_id in self.error_downloads:
+            if download_id in self.finished_downloads:
                 continue
             download = self._stream.downloads.get(download_id)
             if download is None:
@@ -400,12 +403,30 @@ class WatchProgressHandler:
                 total = download.total_bytes or download.downloaded_bytes
                 self.progress.update(task_id, completed=total, total=total)
                 self.completed_downloads.add(download_id)
+            elif download.status == self._CANCELLED:
+                self._finish_cancelled(download_id)
             elif download.status in self._FAILED:
                 self._finish_failed(download_id, download.error or download.status)
 
+    @property
+    def finished_downloads(self) -> set[int]:
+        """The watched downloads whose bars have ended, however they ended."""
+        return self.completed_downloads | self.error_downloads | self.cancelled_downloads
+
     def _finish_failed(self, download_id: int, reason: str) -> None:
         """End a watched download's bar as failed."""
-        description = f"ID {download_id}: [red]FAILED: {_escape(reason[:30])}"
+        self._end(download_id, f"ID {download_id}: [red]FAILED: {_escape(reason[:30])}")
+        self.error_downloads.add(download_id)
+
+    def _finish_cancelled(self, download_id: int) -> None:
+        """End a watched download's bar as cancelled, in the grey the app's
+        dashboard gives a cancelled download: a cancel, from this terminal or
+        another, is not a failure."""
+        self._end(download_id, f"ID {download_id}: [grey70]CANCELLED")
+        self.cancelled_downloads.add(download_id)
+
+    def _end(self, download_id: int, description: str) -> None:
+        """Give a watched download's bar its last description."""
         task_id = self.download_tasks.get(download_id)
         if task_id is None:
             self.download_tasks[download_id] = self.progress.add_task(
@@ -413,7 +434,6 @@ class WatchProgressHandler:
             )
         else:
             self.progress.update(task_id, description=description)
-        self.error_downloads.add(download_id)
 
 
 @app.command(name="download")
@@ -503,8 +523,11 @@ def download(
         console.print("[red]Error:[/] Service is not running. Start the background service first.")
         raise typer.Exit(code=1)
 
+    # No highlighter: Rich's default one reads 'download(s)' as a call and
+    # shows 'download' in bold magenta and its brackets in bold.
     console.print(
-        f"Submitting [cyan]{len(urls)}[/] download(s) to background service."
+        f"Submitting [cyan]{len(urls)}[/] download(s) to background service.",
+        highlight=False,
     )
     console.print()
 
@@ -606,13 +629,8 @@ def download(
                         )
                         break
 
-                    # Track newly completed downloads
-                    for dl_id in watch_handler.completed_downloads:
-                        finished_ids.add(dl_id)
-
-                    # Track error downloads
-                    for dl_id in watch_handler.error_downloads:
-                        finished_ids.add(dl_id)
+                    # The downloads that completed, failed or were cancelled.
+                    finished_ids |= watch_handler.finished_downloads
 
                     if not connected and finished_ids != watch_ids:
                         # The service closed the connection: no more events.
@@ -739,11 +757,14 @@ def info(
     console.print(f"[bold]Updated:[/] {format_time(item.updated_at)}")
 
     # Verification info: a verify that failed shows why, never VERIFIED, even
-    # when an earlier one passed.
+    # when an earlier one passed, and the expected SHA-256 the download keeps,
+    # which the next verify compares with.
     if item.verification_error:
         console.print("\n[bold]Verification:[/]")
         console.print("  Status: [red]FAILED[/]")
         console.print(f"  Verification error: {_escape(str(item.verification_error))}")
+        if item.expected_sha256:
+            console.print(f"  Expected SHA-256: {_escape(item.expected_sha256)}")
         if item.verified_at:
             console.print(f"  Last passed: {format_time(item.verified_at)}")
     elif item.verified_at:

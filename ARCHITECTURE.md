@@ -397,9 +397,11 @@ CLI exits 1 on any failed verification.
 download's file the same way and reports one result for each, its flag and `error`
 saying why one failed, and a summary (`size_mismatches` among its counts). A pass and
 a failed size or SHA-256 check are written as verify writes them; a missing, empty or
-unreadable file is only reported. A failed or cancelled download with no file at its
-destination (a 404, one cancelled before it wrote a file) has nothing to check: it is
-reported `status: skipped` with a `reason`, counted in `skipped` and left as it was.
+unreadable file is only reported. A failed or cancelled download with no file of its
+own at its destination (nothing there, as for a 404 or one cancelled before it wrote a
+file; a folder; an empty file, as a server that closes before the first byte leaves)
+has nothing to check: it is reported `status: skipped` with a `reason`, counted in
+`skipped` and left as it was.
 The CLI exits 1 when any failed; a skipped one is no failure.
 
 `verified_at` stays the time of the last pass after a failure, so the CLI's `list` and
@@ -595,9 +597,11 @@ relative path; the service resolves it against its own working folder (section 6
 `cli.WatchProgressHandler` opens its own connection with the synchronous client,
 subscribes, and draws a Rich progress bar for each download the command added, from
 the snapshot and then each `added`, `progress` and record event. A download's bar ends
-when it completes, fails, is cancelled or is removed; the watch ends when every one
-has, when the service closes the connection, or on Ctrl+C. It subscribes again after a
-gap.
+when it completes, fails, is cancelled or is removed: a failed or removed one as
+`FAILED` and the reason, in red, and a cancelled one as `CANCELLED`, in the grey of a
+cancelled download, since a cancel is no failure. The watch ends when every one has,
+when the service closes the connection, or on Ctrl+C, and exits 0. It subscribes again
+after a gap.
 
 ### The browser extension
 

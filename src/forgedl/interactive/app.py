@@ -382,13 +382,15 @@ def _verify_feedback(download_id: int, result: Verification) -> Text:
 def _verification_lines(dl: DownloadInfo) -> list[str]:
     """A download's verification in ``info``, as the CLI's ``info`` gives it:
     a verify that failed shows why, never VERIFIED, even when an earlier one
-    passed."""
+    passed, and the expected SHA-256 the download keeps."""
     if dl.verification_error:
         lines = [
             "  Verification:",
             "    Status: [red]FAILED[/]",
             f"    Verification error: {escape(str(dl.verification_error))}",
         ]
+        if dl.expected_sha256:
+            lines.append(f"    Expected SHA-256: {escape(dl.expected_sha256)}")
         if dl.verified_at:
             lines.append(f"    Last passed: {format_time(dl.verified_at)}")
         return lines

@@ -164,5 +164,22 @@ is made.
   dropped, a leading `~` becomes `_`, and a URL that leaves no name saves as
   `download.bin`. A request with no destination saves under the URL's name in the
   service's folder even when a folder there has that name (#84).
+- `verify --all` skips a failed or cancelled download whose destination is a folder
+  or an empty file, as it skips one with nothing there: a folder refused as the
+  destination was listed as `Error — Cannot read file: [Errno 21] Is a directory`,
+  and the empty file a server that closes before the first byte leaves as
+  `Error — Destination file is empty`, and either made it exit 1 (#77).
+- In a colour terminal, `download`'s `Submitting 1 download(s) to background
+  service.` shows only its count in cyan: Rich's highlighter read `download(s)` as a
+  call and showed `download` in bold magenta and its brackets in bold (#77).
+- `info`, in the CLI and the interactive app, shows the expected SHA-256 a download
+  keeps after a failed verify: after `verify 1 -e 000...0` failed it showed only
+  `SHA-256 checksum mismatch`, so a mistyped one was seen only by running `verify`
+  again. A bad `--expected-sha256` is refused as
+  `must be 64 hexadecimal characters`, not `64 lowercase hex characters`: upper case
+  is accepted, as the help says (#77).
+- `download --watch` ends a download cancelled, from this terminal or another, as
+  `ID 1: CANCELLED` in grey, not as a red `ID 1: FAILED: Cancelled by user`: the watch
+  counted a cancel as a failure. COMMANDS says how the watch shows each end (#77).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD
