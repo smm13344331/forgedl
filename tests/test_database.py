@@ -722,6 +722,35 @@ def test_recovery_persistence(tmp_path: Path) -> None:
     database2.close()
 
 
+def test_held_destinations_are_those_of_downloads_that_may_still_write(
+    tmp_path: Path,
+) -> None:
+    # #41: a pending, downloading, verifying or paused download holds its
+    # destination; one that ended holds none.
+    database = DownloadDatabase(tmp_path / "downloads.db")
+    database.connect()
+    for download_id, status in enumerate(DownloadStatus, start=1):
+        download = make_download(download_id)
+        download.status = status
+        download.output_path = Path(f"{status.value}.bin")
+        database.add_download(download)
+
+    held = database.held_destinations()
+
+    holding = (
+        DownloadStatus.PENDING,
+        DownloadStatus.DOWNLOADING,
+        DownloadStatus.VERIFYING,
+        DownloadStatus.PAUSED,
+    )
+    assert held == [
+        (download_id, Path(f"{status.value}.bin"), status)
+        for download_id, status in enumerate(DownloadStatus, start=1)
+        if status in holding
+    ]
+    database.close()
+
+
 def test_delete_downloads(tmp_path: Path) -> None:
     """Test deleting download records removes both the download and chunks."""
     database = DownloadDatabase(tmp_path / "downloads.db")

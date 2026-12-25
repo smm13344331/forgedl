@@ -149,6 +149,16 @@ class TestRequests:
         added = api.ServiceAPI(wire).add("https://example.com/a.bin", Path("/d"))
         assert added == api.Added(7, "https://example.com/a.bin", Path("/d/a.bin"))
 
+    def test_add_gives_the_services_note(self) -> None:
+        # Another download holds the URL's file name: the service saves under a
+        # free one and says so (#41).
+        note = "/d/a.bin is already the destination of download 6 (pending): saved as a (1).bin"
+        wire = Wire(
+            ADD_DOWNLOAD=ok({"download_id": 7, "output_path": "/d/a (1).bin", "note": note})
+        )
+        added = api.ServiceAPI(wire).add("https://example.com/a.bin", Path("/d"))
+        assert added == api.Added(7, "https://example.com/a.bin", Path("/d/a (1).bin"), note)
+
     def test_list_and_info_are_typed(self) -> None:
         wire = Wire(
             LIST_DOWNLOADS=ok({"downloads": [RECORD]}),

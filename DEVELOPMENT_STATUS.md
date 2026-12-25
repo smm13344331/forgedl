@@ -39,6 +39,12 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
   (#43).
 - A destination that holds a file is not overwritten unless the download can resume
   it.
+- No two downloads that may still write a file save to one destination: an `-o` file
+  that a pending, downloading or paused download saves to is refused, naming that
+  download; a URL's file name one holds (without `-o`, an `-o` folder, each URL of
+  `-i`) is saved under the first free numbered name, `setup (1).bin`, and `download`
+  and the app say so; a retry or a resume whose destination another holds is refused
+  (#41).
 - A destination that is a folder that exists gets the file in it, under the URL's
   file name (#54). Without `-o`, a folder of the URL's file name is refused as in the
   way, never saved in (#77).
@@ -180,7 +186,6 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
 | Issue | What is broken |
 |-------|----------------|
 | #37 | A relative `-o` path and the default file name are saved in the service's folder, not the folder the command runs in. |
-| #41 | Two downloads to the same destination at once both report completed; one file replaces the other. |
 | #42 | A download in chunks shows no progress and no speed until a chunk ends. |
 | #45 | `pause --all` skips every running download and pauses none. |
 | #48 | The interactive app drops text in square brackets: its `list` shows no status, and a file name or error text loses its `[..]` parts. |

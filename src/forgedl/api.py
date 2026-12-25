@@ -176,12 +176,15 @@ class Added:
 
     ``output_path`` is the file it saves to, as the service's reply names it
     (an existing folder given gets the URL's file name in it); the path sent
-    when the reply names none.
+    when the reply names none. ``note`` is what the service says of it: why
+    it saves under a free name (``setup (1).bin``) when another download
+    holds the URL's file name; None when there is nothing to say.
     """
 
     download_id: int
     url: str
     output_path: Path | None
+    note: str | None = None
 
 
 @dataclass(frozen=True)
@@ -574,7 +577,10 @@ def _add(url: str, output_path: Path | None, site: SiteRequest | None = None) ->
             raise ServiceRefused.from_error(result.get("error", {}))
         saved_to = result.get("output_path")
         return Added(
-            result["download_id"], url, Path(saved_to) if saved_to else output_path
+            result["download_id"],
+            url,
+            Path(saved_to) if saved_to else output_path,
+            result.get("note"),
         )
 
     return _Call(ADD_DOWNLOAD, params, read)
@@ -693,6 +699,11 @@ class ServiceAPI:
         ``site`` is what a browser hands over with it (its cookies, referer
         and user agent), which the service sends with the download's requests
         and keeps in memory only.
+
+        No two pending, downloading or paused downloads save to one file: a
+        file named that another holds is refused, and a URL's file name
+        another holds gets a free numbered name, which the result's ``note``
+        gives.
 
         :raises RequestFailed: when no reply came.
         :raises UnexpectedReply: when the reply was empty.
