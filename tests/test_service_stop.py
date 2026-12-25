@@ -10,6 +10,7 @@ that sends the file slowly, and use the commands as a user does.
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 
 import pytest
@@ -18,7 +19,7 @@ from typer.testing import CliRunner
 import forgedl.cli as cli
 from forgedl import api
 from forgedl.service.__main__ import ServiceHandler, Shutdown
-from forgedl.service.download_handler import DownloadService
+from forgedl.service.download_handler import DownloadService, StopDeadline
 from forgedl.service.lifecycle import (
     SHUTDOWN_REPLY_TIMEOUT,
     SHUTDOWN_TIMEOUT,
@@ -65,9 +66,24 @@ class TestTheShutdownRequest:
 
         assert reply == {"status": "shutdown_initiated"}
         assert shutdown.event.is_set()
-        assert shutdown.timeout == 12.0
-        handler.shutdown({"graceful": True, "timeout": 1})
-        assert shutdown.timeout == 12.0, "the first ask counts"
+        assert 11.0 < shutdown.deadline.remaining() <= 12.0
+
+    def test_a_later_ask_brings_the_deadline_closer_never_further(self) -> None:
+        """#69: a stop with a shorter timeout, sent while an earlier one
+        waits, ends the wait at its own timeout; a longer one changes
+        nothing."""
+        shutdown = Shutdown()
+        handler = ServiceHandler(None, shutdown)
+        handler.shutdown({"graceful": True, "timeout": 30})
+
+        assert handler.shutdown({"graceful": True, "timeout": 60}) == {
+            "status": "shutdown_initiated"
+        }
+        assert 29.0 < shutdown.deadline.remaining() <= 30.0
+        handler.shutdown({"graceful": True, "timeout": 0})
+        assert shutdown.deadline.remaining() == 0.0
+        shutdown.request()  # a signal: SHUTDOWN_TIMEOUT
+        assert shutdown.deadline.remaining() == 0.0
 
     def test_without_a_timeout_the_stop_waits_the_default(self) -> None:
         shutdown = Shutdown()
@@ -75,7 +91,8 @@ class TestTheShutdownRequest:
         ServiceHandler(None, shutdown).shutdown({"graceful": True})
 
         assert shutdown.event.is_set()
-        assert shutdown.timeout == SHUTDOWN_TIMEOUT == api.SHUTDOWN_TIMEOUT
+        assert SHUTDOWN_TIMEOUT == api.SHUTDOWN_TIMEOUT
+        assert SHUTDOWN_TIMEOUT - 1 < shutdown.deadline.remaining() <= SHUTDOWN_TIMEOUT
 
     @pytest.mark.parametrize("timeout", [-1, "5", True, float("nan"), float("inf")])
     def test_a_bad_timeout_is_refused(self, timeout) -> None:
@@ -110,6 +127,35 @@ class TestTheServicesWait:
 
         assert time.monotonic() - started < 2.0
         assert finishing.done() and not finishing.cancelled()
+
+    async def test_a_later_stop_ends_it_sooner(self, tmp_path) -> None:
+        """#69: a ``stop -t 0`` that comes while a ``stop -t 30`` waits."""
+        service = DownloadService(ServiceLifecycle(str(tmp_path / "run")))
+        running = asyncio.create_task(asyncio.sleep(60))
+        service.download_tasks[1] = running
+        deadline = StopDeadline(30)
+        asyncio.get_running_loop().call_later(0.3, deadline.advance, 0)
+
+        started = time.monotonic()
+        await service.shutdown(deadline=deadline)
+        waited = time.monotonic() - started
+
+        assert 0.3 <= waited < 2.0
+        assert running.cancelled()
+
+    async def test_a_later_stop_never_makes_it_longer(self, tmp_path) -> None:
+        service = DownloadService(ServiceLifecycle(str(tmp_path / "run")))
+        running = asyncio.create_task(asyncio.sleep(60))
+        service.download_tasks[1] = running
+        deadline = StopDeadline(0.5)
+        asyncio.get_running_loop().call_later(0.1, deadline.advance, 30)
+
+        started = time.monotonic()
+        await service.shutdown(deadline=deadline)
+        waited = time.monotonic() - started
+
+        assert 0.5 <= waited < 2.0
+        assert running.cancelled()
 
 
 # -- end to end ----------------------------------------------------------
@@ -240,5 +286,30 @@ def test_stop_timeout_bounds_the_services_wait(slow_server, service, tmp_path):
     assert 1.0 <= took < api.SHUTDOWN_TIMEOUT, took
     assert not api.is_running()
 
+    _run("service", "start")
+    assert api.ServiceAPI().info(download_id).status == "paused"
+
+
+def test_a_shorter_stop_sent_while_a_stop_waits_stops_the_service_now(
+    slow_server, service, tmp_path
+):
+    """#69: ``service stop -t 0`` while ``service stop -t 30`` waits for a
+    download: the service stops at once, and both commands succeed."""
+    download_id = _start_download(slow_server, service, tmp_path)
+    first: list = []
+    waiting = threading.Thread(target=lambda: first.append(api.stop_service(30)))
+    waiting.start()
+    _until(lambda: not api.ServiceAPI().health().running, "stopping")
+
+    started = time.monotonic()
+    stopped = _run("service", "stop", "-t", "0")
+    took = time.monotonic() - started
+    waiting.join(timeout=5)
+
+    assert stopped.exit_code == 0, stopped.output
+    assert stopped.output.strip() == "Service stopped successfully."
+    assert took < api.STOP_GRACE, took
+    assert first == [True]
+    assert not api.is_running()
     _run("service", "start")
     assert api.ServiceAPI().info(download_id).status == "paused"

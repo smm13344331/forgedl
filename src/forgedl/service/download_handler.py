@@ -19,7 +19,7 @@ import hashlib
 import logging
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import TypeVar
 
@@ -60,6 +60,48 @@ _STATUS_EVENTS = {
     DownloadStatus.COMPLETED: EventType.COMPLETED,
     DownloadStatus.FAILED: EventType.ERROR,
 }
+
+
+class StopDeadline:
+    """When a stop ends its wait for the running downloads and pauses the rest.
+
+    A later stop can bring it closer, never put it off (:meth:`advance`): a
+    ``service stop -t 0`` sent while an earlier ``-t 30`` waits stops the
+    service now. So no client's own wait, its timeout and a grace, ends before
+    the service's.
+    """
+
+    def __init__(self, timeout: float) -> None:
+        self.at = time.monotonic() + timeout
+        self._moved = asyncio.Event()
+
+    def advance(self, timeout: float) -> None:
+        """Bring the deadline to ``timeout`` seconds from now, if that is sooner."""
+        at = time.monotonic() + timeout
+        if at < self.at:
+            self.at = at
+            self._moved.set()
+
+    def remaining(self) -> float:
+        """Seconds until the deadline; 0 once it has passed."""
+        return max(0.0, self.at - time.monotonic())
+
+    async def wait_for(self, awaitable: Awaitable) -> bool:
+        """Wait for ``awaitable`` until the deadline, as it is when it comes;
+        whether it finished. One that did not is left running."""
+        future = asyncio.ensure_future(awaitable)
+        while not future.done() and self.remaining() > 0:
+            self._moved.clear()
+            moved = asyncio.ensure_future(self._moved.wait())
+            try:
+                await asyncio.wait(
+                    {future, moved},
+                    timeout=self.remaining(),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                moved.cancel()
+        return future.done()
 
 
 class DownloadService:
@@ -874,14 +916,21 @@ class DownloadService:
         self._publish_removed(existing)
         return {"deleted": deleted}
 
-    async def shutdown(self, timeout: float = SHUTDOWN_TIMEOUT) -> dict:
-        """Handle graceful shutdown: wait up to ``timeout`` seconds for the
-        running downloads to finish, then stop the rest, which leaves them
-        paused (:meth:`_record_stopped`)."""
+    async def shutdown(
+        self,
+        timeout: float = SHUTDOWN_TIMEOUT,
+        deadline: StopDeadline | None = None,
+    ) -> dict:
+        """Handle graceful shutdown: wait up to ``timeout`` seconds, or until
+        ``deadline``, which a later stop can bring closer, for the running
+        downloads to finish; then stop the rest, which leaves them paused
+        (:meth:`_record_stopped`)."""
+        if deadline is None:
+            deadline = StopDeadline(timeout)
         logger.info(
             "Shutdown initiated, %d active downloads; waiting up to %g s for them",
             len(self.download_tasks),
-            timeout,
+            deadline.remaining(),
         )
 
         self.running = False
@@ -893,23 +942,21 @@ class DownloadService:
         # operations (CLI flush, startup recovery) using the database's
         # exclusive lock.
         if self.download_tasks:
-            # The lock's wait counts in the timeout: the clients wait for the
+            # The lock's wait counts in the deadline: the clients wait for the
             # service to go only that long, and a little more.
-            deadline = time.monotonic() + timeout
             acquire_ok = True
             if self.database is not None and self.lifecycle is not None:
                 acquire_ok = self.lifecycle.acquire_database_exclusive_lock(
-                    timeout=timeout
+                    timeout=deadline.remaining()
                 )
 
             try:
-                try:
-                    await asyncio.wait_for(
-                        asyncio.gather(*list(self.download_tasks.values()),
-                                       return_exceptions=True),
-                        timeout=max(0.0, deadline - time.monotonic()),
+                finished = await deadline.wait_for(
+                    asyncio.gather(
+                        *list(self.download_tasks.values()), return_exceptions=True
                     )
-                except asyncio.TimeoutError:
+                )
+                if not finished:
                     logger.warning(
                         "Timeout waiting for downloads, cancelling remaining"
                     )

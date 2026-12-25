@@ -137,5 +137,9 @@ is made.
   whatever the timeout, so the CLI gave up first, exited 1 and left `status`
   saying `UNRESPONSIVE`, and `restart` started no service. A paused download goes
   on with `forgedl resume ID`, and a stop on a signal waits 5 s too (#39).
+- A `service stop -t 0` sent while a `service stop -t 30` waits for a download stops
+  the service at once: a later stop can shorten the service's wait, never lengthen
+  it. The service kept the first timeout, so the second command gave up after 2 s
+  with `Service did not stop within timeout.` and exited 1 (#69).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

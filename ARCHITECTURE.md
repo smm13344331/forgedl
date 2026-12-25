@@ -295,7 +295,9 @@ service does not use it.
    `timeout` (5 seconds when it gives none, and on a signal: `SHUTDOWN_TIMEOUT`), then
    cancels the rest, which leaves them paused; closes the event stream; stops
    listening; and removes the socket and pid files (`DownloadService.shutdown`). The
-   first request or signal sets the timeout (`Shutdown`); a later one changes nothing.
+   first request or signal sets the wait's deadline (`Shutdown`, `StopDeadline`); a
+   later one can bring it closer, never put it off, so a `service stop -t 0` sent
+   while a `service stop -t 30` waits stops the service at once.
 
 A start that fails logs its error and traceback, removes the socket and pid files and
 exits 1 (section 11.5).
