@@ -895,7 +895,8 @@ def info(
         if item.sha256:
             console.print(f"  SHA-256: {_escape(item.sha256)}")
 
-        if item.actual_size:
+        # A verified file of 0 bytes has a size too (#90).
+        if item.actual_size is not None:
             console.print(f"  Actual size: {item.actual_size:,} bytes")
 
         if item.sha256 and item.expected_sha256:

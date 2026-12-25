@@ -375,5 +375,9 @@ is made.
   stays whole on a line of its own when it fits: it cut each at the column's end, and
   since every destination is an absolute path (#37), at 80 columns the rows read
   `/home/me/Downloads/ubun…` and the file names were hidden (#90).
+- `info` of a verified download of 0 bytes shows `Actual size: 0 bytes` under
+  Verification, as every other verified download shows its size and as `verify`
+  printed `Size: 0 bytes`: it took a size of 0 for none and showed no line. The
+  interactive app's `info` does the same (#90).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

@@ -167,8 +167,8 @@ when the server did not say and the download has not completed; a completed
 download's total is its file's size), its error (`None` when it has none), and when
 it was created and last updated (a verify that changed its
 result, as one that failed a changed file, updates it). A verified download also
-shows when it was verified, its SHA-256 and size, and whether it matched an expected
-checksum. One whose last verify failed shows `Status: FAILED` under `Verification:`,
+shows when it was verified, its SHA-256 and size (`Actual size: 0 bytes` for an empty
+file, #90), and whether it matched an expected checksum. One whose last verify failed shows `Status: FAILED` under `Verification:`,
 the verification error, the expected SHA-256 the download keeps, if it has one
 (`Expected SHA-256: ...`, the one the next verify compares with, so a mistyped one
 shows here), and when a verify last passed, if one did (`Last passed: ...`). It
