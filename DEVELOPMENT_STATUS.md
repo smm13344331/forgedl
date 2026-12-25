@@ -109,6 +109,10 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
   `verify --all`; `verify` with `--expected-sha256`; `flush` and `flush --all`;
   `service start`, `stop`, `restart` and `status`; `--version` (#18); shell
   completion.
+- `flush` and the `--all` forms ask before they act, unless given `--yes`, and
+  change nothing without a terminal to ask in; `flush --all` cancels running and
+  queued downloads and deletes their records once they have stopped, and a deleted
+  record's chunk files go with it (#50).
 - The help prints as written, with no `[]` or `<bool>` (#17).
 - In colour, the hint after `download` shows every `<ID>` in the same cyan (#59).
 - A URL, a file name or an error text prints as written: a `[hd]` in it is kept
@@ -219,9 +223,7 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
 
 ### Open issues
 
-| Issue | What is broken |
-|-------|----------------|
-| #50 | `flush` and the `--all` commands never ask for confirmation; `flush --all` leaves running downloads without their records. |
+None.
 
 ### Found while these docs were brought up to the code
 

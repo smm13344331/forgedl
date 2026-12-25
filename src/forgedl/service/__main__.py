@@ -94,8 +94,8 @@ class ServiceHandler:
     def get_history(self, params: dict) -> dict:
         return self.download_service.get_history(params)
 
-    def delete_history(self, params: dict) -> dict:
-        return self.download_service.delete_history(params)
+    async def delete_history(self, params: dict) -> dict:
+        return await self.download_service.delete_history(params)
 
     def verify_download(self, params: dict) -> dict:
         return self.download_service.verify_download(params)

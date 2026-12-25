@@ -6,6 +6,7 @@ and print what it returns.
 
 import logging
 import math
+import sys
 from pathlib import Path
 from typing import NoReturn
 
@@ -101,6 +102,53 @@ def _fail(exc: api.ServiceError) -> NoReturn:
     """Print an operation's error and exit with code 1."""
     console.print(f"[red]Error:[/] {_escape(str(exc))}")
     raise typer.Exit(code=1) from exc
+
+
+def _can_ask() -> bool:
+    """Whether there is a terminal to ask in: standard input is one."""
+    try:
+        return sys.stdin is not None and sys.stdin.isatty()
+    except (AttributeError, ValueError):  # no stdin of a file's kind, or closed
+        return False
+
+
+def _ask_first(verb: str, count: int | None = None) -> None:
+    """Ask before a command acts on many downloads (``flush``, the ``--all``
+    forms), unless given ``--yes``: "Delete them? [y/N]". Return on a yes.
+
+    ``verb`` is what the command does to them ("Delete"); ``count`` how many
+    it names (None: not counted), 1 asking of "it". A no or an empty answer
+    ends the command with nothing done, exit 0. With no terminal to ask in
+    (standard input is not one) nothing is asked: the command says ``--yes``
+    is needed and exits 1, as it does for an answer cut short (end of input,
+    Ctrl-C). Either way it has changed nothing.
+    """
+    them = "it" if count == 1 else "them"
+    if not _can_ask():
+        console.print(
+            "[red]Error:[/] Nothing was done: there is no terminal to ask in. "
+            f"Use --yes to {verb.lower()} {them} without asking."
+        )
+        raise typer.Exit(code=1)
+    try:
+        agreed = typer.confirm(f"{verb} {them}?", default=False)
+    except typer.Abort:
+        console.print()
+        console.print("Nothing was done.")
+        raise typer.Exit(code=1) from None
+    if not agreed:
+        console.print("Nothing was done.")
+        raise typer.Exit(code=0)
+
+
+def _ask_before_all(description: str, verb: str) -> None:
+    """Ask before an ``--all`` form acts, without ``--yes``: its one-line
+    ``description``, then :func:`_ask_first`. The downloads are not listed, so
+    nothing is fetched for it; a service that is not running is said first."""
+    if not api.is_running():
+        _fail(api.ServiceNotRunning(api.NOT_RUNNING))
+    console.print(f"[yellow]{description}[/]")
+    _ask_first(verb)
 
 
 class RichProgressHandler:
@@ -840,12 +888,16 @@ def flush(
         False,
         "--yes",
         "-y",
-        help="Skip confirmation prompt.",
+        help="Delete without asking; without it, flush asks first.",
     ),
 ) -> None:
     """Delete download records from the database.
 
-    Does not delete the actual downloaded files.
+    Lists the records it would delete and asks first (default no), unless
+    given --yes; with no terminal to ask in it needs --yes, and exits 1.
+    With --all, running and queued downloads are cancelled first, and their
+    records go once they have stopped. Each record deleted takes its chunk
+    files with it. Does not delete the actual downloaded files.
     """
     if not api.is_running():
         console.print("[red]Error:[/] Service is not running. Start the background service first.")
@@ -858,7 +910,10 @@ def flush(
 
     if delete_all:
         # --all deletes EVERYTHING, show warning
-        console.print("[yellow]WARNING: This will delete ALL download records, including active downloads.[/]")
+        console.print(
+            "[yellow]WARNING: This will delete ALL download records, including "
+            "active downloads: running and queued ones are cancelled first.[/]"
+        )
 
     # --all: every download; otherwise (--completed is the default) the
     # completed, verified, cancelled and failed ones. A list that could not be
@@ -874,7 +929,7 @@ def flush(
 
     download_ids = [d.id for d in downloads]
 
-    # Confirmation prompt
+    # Confirmation prompt: only a yes deletes.
     if not yes:
         plural = "s" if len(download_ids) != 1 else ""
         console.print(f"[yellow]About to delete {len(download_ids)} download record{plural}.[/]")
@@ -883,12 +938,10 @@ def flush(
                 console.print(f"  ID {d.id}: {_escape(d.status)}")
             if len(download_ids) > 5:
                 console.print(f"  ... and {len(download_ids) - 5} more")
-        console.print("[yellow]Use --yes to skip confirmation.[/]")
+        _ask_first("Delete", len(download_ids))
 
-        # For now, proceed with deletion even without confirmation
-        # In a real CLI, we'd prompt for input
-
-    # Send delete request to service
+    # Send delete request to service: it cancels a running or queued download
+    # and waits for it to stop before deleting its record.
     try:
         deleted_count = client.delete(download_ids)
     except api.ServiceError as exc:
@@ -913,7 +966,7 @@ def pause(
         False,
         "--yes",
         "-y",
-        help="Skip confirmation prompt for bulk operation.",
+        help="With --all: pause without asking; without it, pause --all asks first.",
     ),
 ) -> None:
     """Pause a download that is pending or downloading.
@@ -921,13 +974,16 @@ def pause(
     The download can be resumed later with 'resume'. A download in another
     state is refused, and the command exits 1.
 
-    Use --all to pause all actively downloading downloads.
+    Use --all to pause all actively downloading downloads. It asks first
+    (default no), unless given --yes; with no terminal to ask in it needs
+    --yes, and exits 1.
     """
     # Handle bulk pause with --all
     if all:
         if not yes:
-            console.print("[yellow]This will pause all actively downloading downloads.[/]")
-            console.print("[yellow]Use --yes to skip confirmation.[/]")
+            _ask_before_all(
+                "This will pause all actively downloading downloads.", "Pause"
+            )
         _bulk_pause()
         return
 
@@ -962,7 +1018,7 @@ def resume(
         False,
         "--yes",
         "-y",
-        help="Skip confirmation prompt for bulk operation.",
+        help="With --all: resume without asking; without it, resume --all asks first.",
     ),
 ) -> None:
     """Resume a paused download.
@@ -970,13 +1026,14 @@ def resume(
     Preserves existing chunks and continues downloading. A download in
     another state is refused, and the command exits 1.
 
-    Use --all to resume all eligible paused downloads.
+    Use --all to resume all eligible paused downloads. It asks first
+    (default no), unless given --yes; with no terminal to ask in it needs
+    --yes, and exits 1.
     """
     # Handle bulk resume with --all
     if all:
         if not yes:
-            console.print("[yellow]This will resume all eligible paused downloads.[/]")
-            console.print("[yellow]Use --yes to skip confirmation.[/]")
+            _ask_before_all("This will resume all eligible paused downloads.", "Resume")
         _bulk_resume()
         return
 
@@ -1034,20 +1091,22 @@ def retry(
         False,
         "--yes",
         "-y",
-        help="Skip confirmation prompt for bulk operation.",
+        help="With --all: retry without asking; without it, retry --all asks first.",
     ),
 ) -> None:
     """Retry a failed or cancelled download.
 
     A download in another state is refused, and the command exits 1.
 
-    Use --all to retry all eligible downloads.
+    Use --all to retry all eligible downloads. It asks first (default no),
+    unless given --yes; with no terminal to ask in it needs --yes, and exits 1.
     """
     # Handle bulk retry with --all
     if all:
         if not yes:
-            console.print("[yellow]This will retry all eligible downloads (failed or cancelled).[/]")
-            console.print("[yellow]Use --yes to skip confirmation.[/]")
+            _ask_before_all(
+                "This will retry all eligible downloads (failed or cancelled).", "Retry"
+            )
         _bulk_retry()
         return
 
@@ -1100,7 +1159,7 @@ def verify(
         False,
         "--yes",
         "-y",
-        help="Skip confirmation prompt for bulk operation.",
+        help="With --all: verify without asking; without it, verify --all asks first.",
     ),
 ) -> None:
     """Verify a completed download's integrity.
@@ -1116,19 +1175,20 @@ def verify(
     earlier verify, the file is compared with the SHA-256 of its last passing
     verify.
 
-    Use --all to verify all eligible downloads.
+    Use --all to verify all eligible downloads. It asks first (default no),
+    unless given --yes; with no terminal to ask in it needs --yes, and exits 1.
 
     Exits 1 when a verification fails.
     """
     # Handle bulk verify with --all
     if all:
         if not yes:
-            console.print(
-                "[yellow]This will verify every completed, verified, failed or "
+            _ask_before_all(
+                "This will verify every completed, verified, failed or "
                 "cancelled download; a failed or cancelled one with no file is "
-                "skipped.[/]"
+                "skipped.",
+                "Verify",
             )
-            console.print("[yellow]Use --yes to skip confirmation.[/]")
         _bulk_verify()
         return
 

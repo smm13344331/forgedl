@@ -352,5 +352,12 @@ is made.
   the speed read up to 30 times the real one for about a second, and a resume with a
   lower `max_concurrent_chunks_per_file` showed `list` and `info` short by the bytes
   of the chunks that waited (#89).
+- `flush` and the `--all` forms of `pause`, `resume`, `retry` and `verify` ask before
+  they act, and only a yes acts; `--yes` acts without asking, and without it and a
+  terminal to ask in they change nothing and exit 1. They printed
+  `Use --yes to skip confirmation.` and acted at once. `flush --all` cancels each
+  running or queued download and deletes its record once it has stopped: the
+  download ran on without its record, which no command could reach, until it failed.
+  A deleted record's chunk files go with it (#50).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

@@ -26,7 +26,7 @@ from typing import TypeVar
 
 from ..config import ConfigManager
 from ..database import DownloadDatabase
-from ..downloader import DownloadManager, unexpected_failure
+from ..downloader import DownloadManager, remove_chunk_files, unexpected_failure
 from ..models import (
     DOWNLOAD_COMMANDS,
     Download,
@@ -70,6 +70,10 @@ _STATUS_EVENTS = {
 
 # The refusal of a request that would start a download while a stop waits.
 STOPPING = "The service is stopping and starts no download; try again once it has stopped"
+
+# How many seconds a delete (``flush``) waits for the downloads it cancelled
+# to stop, well inside a client's wait for its reply (ipc.DEFAULT_TIMEOUT).
+DELETE_STOP_TIMEOUT = 10.0
 
 
 class StopDeadline:
@@ -945,6 +949,14 @@ class DownloadService:
         if refused is not None:
             return refused
 
+        self._cancel(download)
+        return {"status": "cancelled"}
+
+    def _cancel(self, download: Download) -> None:
+        """Stop ``download``'s task, if it has one, and record it cancelled.
+
+        The task ends as it is cancelled, and keeps the record cancelled
+        (:meth:`_record_stopped`)."""
         task = self.download_tasks.get(download.id)
         if task is not None:
             task.cancel()
@@ -955,8 +967,6 @@ class DownloadService:
         self.database.update_download(download)
         self._telemetry_collector.set_status(download.id, "cancelled")
         self._publish_download(EventType.CANCELLED, download.id)
-
-        return {"status": "cancelled"}
 
     def retry_download(self, params: dict) -> dict:
         """Handle RETRY_DOWNLOAD request: start a failed or cancelled download
@@ -1100,8 +1110,23 @@ class DownloadService:
 
         return {"downloads": [self._download_to_dict(d) for d in downloads]}
 
-    def delete_history(self, params: dict) -> dict:
-        """Handle DELETE_HISTORY request."""
+    async def delete_history(self, params: dict) -> dict:
+        """Handle DELETE_HISTORY request: delete these downloads' records and
+        their chunk files (``flush``).
+
+        A download that runs or waits its turn is cancelled first, and the
+        records are deleted only once its task has ended (:meth:`_stop_tasks`).
+        Deleted under a running task, a record was gone when the task next
+        wrote to it: the download failed then, the service counted it active
+        until it did, and no command could reach it (#50). A task that has
+        not ended within :data:`DELETE_STOP_TIMEOUT` seconds leaves every
+        record in place, and the reply is an error (503) naming it.
+
+        Each record deleted has its chunk files removed
+        (:func:`~forgedl.downloader.remove_chunk_files`): a cancelled, failed
+        or paused download keeps them to resume from, and nothing names them
+        once its record has gone.
+        """
         download_ids = params.get("download_ids", [])
         if not download_ids:
             return {"error": {"code": 400, "message": "Missing download_ids"}}
@@ -1109,10 +1134,63 @@ class DownloadService:
         if not self.database:
             return {"error": {"code": 500, "message": "Database not initialized"}}
 
-        existing = [d for d in download_ids if self.database.get_download(d) is not None]
+        running = await self._stop_tasks(download_ids)
+        if running:
+            plural = "s" if len(running) != 1 else ""
+            named = ", ".join(str(download_id) for download_id in running)
+            return {
+                "error": {
+                    "code": 503,
+                    "message": (
+                        f"Download{plural} {named} did not stop within "
+                        f"{DELETE_STOP_TIMEOUT:g} s of being cancelled, so no "
+                        "record was deleted; try again"
+                    ),
+                }
+            }
+
+        records = {
+            download.id: download
+            for download in map(self.database.get_download, download_ids)
+            if download is not None
+        }
         deleted = self.database.delete_downloads(download_ids)
-        self._publish_removed(existing)
+        for download in records.values():
+            remove_chunk_files(download)
+        self._publish_removed(list(records))
         return {"deleted": deleted}
+
+    async def _stop_tasks(self, download_ids: list[int]) -> list[int]:
+        """Cancel each of these downloads that has a task, and wait until each
+        such task has ended, at most :data:`DELETE_STOP_TIMEOUT` seconds;
+        return the ids whose task still runs then, lowest first.
+
+        A download that may be cancelled (pending, downloading or paused) is
+        recorded cancelled (:meth:`_cancel`), so its task keeps it so as it
+        ends; any other's task is cancelled only. A task started meanwhile (a
+        retry of one just cancelled) is cancelled in its turn.
+        """
+        deadline = time.monotonic() + DELETE_STOP_TIMEOUT
+        while True:
+            running = {
+                download_id: task
+                for download_id in download_ids
+                if (task := self.download_tasks.get(download_id)) is not None
+                and not task.done()
+            }
+            remaining = deadline - time.monotonic()
+            if not running or remaining <= 0:
+                return sorted(running)
+            for download_id, task in running.items():
+                download = self.database.get_download(download_id)
+                if (
+                    download is not None
+                    and download.refusal(DownloadCommand.CANCEL) is None
+                ):
+                    self._cancel(download)
+                else:
+                    task.cancel()
+            await asyncio.wait(running.values(), timeout=remaining)
 
     async def shutdown(
         self,

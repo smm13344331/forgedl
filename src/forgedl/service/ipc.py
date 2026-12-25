@@ -13,6 +13,7 @@ A connection sends requests and gets their replies. One that sends
 
 import asyncio
 import contextlib
+import inspect
 import json
 import logging
 import os
@@ -313,7 +314,10 @@ class IPCServer:
         handler,
         connection: _Connection | None = None,
     ) -> dict | None:
-        """Route request to appropriate handler method."""
+        """Route request to appropriate handler method.
+
+        A handler that is a coroutine (a delete waits for the downloads it
+        cancelled to stop) is awaited, while other connections are served."""
         method = frame.payload.get("method")
         params = frame.payload.get("params", {})
         request_id = frame.payload.get("id")
@@ -338,6 +342,8 @@ class IPCServer:
 
         try:
             result = method_func(params)
+            if inspect.isawaitable(result):
+                result = await result
             return {
                 "id": request_id,
                 "result": result,

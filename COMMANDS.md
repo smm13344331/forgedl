@@ -196,9 +196,27 @@ interactive app shows the same error.
 on every download that fits. Without an ID or `--all` they print
 `Error: Either provide a download ID or use --all` and exit 1.
 
-`--yes` (`-y`) only leaves out a notice: without it, the command prints what it is
-about to do and `Use --yes to skip confirmation.`, then does it all the same. It does
-not ask or wait for an answer (#50).
+Without `--yes` (`-y`) an `--all` form asks first (#50). It prints its one-line
+description and a question, and acts only on a yes; the downloads are not listed:
+
+```
+$ forgedl pause --all
+This will pause all actively downloading downloads.
+Pause them? [y/N]: n
+Nothing was done.
+```
+
+- `y` or `yes` acts.
+- `n`, `no` or an empty answer (the default) changes nothing: the command prints
+  `Nothing was done.` and exits 0.
+- An answer cut short (Ctrl-D or Ctrl-C) changes nothing and exits 1.
+- With no terminal to ask in (standard input is a pipe, a file or a script's), it asks
+  nothing and changes nothing. It prints `Error: Nothing was done: there is no
+  terminal to ask in. Use --yes to pause them without asking.` and exits 1.
+- With the service not running it says so before it asks, and exits 1.
+
+`--yes` acts without asking, as a script needs. [`flush`](#forgedl-flush) asks the
+same way.
 
 Each `--all` command prints one line per download it looked at, then a summary:
 
@@ -228,7 +246,7 @@ Pause a download that is pending or downloading. Its chunk files are kept, and
 
 - `-a`, `--all`: pause every download that is downloading, as `pause` pauses one: its
   transfer stops and it is counted under Paused. It leaves a pending one to start.
-- `-y`, `--yes`: leave out the notice of `--all`.
+- `-y`, `--yes`: with `--all`, act without asking (see [the `--all` forms](#the---all-forms)).
 
 ### `forgedl resume`
 
@@ -249,7 +267,7 @@ is not resumed: `Cannot resume: PATH is already the destination of download 4
 - `-a`, `--all`: resume every paused download. One already running is skipped
   (`already active`), and so is one whose destination another download holds, with
   that reason.
-- `-y`, `--yes`: leave out the notice of `--all`.
+- `-y`, `--yes`: with `--all`, act without asking (see [the `--all` forms](#the---all-forms)).
 
 ### `forgedl cancel`
 
@@ -291,7 +309,7 @@ refused: `Cannot retry: PATH is already the destination of download 4 (pending)`
 - `-a`, `--all`: retry every failed or cancelled download. One with no URL fails, and
   one already running, whose destination cannot be resumed, or whose destination
   another download holds (one retried before it among them, say) is skipped.
-- `-y`, `--yes`: leave out the notice of `--all`.
+- `-y`, `--yes`: with `--all`, act without asking (see [the `--all` forms](#the---all-forms)).
 
 ### `forgedl verify`
 
@@ -361,7 +379,7 @@ recorded. The reasons:
   checksum mismatches (an expected or a stored SHA-256), the size mismatches, the
   missing files, the files that cannot be read, the ineligible downloads, the
   skipped ones with no file and the errors.
-- `-y`, `--yes`: leave out the notice of `--all`.
+- `-y`, `--yes`: with `--all`, act without asking (see [the `--all` forms](#the---all-forms)).
 
 ```bash
 forgedl verify 3
@@ -382,16 +400,37 @@ Delete download records from the database. The downloaded files stay on disk.
 - With no option, or `-c` (`--completed`): delete the records that are completed,
   verified, cancelled or failed.
 - `-a`, `--all`: delete every record, those of pending, downloading and paused
-  downloads too; it prints a warning first. A running download goes on running
-  without its record (#50).
-- `-y`, `--yes`: leave out the notice.
+  downloads too; it prints a warning first. It cancels each running or queued
+  download first, and deletes the records once their transfers have stopped, so no
+  download goes on without its record (#50).
+- `-y`, `--yes`: delete without asking.
 
-`--all` with `--completed` is refused, and exits 1. Without `--yes` the command lists
-up to five of the records it is about to delete and says
-`Use --yes to skip confirmation.`, then deletes them all the same: it does not ask or
-wait for an answer (#50). With nothing to delete it prints `No downloads to delete.`
-When the list of records cannot be read it prints the error, as
-`Error: Failed to retrieve download history`, deletes nothing and exits 1.
+Without `--yes` the command lists up to five of the records it is about to delete and
+asks first, as [the `--all` forms](#the---all-forms) do; only a yes deletes:
+
+```
+$ forgedl flush
+About to delete 2 download records.
+  ID 1: completed
+  ID 3: failed
+Delete them? [y/N]: y
+Deleted 2 download records.
+```
+
+A no or an empty answer prints `Nothing was done.` and exits 0. With no terminal to
+ask in it deletes nothing, says `Use --yes to delete them without asking.` and exits
+1 (#50).
+
+Each record deleted takes its chunk files with it, those of a failed, cancelled or
+paused download too. When a download it cancelled has not stopped within 10 seconds,
+it deletes no record, prints `Error: Download N did not stop within 10 s of being
+cancelled, so no record was deleted; try again` and exits 1; the downloads it
+cancelled stay cancelled.
+
+`--all` with `--completed` is refused, and exits 1. With nothing to delete it prints
+`No downloads to delete.` and asks nothing. When the list of records cannot be read
+it prints the error, as `Error: Failed to retrieve download history`, deletes nothing
+and exits 1.
 
 ## The service
 

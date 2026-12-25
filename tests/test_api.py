@@ -349,6 +349,14 @@ class TestRequests:
         assert wire.sent[1] == ("GET_HISTORY", {"statuses": list(api.FLUSHABLE_STATUSES)})
         assert wire.sent[2] == ("DELETE_HISTORY", {"download_ids": [1]})
 
+    def test_a_delete_the_service_refused_is_an_error(self) -> None:
+        """#50: a download the delete cancelled did not stop in time, and no
+        record was deleted; that is not 0 records deleted."""
+        refused = {"error": {"code": 503, "message": "Download 1 did not stop"}}
+        wire = Wire(DELETE_HISTORY=ok(refused))
+        with pytest.raises(api.ServiceRefused, match="Download 1 did not stop"):
+            api.ServiceAPI(wire).delete((1,))
+
     @pytest.mark.parametrize("delete_all", [False, True])
     def test_a_failed_read_of_the_flush_list_is_an_error(self, delete_all) -> None:
         """#35: a list the service could not read was an empty one, so flush
@@ -390,6 +398,7 @@ _CASES = [
     ("flushable", (True,), {"LIST_DOWNLOADS": ok({"downloads": [RECORD]})}),
     ("flushable", (), {}),
     ("delete", ((1, 2),), {"DELETE_HISTORY": ok({"deleted": 2})}),
+    ("delete", ((1,),), {"DELETE_HISTORY": ok({"error": {"code": 503, "message": "no"}})}),
     ("pause", (3,), {"PAUSE_DOWNLOAD": ok({"status": "paused"})}),
     ("resume", (3,), {"RESUME_DOWNLOAD": ok(None)}),
     ("cancel", (3,), {"CANCEL_DOWNLOAD": ok({"status": "cancelled"})}),
