@@ -60,13 +60,14 @@ service when it is not running, and returns once the service has taken the downl
 | Argument or option | What it does |
 |--------------------|--------------|
 | `URL` | The HTTP or HTTPS URL to download. |
-| `-o`, `--output PATH` | The file to save it to. Only with a single URL. |
+| `-o`, `--output PATH` | The file to save it to, or a folder that exists to save it in. Only with a single URL. |
 | `-i`, `--input-file PATH` | A text file of URLs, one per line. Empty lines and lines starting with `#` are skipped. |
 | `-w`, `--watch` | Show each download's progress until every one has finished. |
 
 ```bash
 forgedl download https://example.com/file.zip
 forgedl download https://example.com/file.zip -o ~/Downloads/file.zip
+forgedl download https://example.com/file.zip -o ~/Downloads
 forgedl download -i urls.txt
 forgedl download https://example.com/file.zip --watch
 ```
@@ -85,6 +86,10 @@ forgedl download https://example.com/file.zip --watch
 - A destination that already holds a non-empty file is not overwritten: unless the
   download can resume that file (it has the server's ETag or Last-Modified), it fails
   with `File already exists and cannot be safely resumed: PATH`, which `info` shows.
+- An `--output` that names a folder that exists saves the file in it, under the name
+  it would get without `--output`: `-o ~/Downloads` saves `~/Downloads/file.zip`, and
+  the `Submitted` line, `list` and `info` name that file. A file of that name already
+  in the folder is treated as above (#54).
 
 With `--watch` (`-w`), Ctrl+C stops watching and the downloads go on in the
 background. If the service closes the connection, the watch stops and says so. The
@@ -120,11 +125,11 @@ forgedl info DOWNLOAD_ID
 
 Show one download: its ID, URL, destination, status, bytes downloaded (so far, while
 it runs), total (`Unknown` when the server did not say and the download has not
-completed; a completed download's total is its file's size), its error (`None` when it has none), and when
-it was created and last updated. A verified download also shows when it was verified,
-its SHA-256 and size, and whether it matched an expected checksum. One whose last
-verify failed shows `Status: FAILED` under `Verification:`, the verification error,
-and when a verify last passed, if one did. Another shows
+completed; a completed download's total is its file's size), its error (`None` when
+it has none), and when it was created and last updated. A verified download also
+shows when it was verified, its SHA-256 and size, and whether it matched an expected
+checksum. One whose last verify failed shows `Status: FAILED` under `Verification:`,
+the verification error, and when a verify last passed, if one did. Another shows
 `Verification: Not performed`. The times are the local date and time, as
 `2026-12-24 18:05:29`, and `Unknown` when the service has none.
 

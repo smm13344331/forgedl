@@ -145,8 +145,9 @@ with aiohttp. The service makes one for its lifetime.
 `DownloadManager.download(download, config)`:
 
 1. refuses a URL that is not HTTP or HTTPS, and creates the destination's folder;
-2. refuses a destination that holds a non-empty file, unless the download has a
-   validator (ETag or Last-Modified) to resume it with: `FileExistsError`, `File
+2. refuses a destination that is a folder (`IsADirectoryError`, `Destination is a
+   folder, not a file`), and one that holds a non-empty file, unless the download has
+   a validator (ETag or Last-Modified) to resume it with: `FileExistsError`, `File
    already exists and cannot be safely resumed`;
 3. with `max_concurrent_chunks` above 1, downloads in chunks
    (`download_parallel`); else in one stream. The service sets it from
@@ -339,8 +340,12 @@ answered with a 500 and its error is logged; the service goes on serving.
 
 `ADD_DOWNLOAD` records the download as pending, gives it the next id (one more than
 the highest), and starts it at once as an asyncio task of the service's loop
-(`download_tasks`); it publishes `added` and replies with the id. Every download it is
-given runs at once: no limit applies to how many (section 14).
+(`download_tasks`); it publishes `added` and replies with the id and the destination
+it recorded (`output_path`). Every download it is given runs at once: no limit applies
+to how many (section 14). A destination that names a folder that exists is recorded
+as the URL's file name in that folder, so `-o ~/Downloads` saves in it (#54), and a
+request with no destination as the URL's file name; it was recorded as `.`, the
+service's folder, and failed at once (#53).
 
 - `pause` cancels the download's task and records it as paused; `cancel` does the same
   and records it as cancelled, with the error `Cancelled by user`.
@@ -787,7 +792,9 @@ Chunk files were kept in `~/.local/share/forgedl/chunks` whatever `XDG_DATA_HOME
 A download paused then and resumed now first moves the files its saved chunks name
 there into its current chunk folder, keeping their bytes, and removes that old folder
 (`DownloadManager._adopt_home_chunk_files`); the cleanup after assembly removes only
-the current one.
+the current one. It then removes `~/.local/share/forgedl/chunks`, and the `forgedl`
+folder above it, when each is left empty; one that still holds something (another
+paused download's chunks, a database) is kept, and nothing above it is touched (#54).
 
 ### 10.3 The configuration (`config.py`)
 

@@ -3,6 +3,7 @@
 import asyncio
 import gzip
 import hashlib
+import shutil
 import socket
 from pathlib import Path
 
@@ -1320,7 +1321,10 @@ async def test_chunks_paused_under_home_resume_and_leave_nothing_there(
         assert [r for r in server.ranges if r != "bytes=0-0"] == [
             "bytes=87000-99999"
         ]
-        assert list(legacy_chunks.iterdir()) == []
+        # Neither the emptied chunks folder nor the forgedl folder it was in
+        # is left under the home folder (#54); the share folder is not ours.
+        assert not legacy_chunks.parent.exists()
+        assert (home / ".local" / "share").is_dir()
         assert list((data_home / "forgedl" / "chunks").iterdir()) == []
     finally:
         server.release.set()
@@ -1393,6 +1397,67 @@ def test_home_chunk_file_that_cannot_move_stays_with_its_folder(
 
     assert (old_dir / "chunk_0_100.tmp").read_bytes() == b"x" * 100
     assert chunk.temp_path == old_dir / "chunk_0_100.tmp"
+    assert old_dir.parent.is_dir()
+
+
+def _home_chunk(old_dir: Path) -> Chunk:
+    """A chunk naming a file with bytes in the home chunk folder."""
+    (old_dir / "chunk_0_100.tmp").write_bytes(b"x" * 100)
+    return Chunk(
+        download_id=1, start_byte=0, end_byte=100, id=1,
+        temp_path=old_dir / "chunk_0_100.tmp",
+    )
+
+
+def test_home_chunk_folders_left_empty_are_removed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Once its last download's files move out, the home chunks folder and the
+    forgedl folder it is in are removed; nothing above them is (#54)."""
+
+    download = make_download("http://unused/file", tmp_path / "out.bin")
+    manager, old_dir, new_dir = _home_and_data_chunk_dirs(
+        tmp_path, monkeypatch, download
+    )
+    chunk = _home_chunk(old_dir)
+
+    manager._adopt_home_chunk_files(download, [chunk], str(new_dir))
+
+    assert (new_dir / "chunk_0_100.tmp").read_bytes() == b"x" * 100
+    assert not (tmp_path / "home" / ".local" / "share" / "forgedl").exists()
+    assert (tmp_path / "home" / ".local" / "share").is_dir()
+
+
+def test_home_chunk_folders_holding_anything_are_kept(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Another paused download's chunk folder keeps the home chunks folder, and
+    a database keeps the forgedl folder: only an empty folder is removed."""
+
+    download = make_download("http://unused/file", tmp_path / "out.bin")
+    manager, old_dir, new_dir = _home_and_data_chunk_dirs(
+        tmp_path, monkeypatch, download
+    )
+    other = old_dir.parent / "download_2_other"
+    other.mkdir()
+    (other / "chunk_0_100.tmp").write_bytes(b"y" * 100)
+
+    manager._adopt_home_chunk_files(download, [_home_chunk(old_dir)], str(new_dir))
+
+    assert not old_dir.exists()
+    assert (other / "chunk_0_100.tmp").read_bytes() == b"y" * 100
+
+    shutil.rmtree(other)
+    database = old_dir.parent.parent / "downloads.db"
+    database.write_bytes(b"db")
+    old_dir.mkdir()
+
+    manager._adopt_home_chunk_files(download, [_home_chunk(old_dir)], str(new_dir))
+
+    assert not old_dir.parent.exists()
+    assert database.read_bytes() == b"db"
 
 
 def _closed_port() -> int:
