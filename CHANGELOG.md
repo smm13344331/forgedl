@@ -217,5 +217,10 @@ is made.
   Rich read `[cmd]` as a tag. `help COMMAND`, such as `help verify` or `help q`,
   shows only that command's rows, and an unknown one says so; it showed the whole
   help (#80).
+- `retry` and `retry --all` drop a verify's result: after a verify that failed with
+  `Destination file does not exist`, a retry downloaded the file again, and `list`
+  still showed `completed ✗` and `info` `Verification: FAILED` for a file that is
+  there; after one that passed, a stale `✓` and `VERIFIED`. The retried file shows as
+  not verified until a verify of it (#69).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

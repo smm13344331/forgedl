@@ -833,6 +833,7 @@ class DownloadService:
         # Reset status to allow retry
         download.status = DOWNLOAD_COMMANDS[DownloadCommand.RETRY].target
         download.error = None
+        _clear_verification(download)
         self.database.update_download(download)
         if site is not None:
             self._sites[download.id] = site
@@ -1306,6 +1307,7 @@ class DownloadService:
             try:
                 download.status = DOWNLOAD_COMMANDS[DownloadCommand.RETRY].target
                 download.error = None
+                _clear_verification(download)
                 self.database.update_download(download)
 
                 self._start_task(download, self.config or DownloadConfig())
@@ -1695,6 +1697,18 @@ def _no_file_reason(download: Download) -> str | None:
     if download.status == DownloadStatus.FAILED:
         return f"the download failed and {why}"
     return f"the download was cancelled and {why}"
+
+
+def _clear_verification(download: Download) -> None:
+    """Drop what verifies recorded of ``download``'s file, as a retry
+    downloads it again: a failed verify's error, and the time and SHA-256 of
+    the last passing one, which would have shown the new file as failed or
+    verified before any verify of it, and been the SHA-256 the next verify
+    compares it with (#69). The expected SHA-256 given to verify stays: it is
+    what the file must be."""
+    download.verification_error = None
+    download.verified_at = None
+    download.sha256 = None
 
 
 def _verification_values(download: Download) -> tuple:

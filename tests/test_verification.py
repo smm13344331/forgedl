@@ -1610,3 +1610,98 @@ async def test_cli_verify_of_a_download_of_an_empty_file(
     assert code == 0, again
     assert verified_line in again
     assert "  Skipped (no file): 0" in again
+
+
+# ---------------------------------------------------------------------------
+# 20. A retry downloads the file again, with no verify's result (#69).
+# ---------------------------------------------------------------------------
+RETRIED = bytes(i % 251 for i in range(64 * 1024))
+
+
+def _row(lines: list[str], name: str) -> list[str]:
+    """The cells of ``list``'s row for the file ``name``."""
+    row = next(line for line in lines if name in line)
+    return [cell.strip() for cell in row.split("│") if cell.strip()]
+
+
+async def test_a_retry_drops_a_failed_verify_s_result(downloading, cli_on, tmp_path):
+    """#69: verify a download (passes), delete its file, verify (fails:
+    Destination file does not exist), retry (downloads it again, completed):
+    list showed 'completed ✗' and info 'Verification: FAILED, Destination
+    file does not exist' for a file that is there. The retried download is
+    completed and not verified until a verify of its new file, which passes."""
+    from .browser_server import FileServer
+
+    server = FileServer({"/r.bin": RETRIED}).start()
+    target = tmp_path / "r.bin"
+    try:
+        code, added = cli_on("download", server.url("/r.bin"), "-o", str(target))
+        assert code == 0, added
+        assert (await _finished(downloading, 1)).status == DownloadStatus.COMPLETED
+        code, passed = cli_on("verify", "1")
+        assert code == 0, passed
+        target.unlink()
+        code, failed = cli_on("verify", "1")
+        assert code == 1, failed
+        assert "Destination file does not exist" in failed[0]
+
+        code, retried = cli_on("retry", "1")
+        assert code == 0, retried
+        record = await _finished(downloading, 1)
+    finally:
+        server.stop()
+
+    assert record.status == DownloadStatus.COMPLETED, record.error
+    assert target.read_bytes() == RETRIED
+    assert record.verification_error is None
+    assert record.verified_at is None
+    assert record.sha256 is None
+
+    code, listed = cli_on("list")
+    assert code == 0, listed
+    assert _row(listed, "r.bin")[1:3] == ["completed", "?"]
+    code, info = cli_on("info", "1")
+    assert code == 0, info
+    assert info[-1] == "Verification: Not performed"
+    assert not [line for line in info if "FAILED" in line or "VERIFIED" in line]
+
+    code, again = cli_on("verify", "1")
+    assert code == 0, again
+    assert again[1] == f"  SHA-256: {_sha(RETRIED)}"
+
+
+class _Idle:
+    """Stands in for the downloader: a download runs until it is cancelled."""
+
+    async def download(self, download, config, site=None) -> None:
+        await asyncio.Event().wait()
+
+
+@pytest.mark.parametrize(
+    ("method", "params"),
+    [("retry_download", {"download_id": 1}), ("bulk_retry_downloads", {})],
+    ids=["retry", "retry-all"],
+)
+async def test_retry_and_retry_all_drop_the_verify_s_result(svc, method, params):
+    """#69: retry and retry --all clear a failed verify's error and the
+    time and SHA-256 a passing verify recorded; the expected SHA-256 given to
+    verify stays."""
+    payload = b"v" * 100
+    _make_download(svc, "v.bin", payload, status=DownloadStatus.COMPLETED)
+    assert svc.verify_download({"download_id": 1})["verified"] is True
+    wanted = _sha(b"x" * 100)
+    failed = svc.verify_download({"download_id": 1, "expected_sha256": wanted})
+    assert failed["verified"] is False
+    (svc.database.db_path.parent / "v.bin").unlink()
+    svc.download_manager = _Idle()
+
+    getattr(svc, method)(params)
+    task = svc.download_tasks[1]
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+    record = svc.database.get_download(1)
+    assert record.verification_error is None
+    assert record.verified_at is None
+    assert record.sha256 is None
+    assert record.expected_sha256 == wanted

@@ -353,8 +353,8 @@ folder to save in, so its path's parent is always the service's folder (#84).
 - `pause` cancels the download's task and records it as paused; `cancel` does the same
   and records it as cancelled, with the error `Cancelled by user`.
 - `resume` and `retry` start a new task for the download; `retry` first sets it back to
-  pending, and refuses (409) a destination that holds a non-empty file it cannot
-  resume.
+  pending, with no verification result (section 6.4), and refuses (409) a destination
+  that holds a non-empty file it cannot resume.
 - A task that ends records the download as completed (with the bytes and total the
   downloader wrote, section 5.1) or failed (with its error), from the downloader's
   report, then publishes `completed` or `error`.
@@ -397,7 +397,10 @@ Either is published (`verified` or `error`). A failure writes no size or SHA-256
 the file into the record: `actual_size` and `sha256` stay the last pass's, the
 reference of the next verify, and `downloaded_bytes` never exceeds `total_bytes`
 (#35). A verify that passes is written unless it changes no verification value. The
-CLI exits 1 on any failed verification.
+CLI exits 1 on any failed verification. A retry, which downloads the file again,
+clears `verification_error`, `verified_at` and `sha256` (`_clear_verification`), so
+the new file shows as not verified and is not compared with the old one's SHA-256; it
+keeps `expected_sha256` (#69).
 
 `BULK_VERIFY_DOWNLOADS` checks every completed, verified, failed and cancelled
 download's file the same way and reports one result for each, its flag and `error`

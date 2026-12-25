@@ -236,7 +236,10 @@ forgedl retry [OPTIONS] [DOWNLOAD_ID]
 ```
 
 Start a failed or cancelled download again. It goes back to pending and is started at
-once.
+once. It downloads the file again, so it drops what a verify recorded of the file it
+had: a failed verify's error, and the time and SHA-256 of a passing one. `list` and
+`info` show the new file as not verified until a verify of it. An expected SHA-256
+given to `verify -e` stays, and the next verify compares with it.
 
 A destination that holds a non-empty file the download cannot resume (it has no ETag
 or Last-Modified from the server) is not overwritten: the retry is refused with
