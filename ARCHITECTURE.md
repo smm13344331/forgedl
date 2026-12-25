@@ -556,7 +556,9 @@ the service share (`get_database_path`, `get_next_download_id`, `filename_from_u
 `read_url_file`) are in `utils.py`, so the service imports nothing from `cli.py` and
 loads no Typer. The CLI and the app put a file name, a URL or an error text into Rich
 markup through `markup.escape`, so a `[hd]` in it is kept and a backslash at its end
-prints once (#17, #44, #58).
+prints once (#17, #44, #58). The hint after `download` prints with Rich's highlighter
+off: it reads the text from the first `<` to the last `>` as one tag, and bolded
+parts of each `<ID>` (#59).
 
 `download` without `--output` sends the URL's file name (`default_output_path`), a
 relative path; the service resolves it against its own working folder (section 6.3).

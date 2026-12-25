@@ -549,13 +549,17 @@ def download(
             f"Failed: [red]{failed}[/]"
         )
         console.print()
+        # No highlighter: Rich's default one reads the text from the first '<'
+        # to the last '>' as one XML tag and bolds parts of each '<ID>'.
         console.print(
             "Use [cyan]forgedl list[/] to view download status, or "
-            "[cyan]forgedl info <ID>[/] for details."
+            "[cyan]forgedl info <ID>[/] for details.",
+            highlight=False,
         )
         console.print(
             "Use [cyan]forgedl pause <ID>[/], [cyan]forgedl resume <ID>[/], "
-            "or [cyan]forgedl cancel <ID>[/] to manage downloads."
+            "or [cyan]forgedl cancel <ID>[/] to manage downloads.",
+            highlight=False,
         )
 
     if failed > 0:
