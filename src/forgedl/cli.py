@@ -239,16 +239,22 @@ class RichProgressHandler:
 class ServiceSpeedColumn(TransferSpeedColumn):
     """A watched download's speed as the service measures it.
 
-    The stream carries each running download's speed (``speed_bytes_per_sec``,
-    the one the app shows), held in the task's ``speed`` field. Rich's own
-    estimate needs two updates of the bar before it has one, so it showed
-    ``?`` at a download's first bytes; it stands in only when the service
-    sends no speed, as for a download that has ended.
+    The stream carries each download's speed (``speed_bytes_per_sec``, the one
+    the app shows), held in the task's ``speed`` field. Rich's own estimate
+    needs two updates of the bar before it has one, so it showed ``?`` at a
+    download's first bytes, and it holds its last value while no byte
+    arrives; it stands in only for a completed download (``speed`` is
+    ``None``), as its average. A download with bytes and a speed of nothing
+    has stalled or stopped, and shows it; one with no bytes yet shows ``?``.
     """
 
     def render(self, task) -> Text:
-        speed = task.fields.get("speed") or task.finished_speed or task.speed
-        if not speed:
+        speed = task.fields.get("speed")
+        if speed is None:
+            speed = task.finished_speed or task.speed
+        elif not speed and not task.completed:
+            speed = None
+        if speed is None:
             return Text("?", style="progress.data.speed")
         return Text(
             f"{filesize.decimal(int(speed))}/s", style="progress.data.speed"
@@ -399,13 +405,18 @@ class WatchProgressHandler:
                 continue
 
             filename = Path(download.output_path).name or f"ID {download_id}"
+            # A completed download's speed is Rich's average of its bytes
+            # (ServiceSpeedColumn); any other's is the one the service measures.
+            speed = (
+                None if download.status in self._DONE else download.speed_bytes_per_sec
+            )
             task_id = self.download_tasks.get(download_id)
             if task_id is None:
                 task_id = self.progress.add_task(
                     f"ID {download_id}: {_escape(filename)}",
                     total=download.total_bytes,
                     completed=download.downloaded_bytes,
-                    speed=download.speed_bytes_per_sec,
+                    speed=speed,
                 )
                 self.download_tasks[download_id] = task_id
                 self.download_info[download_id] = {
@@ -418,7 +429,7 @@ class WatchProgressHandler:
                     task_id,
                     completed=download.downloaded_bytes,
                     total=download.total_bytes,
-                    speed=download.speed_bytes_per_sec,
+                    speed=speed,
                 )
                 info = self.download_info[download_id]
                 info["downloaded_bytes"] = download.downloaded_bytes

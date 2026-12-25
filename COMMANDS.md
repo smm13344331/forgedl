@@ -116,7 +116,9 @@ download's bar follows its progress, sent up to 10 times a second (the
 `progress_interval_ms` setting, 100 to 200 ms, in `config.toml`), and it ends when the
 download completes, fails, is cancelled or is removed. A download in chunks moves the
 bar as its chunks write, not only when one ends, and its speed is the one the service
-measures over the last second, shown from the first bytes (#42). A download in one
+measures over the last second, shown from the first bytes (#42). A download whose
+bytes stop, as when its server holds the connection and sends nothing, shows
+`0 bytes/s` about a second after its last bytes (#90). A download in one
 stream (a server without byte ranges, a compressed or a chunked answer) moves the bar
 as it arrives too, with no total until it completes when the server gave no size; a
 completed download's bar ends on its file's size. A download that fails, or whose

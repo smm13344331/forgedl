@@ -1270,6 +1270,56 @@ class TestWatchProgressHandler:
         assert task.completed == 40
         assert speed_column.render(task).plain == "5.0 kB/s"
 
+    def test_watch_handler_shows_a_stalled_download_with_no_speed(self) -> None:
+        """#90: once a download has sent nothing for a second the service
+        sends its bytes with no speed, and the bar shows ``0 bytes/s``. Rich's
+        own estimate, from the bar's earlier updates, holds the last speed
+        for as long as no byte arrives, so it does not stand in there. A
+        completed download shows Rich's average."""
+        from dataclasses import replace
+        from pathlib import Path
+
+        from forgedl.cli import ServiceSpeedColumn, WatchProgressHandler
+        from forgedl.service.events import (
+            DownloadChanged,
+            EventType,
+            Progress,
+            StreamState,
+        )
+
+        handler = WatchProgressHandler(Console(quiet=True), Path("/tmp/test.socket"))
+        messages = self._stream(
+            (EventType.PROGRESS, Progress(1, 20, 100, 20.0, 4000.0, "downloading")),
+            (EventType.PROGRESS, Progress(1, 40, 100, 40.0, 5000.0, "downloading")),
+            (EventType.PROGRESS, Progress(1, 40, 100, 40.0, 0.0, "downloading")),
+        )
+        [speed_column] = [
+            c for c in handler.progress.columns if isinstance(c, ServiceSpeedColumn)
+        ]
+        for message in messages[:3]:
+            handler.handle_message(message, {1})
+        task = handler.progress.tasks[0]
+        assert speed_column.render(task).plain == "5.0 kB/s"
+
+        handler.handle_message(messages[3], {1})  # stalled
+        assert task.completed == 40
+        assert task.speed  # Rich's estimate: the last speed, held
+        assert speed_column.render(task).plain == "0 bytes/s"
+
+        done = StreamState()
+        for message in messages:
+            done.receive(message)
+        record = replace(done.downloads[1], status="completed", downloaded_bytes=100)
+        handler.handle_message(
+            {
+                "v": 1, "seq": 5, "type": EventType.COMPLETED.value,
+                "data": DownloadChanged(record).to_wire(),
+            },
+            {1},
+        )
+        assert handler.completed_downloads == {1}
+        assert speed_column.render(task).plain not in ("?", "0 bytes/s")
+
     def test_watch_handler_error_tracking(self) -> None:
         """``error`` ends the bar as failed, with the error's text."""
         from pathlib import Path

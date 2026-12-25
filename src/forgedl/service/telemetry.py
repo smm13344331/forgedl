@@ -28,6 +28,9 @@ from pathlib import Path
 # of its reports, divided by the time they took. A download in chunks reports
 # after each block any of its chunks writes, often several within a
 # millisecond, so the rate between two reports says nothing of its speed.
+# A download that has reported nothing for SPEED_WINDOW has no speed: its
+# bytes have stopped, as from a server that holds the connection and sends
+# nothing, and a stall sends no report that would measure it again.
 SPEED_WINDOW = 1.0
 # The shortest time a speed is measured over: the bytes of a download's first
 # reports, a few milliseconds apart, count as gained over this long, so its
@@ -200,9 +203,20 @@ class TelemetryCollector:
             self._sync_download_chunks(download_id)
 
     def get(self, download_id: int) -> DownloadTelemetry | None:
-        """The download's telemetry, or ``None`` when it has none."""
+        """The download's telemetry, or ``None`` when it has none.
+
+        One that has reported nothing for :data:`SPEED_WINDOW` has no speed:
+        the one measured at its last report is dropped, rather than held for
+        as long as its bytes stay stopped."""
         with self._lock:
-            return self._downloads.get(download_id)
+            download = self._downloads.get(download_id)
+            if (
+                download is not None
+                and download.speed_bytes_per_sec
+                and time.monotonic() - download.timestamp >= SPEED_WINDOW
+            ):
+                download.speed_bytes_per_sec = 0.0
+            return download
 
     def chunk(self, download_id: int, chunk_id: int) -> ChunkTelemetry | None:
         """One chunk's telemetry, or ``None`` when it has none."""

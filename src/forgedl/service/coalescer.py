@@ -11,6 +11,11 @@ download that changed, carrying the chunks that changed in it.
 - Each download sends at most one update an interval, however many of its
   chunks change.
 - Nothing changes, nothing is sent: no timer runs while no change waits.
+- A download whose last update had a speed gets one more once it has been
+  quiet for a speed window (the telemetry's ``SPEED_WINDOW``): its bytes have
+  stopped, and that update carries a speed of nothing. A stall sends no
+  report, so without it a client kept the last speed for as long as the stall
+  lasted.
 
 The coalescer keeps no numbers of its own. When it sends, it asks the service
 to build each update (:meth:`DownloadService._progress_update`) from the live
@@ -26,6 +31,7 @@ from typing import Protocol
 
 from ..models import PROGRESS_INTERVAL_MS_DEFAULT
 from .events import Progress
+from .telemetry import SPEED_WINDOW
 
 # Builds a download's update from the ids of its chunks that changed and the
 # time it is sampled, or None when the download has nothing to show.
@@ -49,6 +55,9 @@ class ProgressCoalescer:
     :param build: Builds one download's update when it is sent.
     :param publish: Sends one update to the subscribers.
     :param interval: Seconds between two updates of a download.
+    :param quiet: Seconds after an update with a speed that a download which
+        changed no more gets its next one, so a stalled download's speed falls
+        to nothing.
     :param clock: The time in seconds; the event loop's clock by default.
     :param schedule: Runs a callback after a delay; the event loop's
         ``call_later`` by default. A test gives a clock and a schedule of its
@@ -61,12 +70,14 @@ class ProgressCoalescer:
         publish: Callable[[Progress], None],
         interval: float = PROGRESS_INTERVAL_MS_DEFAULT / 1000,
         *,
+        quiet: float = SPEED_WINDOW,
         clock: Callable[[], float] | None = None,
         schedule: Schedule | None = None,
     ) -> None:
         self._build = build
         self._publish = publish
         self.interval = interval
+        self.quiet = quiet
         self._clock = clock
         self._schedule = schedule
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -75,6 +86,9 @@ class ProgressCoalescer:
         self._pending: dict[int, set[int]] = {}
         self._timer: Handle | None = None
         self._last_sent: float | None = None
+        # The downloads whose last update had a speed, each with the timer of
+        # the update it gets once it has been quiet.
+        self._quiet_timers: dict[int, Handle] = {}
 
     @property
     def pending(self) -> int:
@@ -101,16 +115,19 @@ class ProgressCoalescer:
                 self._loop.call_soon_threadsafe(self.discard, download_id)
             return
         self._pending.pop(download_id, None)
+        self._end_quiet(download_id)
         if not self._pending and self._timer is not None:
             self._timer.cancel()
             self._timer = None
 
     def close(self) -> None:
-        """Stop the timer and drop every waiting change."""
+        """Stop the timers and drop every waiting change."""
         self._pending.clear()
         if self._timer is not None:
             self._timer.cancel()
             self._timer = None
+        for download_id in list(self._quiet_timers):
+            self._end_quiet(download_id)
 
     # -- the timer -------------------------------------------------------------
     def _next_due(self, now: float) -> float:
@@ -143,6 +160,23 @@ class ProgressCoalescer:
             update = self._build(download_id, frozenset(chunk_ids), now)
             if update is not None:
                 self._publish(update)
+            # Each update with a speed puts off the quiet one.
+            self._end_quiet(download_id)
+            if update is not None and update.speed_bytes_per_sec > 0:
+                self._quiet_timers[download_id] = self._call_later(
+                    self.quiet, lambda d=download_id: self._quieted(d)
+                )
+
+    def _quieted(self, download_id: int) -> None:
+        """A download sent no change for ``quiet`` seconds after an update with
+        a speed: its next update shows the speed it has now."""
+        self._quiet_timers.pop(download_id, None)
+        self.mark(download_id)
+
+    def _end_quiet(self, download_id: int) -> None:
+        timer = self._quiet_timers.pop(download_id, None)
+        if timer is not None:
+            timer.cancel()
 
     # -- the clock and the loop --------------------------------------------------
     def _on_loop(self) -> bool:

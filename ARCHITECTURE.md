@@ -592,7 +592,8 @@ is not a gap.
     millisecond, so the rate between two reports means nothing. Its first report has
     no speed; its first bytes after a chunk's start do. Bytes that fall (a chunk that
     starts its file over) start the measurement again, and a download that stops
-    has none.
+    has none; nor has one that has reported nothing for `SPEED_WINDOW`, as when its
+    server holds the connection and sends nothing (#90).
 - **`coalescer.py`** - `ProgressCoalescer`: a running download reports every 64 KiB a
   chunk writes, far more often than a client can use. The progress callbacks mark
   which downloads and which of their chunks changed; once an interval the coalescer
@@ -605,6 +606,9 @@ is not a gap.
     it go out together at its end, so a change reaches a client within one interval.
     Each download sends at most one update an interval.
   - Nothing changes, nothing is sent: no timer runs while no change waits.
+  - A download whose last update had a speed gets one more once it has been quiet
+    for `SPEED_WINDOW` (`quiet`), with no speed: a stall sends no report, so a client
+    kept the last speed for as long as the stall lasted (#90).
   - An event that carries a download's whole record (`completed`, `paused`, `removed`
     ...) drops its waiting changes, which the record holds, so no update follows it
     with older numbers.
@@ -704,8 +708,10 @@ destination, so with a folder of that name there the file was saved inside it (#
 subscribes, and draws a Rich progress bar for each download the command added, from
 the snapshot and then each `added`, `progress` and record event. Its speed column
 (`cli.ServiceSpeedColumn`) shows the speed the stream carries, the service's; Rich's
-own estimate, which needs two updates of the bar, stands in only when the stream sends
-none, as for a download that has ended (#42). A download's bar ends
+own estimate, which needs two updates of the bar and holds its last value while no
+byte arrives, stands in only for a completed download, as its average (#42). A
+download with bytes and no speed shows `0 bytes/s`, as a stalled one does a second
+after its last bytes (#90). A download's bar ends
 when it completes, fails, is cancelled or is removed: a failed or removed one as
 `FAILED` and the reason, in red, and a cancelled one as `CANCELLED`, in the grey of a
 cancelled download, since a cancel is no failure. The watch ends when every one has,

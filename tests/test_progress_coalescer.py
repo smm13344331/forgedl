@@ -24,6 +24,7 @@ import pytest
 from forgedl.database import DownloadDatabase
 from forgedl.models import Download, DownloadConfig, DownloadStatus
 from forgedl.progress import ChunkProgress, DownloadProgress
+from forgedl.service import telemetry as telemetry_module
 from forgedl.service.coalescer import ProgressCoalescer
 from forgedl.service.download_handler import DownloadService
 from forgedl.service.events import ChunkState, EventType, Progress
@@ -197,6 +198,75 @@ class TestCoalescer:
         fake.advance(0.05)
         assert [u.sampled_at for u in sent] == [0.0, pytest.approx(0.2)]
 
+    def test_a_download_quiet_after_a_speed_gets_one_more_update(self) -> None:
+        """#90: a stall sends no change. A download whose last update had a
+        speed gets one more once it has been quiet for ``quiet`` seconds, with
+        the speed it has then; each change puts it off, and an update with no
+        speed asks for none."""
+        fake, sent = FakeTime(), []
+        speeds = {1: 5000.0}
+
+        def build(download_id, chunk_ids, sampled_at):
+            return Progress(
+                download_id, 40, 100, 40.0, speeds[download_id], "downloading",
+                (), sampled_at,
+            )
+
+        coalescer = _coalescer(fake, sent, build=build)
+        assert coalescer.quiet == 1.0  # the telemetry's speed window
+        coalescer.mark(1)
+        fake.advance(0.5)
+        coalescer.mark(1)  # it changed: the quiet update waits from here
+        fake.advance(0.99)
+        assert len(sent) == 2
+        speeds[1] = 0.0  # the telemetry's speed once its window passed
+        fake.advance(0.01)
+        assert [(u.sampled_at, u.speed_bytes_per_sec) for u in sent] == [
+            (0.0, 5000.0),
+            (0.5, 5000.0),
+            (pytest.approx(1.5), 0.0),
+        ]
+        assert fake.waiting == []
+        fake.advance(10.0)
+        assert len(sent) == 3
+
+    def test_a_quiet_update_that_still_has_a_speed_waits_again(self) -> None:
+        """A quiet update that still carries a speed (its timer fired a hair
+        early) asks for one more, a ``quiet`` later."""
+        fake, sent = FakeTime(), []
+        speeds = iter([5000.0, 5000.0, 0.0])
+
+        def build(download_id, chunk_ids, sampled_at):
+            speed = next(speeds)
+            return Progress(download_id, 40, 100, 40.0, speed, "downloading", (), sampled_at)
+
+        coalescer = _coalescer(fake, sent, build=build)
+        coalescer.mark(1)
+        fake.advance(5.0)
+        assert [(u.sampled_at, u.speed_bytes_per_sec) for u in sent] == [
+            (0.0, 5000.0), (1.0, 5000.0), (2.0, 0.0),
+        ]
+        assert fake.waiting == []
+
+    def test_a_record_sent_drops_the_quiet_update(self) -> None:
+        """A download that ended (its record sent) or was dropped gets no quiet
+        update; nor does any once the coalescer closes."""
+        fake, sent = FakeTime(), []
+
+        def build(download_id, chunk_ids, sampled_at):
+            return Progress(download_id, 40, 100, 40.0, 5000.0, "downloading", (), sampled_at)
+
+        coalescer = _coalescer(fake, sent, build=build)
+        coalescer.mark(1)
+        coalescer.mark(2)
+        fake.advance()
+        coalescer.discard(1)
+        assert len(fake.waiting) == 1  # download 2's
+        coalescer.close()
+        assert fake.waiting == []
+        fake.advance(5.0)
+        assert len(sent) == 2
+
     async def test_on_the_service_loop_and_from_another_thread(self) -> None:
         """With no clock of its own it keeps the loop's time, and a change
         marked from another thread is handed to the loop."""
@@ -229,13 +299,15 @@ CHUNKS = 4
 
 
 @pytest.fixture
-def service(tmp_path: Path):
-    """A DownloadService on a fake clock, its updates caught as they are sent."""
+def service(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A DownloadService on a fake clock (its telemetry's too), its updates
+    caught as they are sent."""
     svc = DownloadService(ServiceLifecycle(str(tmp_path / "rt")))
     svc.database = DownloadDatabase(tmp_path / "downloads.db")
     svc.database.connect()
     svc.config = DownloadConfig()
     fake = FakeTime()
+    monkeypatch.setattr(telemetry_module.time, "monotonic", fake.clock)
     sent: list[Progress] = []
     svc.progress_updates = ProgressCoalescer(
         svc._progress_update, sent.append, clock=fake.clock, schedule=fake.schedule
@@ -312,6 +384,41 @@ class TestService:
         fake.advance(1.0)
         assert len(sent) == 1
         assert EventType.COMPLETED in published
+
+    def test_a_stalled_download_sends_no_speed_a_second_after_its_last_bytes(
+        self, service, tmp_path
+    ) -> None:
+        """#90: a download whose server stops sending and holds the connection
+        reports nothing more. A second after its last report its update says
+        so (its bytes, no speed), where the stream had sent its last speed and
+        nothing after it; its next bytes have a speed again."""
+        svc, fake, sent, _ = service
+        _add(svc, 1, tmp_path)
+        total = CHUNK_SIZE * CHUNKS
+
+        def report(done: int) -> None:
+            svc._on_progress(
+                DownloadProgress(1, "u", "1.bin", done, total, "downloading", 0.0, 0.0)
+            )
+
+        for at, done in ((0.0, 0), (0.25, 250_000), (0.5, 500_000)):
+            fake.advance(at - fake.now)
+            report(done)
+        fake.advance(0.99)
+        assert [(u.downloaded_bytes, u.speed_bytes_per_sec) for u in sent] == [
+            (0, 0.0), (250_000, 1_000_000.0), (500_000, 1_000_000.0),
+        ]
+        fake.advance(0.01)
+        assert (sent[-1].downloaded_bytes, sent[-1].speed_bytes_per_sec) == (
+            500_000, 0.0
+        )
+        assert sent[-1].sampled_at == pytest.approx(1.5)
+        assert fake.waiting == []
+        fake.advance(10.0)
+        assert len(sent) == 4
+        report(600_000)
+        fake.advance()
+        assert sent[-1].speed_bytes_per_sec > 0
 
     def test_the_interval_follows_the_config(self, service) -> None:
         """#5: one setting, ``progress_interval_ms``: 100 to 200 accepted and

@@ -40,7 +40,8 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
 - A download in chunks shows its bytes, percentage and speed moving as its chunks
   write, in `--watch`, the app, `list` and `info`, not only when a chunk ends; its
   bytes are the sum of the bytes its chunks have written, and its speed is measured
-  over the last second (#42). Paused or failed, `list` and `info` show the bytes its
+  over the last second (#42). A download whose bytes stop, in chunks or in one
+  stream, has no speed a second after its last bytes (#90). Paused or failed, `list` and `info` show the bytes its
   chunk files hold, as the app does (#69).
 - Pause and resume: a resumed download keeps its completed chunks, and an unfinished
   chunk goes on after the bytes it kept, when the server's file is unchanged (ETag or

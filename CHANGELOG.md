@@ -352,5 +352,12 @@ is made.
   the speed read up to 30 times the real one for about a second, and a resume with a
   lower `max_concurrent_chunks_per_file` showed `list` and `info` short by the bytes
   of the chunks that waited (#89).
+- `download --watch` shows a stalled download at `0 bytes/s` about a second after
+  its last bytes: it kept the last speed it had for as long as no byte arrived, as
+  `255.7 kB/s` for a download whose server stopped after 1 MB and held the
+  connection, in one stream or in chunks, since a stall sends no progress report.
+  The service now sends a download that had a speed one more update once it has
+  reported nothing for a second, with no speed, so the app stops showing its speed
+  too (#90).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD
