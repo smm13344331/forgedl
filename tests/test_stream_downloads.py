@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import gzip
 import io
+import os
 import random
 import time
 from pathlib import Path
@@ -352,6 +353,51 @@ async def test_retry_of_a_cancelled_stream_with_no_validator_starts_it_over(
     record = await _until_record(
         service, dl_id, lambda r: r["status"] not in ("pending", "downloading")
     )
+    _assert_holds_the_file(record, path)
+    assert server.transfers["plain"] == 2
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes in any folder")
+@pytest.mark.parametrize(
+    "method", ["RETRY_DOWNLOAD", "BULK_RETRY_DOWNLOADS"], ids=["retry", "retry-all"]
+)
+async def test_retry_of_a_cancelled_stream_in_a_folder_it_cannot_write(
+    service, server, tmp_path, method
+):
+    """#69: as above, with the file in a folder made read-only after the
+    cancel. A retry that removed the partial file first raised
+    PermissionError, said 'Download may not be in a retryable state' and
+    retried nothing. The retry leaves the file to the downloader, which
+    writes the file again in place, so the folder need not be writable."""
+    folder = tmp_path / "ro"
+    folder.mkdir()
+    path = folder / "f.bin"
+    dl_id = await _add_download(service, server.url("plain"), folder, "f.bin")
+    for _ in range(400):
+        if path.exists() and path.stat().st_size > 0:
+            break
+        await asyncio.sleep(0.01)
+    cancelled = await _request(service, "c", "CANCEL_DOWNLOAD", {"download_id": dl_id})
+    assert cancelled["result"] == {"status": "cancelled"}, cancelled
+    for _ in range(400):
+        health = await _request(service, "h", "HEALTH", {})
+        if health["result"]["active_downloads"] == 0:
+            break
+        await asyncio.sleep(0.05)
+    assert 0 < path.stat().st_size < len(PAYLOAD)
+    folder.chmod(0o555)
+    try:
+        retried = await _request(service, "r", method, {"download_id": dl_id})
+
+        assert retried["error"] is None and retried["result"], retried
+        if method == "BULK_RETRY_DOWNLOADS":
+            assert retried["result"]["summary"]["submitted"] == 1, retried
+        record = await _until_record(
+            service, dl_id, lambda r: r["status"] not in ("pending", "downloading")
+        )
+    finally:
+        folder.chmod(0o755)
+    assert record["error"] is None, record
     _assert_holds_the_file(record, path)
     assert server.transfers["plain"] == 2
 
