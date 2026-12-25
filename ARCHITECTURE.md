@@ -450,8 +450,15 @@ is resolved against the service's own working folder, the folder it was started 
 `VERIFY_DOWNLOAD` refuses a download that is pending, downloading, paused or verifying
 (400), and an expected SHA-256 that is not 64 hexadecimal characters. A paused one's
 bytes are in its chunk files, not at its destination: it was failed as `Destination
-file does not exist`, and resume then refused it (#69). Otherwise it checks the
-destination file at once, on the service's loop:
+file does not exist`, and resume then refused it (#69). It checks a failed download's
+file, which may be whole, but refuses one whose `error` starts with the downloader's
+`DESTINATION_TAKEN` (`File already exists and cannot be safely resumed`), with 409 and
+that error, and records nothing (`_wrote_no_file`, #76). The downloader fails so
+before its first request when a file it may not write over is at the destination: a
+file the download did not write, as another download's or one put there by hand. Taken
+as the download's own, that file made it verified with the file's size and SHA-256
+(its `total_bytes` unknown, no size check caught it), and retry then refused it as
+verified. Otherwise it checks the destination file at once, on the service's loop:
 
 1. the file exists and is a regular file (anything else, as a folder refused as the
    destination, fails as `Destination is not a file: PATH`, before any read, with no
@@ -493,7 +500,8 @@ pass clears an earlier `verification_error`, and a failure goes through the same
 `_record_verify_failure` as verify's, with verify's reason (#65). A failed or
 cancelled download with no file of its own at its destination (nothing there, as for a 404 or one cancelled before it wrote a
 file; a folder; an empty file, as a server that closes before the first byte leaves,
-when the download's size is not 0) has nothing to check: it is reported `status: skipped` with a `reason`, counted in
+when the download's size is not 0; whatever is there, when it failed as
+`DESTINATION_TAKEN`, #76) has nothing to check: it is reported `status: skipped` with a `reason`, counted in
 `skipped` and left as it was. One a verify failed is checked, not skipped, when it had
 a file of its own: a verify passed it (`verified_at`), or its transfer completed (no
 `error`, which a failed transfer always sets) (#65).

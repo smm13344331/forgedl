@@ -26,7 +26,12 @@ from typing import TypeVar
 
 from ..config import ConfigManager
 from ..database import DownloadDatabase
-from ..downloader import DownloadManager, remove_chunk_files, unexpected_failure
+from ..downloader import (
+    DESTINATION_TAKEN,
+    DownloadManager,
+    remove_chunk_files,
+    unexpected_failure,
+)
 from ..models import (
     DOWNLOAD_COMMANDS,
     Download,
@@ -1265,7 +1270,10 @@ class DownloadService:
         3. Determine whether the file is eligible for verification.
         4. Verify the actual existing file, even when the original download is
            in a FAILED state (a failed download never clears the destination
-           file that the user still holds on disk).
+           file that the user still holds on disk). One that failed before
+           writing a file, as a file it did not write was at its destination,
+           has none to verify: it is refused (409) and nothing is recorded
+           (#76).
         5. Record the verification result and relevant metadata.
         6. Preserve the original download failure reason separately from any
            verification failure via ``verification_error``.
@@ -1329,6 +1337,20 @@ class DownloadService:
                     "code": 400,
                     "message": f"Cannot verify download in {download.status.value} state; "
                     "verify the on-disk file once the download is finished or failed",
+                }
+            }
+
+        # The file at its destination is another's (another download's, one
+        # put there by hand): taken as its own, it made the download verified
+        # with that file's size and SHA-256, and retry then refused it (#76).
+        if _wrote_no_file(download):
+            return {
+                "error": {
+                    "code": 409,
+                    "message": (
+                        f"Cannot verify download {download_id}: it failed before "
+                        f"writing a file of its own ({download.error})"
+                    ),
                 }
             }
 
@@ -1724,8 +1746,9 @@ class DownloadService:
         Verify the file of every completed, verified, failed or cancelled
         download. A failed or cancelled one with no file of its own at its
         destination (a 404, one cancelled before it wrote a file, a folder, an
-        empty file) has nothing to check: it is skipped, not failed, and left
-        as it was. Every file checked is recorded as verify records it
+        empty file, one that failed as a file it did not write was there) has
+        nothing to check: it is skipped, not failed, and left as it was. Every
+        file checked is recorded as verify records it
         (:meth:`_verify_single_download`).
         """
         if not self.database:
@@ -1983,9 +2006,15 @@ def _no_file_reason(download: Download) -> str | None:
     completed (a failed transfer says why in ``error``): it had a file of its
     own, so a file still gone is still missing, not skipped once a verify has
     failed it (#65).
+
+    One that failed before writing a file, as a file it did not write was at
+    its destination, has none of its own whatever is there now: it is skipped
+    (#76).
     """
     if download.status not in (DownloadStatus.FAILED, DownloadStatus.CANCELLED):
         return None
+    if _wrote_no_file(download):
+        return "the download failed before writing a file of its own"
     if download.verification_error is not None and (
         download.verified_at is not None or download.error is None
     ):
@@ -2006,6 +2035,16 @@ def _no_file_reason(download: Download) -> str | None:
     if download.status == DownloadStatus.FAILED:
         return f"the download failed and {why}"
     return f"the download was cancelled and {why}"
+
+
+def _wrote_no_file(download: Download) -> bool:
+    """Whether ``download`` failed before writing a file, a file it did not
+    write being at its destination (another download's, one put there by hand
+    or left after its record was flushed): that file is not its own, so verify
+    and verify --all never take it as its own (#76)."""
+    return download.status == DownloadStatus.FAILED and (
+        download.error or ""
+    ).startswith(DESTINATION_TAKEN)
 
 
 def _unresumable_file(download: Download) -> tuple[Path | None, bool]:

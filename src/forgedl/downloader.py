@@ -45,6 +45,12 @@ def http_session(
 # and serves byte ranges of the compressed stream instead of the file.
 IDENTITY_ENCODING = {"Accept-Encoding": "identity"}
 
+# How a download's error starts when it failed before its first request, a file
+# it may not write over being at its destination: one it did not write, as
+# another download's or one put there by hand. Verify never takes that file as
+# the download's own (#76).
+DESTINATION_TAKEN = "File already exists and cannot be safely resumed"
+
 
 def is_identity_response(response) -> bool:
     """Return whether a response's body is the file itself, not an encoding."""
@@ -196,10 +202,7 @@ class DownloadManager:
                 and not download.last_modified
                 and not owns_partial_file
             ):
-                raise FileExistsError(
-                    "File already exists and cannot be safely resumed: "
-                    f"{output_path}"
-                )
+                raise FileExistsError(f"{DESTINATION_TAKEN}: {output_path}")
 
     @property
     def max_concurrent_chunks(self) -> int:

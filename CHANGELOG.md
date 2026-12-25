@@ -319,6 +319,16 @@ is made.
   `Verification: Not performed`. Each is now `failed ✗`, and `info` says
   `Status: FAILED` with the reason. A later `verify --all` checks such a download
   again, so a file still gone is still a missing file, not skipped (#65, #70).
+- A download that failed with `File already exists and cannot be safely resumed`, a
+  file it did not write being at its destination (the same URL downloaded twice, two
+  URLs that end in one file name, a file put there by hand), is never verified with
+  that file. `verify N` took it as the download's own: it said `verified
+  successfully` with the other file's SHA-256 and size, `verify --all` listed it
+  `Verified`, `list` showed `verified ✓`, and `retry` then refused it as verified.
+  `verify N` now refuses it with `Cannot verify download N: it failed before writing
+  a file of its own (...)` and exits 1, `verify --all` skips it as a download with no
+  file, and neither records anything: it stays failed, and `retry` downloads its file
+  once the other file is moved or deleted (#76).
 - `forgedl download` saves a relative `-o` path and the default file name in the
   folder it runs in, as does the interactive app's `download`, and sends the service
   the absolute path, which the `Submitted` line, `list` and `info` show. They were
