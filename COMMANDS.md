@@ -96,7 +96,10 @@ background. If the service closes the connection, the watch stops and says so. T
 watch reads the service's event stream, the same one the interactive app reads: a
 download's bar follows its progress, sent up to 10 times a second (the
 `progress_interval_ms` setting, 100 to 200 ms, in `config.toml`), and it ends when the
-download completes, fails, is cancelled or is removed. A download that fails, or whose
+download completes, fails, is cancelled or is removed. A download in one stream (a
+server without byte ranges, a compressed or a chunked answer) moves the bar as it
+arrives too, with no total until it completes when the server gave no size; a
+completed download's bar ends on its file's size. A download that fails, or whose
 record is removed, ends as `ID 1: FAILED:` and the reason, in red. One cancelled, from
 this terminal or another (`forgedl cancel 1`), ends as `ID 1: CANCELLED`, in grey, as a
 cancel is no failure. The watch stops once every download's bar has ended, and exits
@@ -115,20 +118,24 @@ last verify failed, `✓` verified, `?` completed but not verified, `-` otherwis
 bytes downloaded, the total, and the destination. With no records it prints
 `No downloads found.`
 
+A running download shows the bytes it has so far, as the watch does; a completed one
+shows its file's size as both its bytes downloaded and its total.
+
 ### `forgedl info`
 
 ```
 forgedl info DOWNLOAD_ID
 ```
 
-Show one download: its ID, URL, destination, status, bytes downloaded, total
-(`Unknown` when the server did not say), its error (`None` when it has none), and when
-it was created and last updated. A verified download also shows when it was verified,
-its SHA-256 and size, and whether it matched an expected checksum. One whose last
-verify failed shows `Status: FAILED` under `Verification:`, the verification error,
-the expected SHA-256 the download keeps, if it has one (`Expected SHA-256: ...`, the
-one the next verify compares with, so a mistyped one shows here), and when a verify
-last passed, if one did. Another shows
+Show one download: its ID, URL, destination, status, bytes downloaded (so far, while
+it runs), total (`Unknown` when the server did not say and the download has not
+completed; a completed download's total is its file's size), its error (`None` when
+it has none), and when it was created and last updated. A verified download also
+shows when it was verified, its SHA-256 and size, and whether it matched an expected
+checksum. One whose last verify failed shows `Status: FAILED` under `Verification:`,
+the verification error, the expected SHA-256 the download keeps, if it has one
+(`Expected SHA-256: ...`, the one the next verify compares with, so a mistyped one
+shows here), and when a verify last passed, if one did. Another shows
 `Verification: Not performed`. The times are the local date and time, as
 `2026-12-24 18:05:29`, and `Unknown` when the service has none.
 

@@ -96,16 +96,40 @@ def get_next_download_id(database: DownloadDatabase) -> int:
     return max((item.id for item in downloads), default=0) + 1
 
 
+def safe_filename(name: str) -> str:
+    """``name`` as one file name in a folder: the part after its last ``/`` or
+    ``\\``, without control characters (NUL among them) or spaces around it,
+    at most 255 bytes; empty when nothing is left, or only ``.`` or ``..``."""
+    name = name.replace("\\", "/").rsplit("/", 1)[-1]
+    name = "".join(c for c in name if c.isprintable()).strip()
+    if name in ("", ".", ".."):
+        return ""
+    while len(name.encode("utf-8")) > 255:
+        name = name[:-1]
+    return name
+
+
 def filename_from_url(url: str) -> str:
-    """Extract a filename from a URL."""
+    """The file name a download of ``url`` saves under: the last part of its
+    path, percent-decoded, as one name in a folder (:func:`safe_filename`).
+
+    The last part is cut again at any slash its decoding gives, so an encoded
+    slash (``%2F``) ends a part as a plain one does: ``..%2Fx``, ``%2Ftmp%2Fx``
+    and ``a%2F..%2F..%2Fx`` all name ``x``, never a file outside its folder or
+    at an absolute path (#84). A leading ``~`` becomes ``_``: where the name is
+    the whole path (``download URL`` without ``-o``), ``~`` would be read as
+    a home folder. A URL that leaves no name gets ``download.bin``.
+    """
 
     from urllib.parse import unquote, urlsplit
 
     path = urlsplit(url).path
-    filename = unquote(Path(path).name)
+    filename = safe_filename(unquote(Path(path).name))
 
-    if not filename or filename in (".", ".."):
+    if not filename:
         return "download.bin"
+    if filename.startswith("~"):
+        filename = "_" + filename[1:]
 
     return filename
 

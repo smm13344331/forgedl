@@ -148,6 +148,22 @@ is made.
   `forgedl` folder above it, when it leaves them empty; both stayed for good. One
   that still holds something, such as another paused download's chunks, is kept
   (#54).
+- A download in one stream (a server without byte ranges, a compressed or a chunked
+  answer) shows its bytes growing in `list` and `info` while it runs, and once
+  complete records the file's size as its downloaded bytes and its total, which
+  `list`, `info` and the end of `--watch` show. Its record kept the numbers it had
+  before the stream began: `Downloaded 0`, `Total 0` or `Unknown`, and after a cut
+  and a start over, the bytes the cut transfer held. One cut part-way with no ETag
+  or Last-Modified starts over instead of failing with `Cannot safely resume
+  existing file` (#40).
+- The file name a download takes from its URL is always one name in its folder: an
+  encoded slash (`%2F`) in the URL's last part saved the file outside the folder or
+  at the absolute path the URL named (`..%2Fx.bin` as `../x.bin`, `%2Ftmp%2Fx.bin` as
+  `/tmp/x.bin`), with `-o DIR`, without `-o`, and in the browser hand-over when the
+  browser gives no name. Such a name keeps only its last part, control characters are
+  dropped, a leading `~` becomes `_`, and a URL that leaves no name saves as
+  `download.bin`. A request with no destination saves under the URL's name in the
+  service's folder even when a folder there has that name (#84).
 - `verify --all` skips a failed or cancelled download whose destination is a folder
   or an empty file, as it skips one with nothing there: a folder refused as the
   destination was listed as `Error — Cannot read file: [Errno 21] Is a directory`,

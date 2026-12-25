@@ -214,6 +214,20 @@ def test_add_takes_the_browsers_name_as_one_name_in_the_folder(tmp_path):
     assert reply["name"] == "download.bin"
 
 
+@pytest.mark.parametrize("url_path", ["..%2Fescaped.bin", "%2Ftmp%2Fescaped.bin",
+                                      "a%2F..%2F..%2Fescaped.bin", "%7E%2Fescaped.bin"])
+def test_add_without_the_browsers_name_keeps_the_urls_name_in_the_folder(tmp_path,
+                                                                          url_path):
+    # With no file name from the browser, the URL's name is used: an encoded
+    # slash in it never leads out of the folder (#84).
+    service = FakeService()
+    helper, _ = _host(service)
+    reply = _ask(helper, cmd="add", url=f"http://h/{url_path}", folder=str(tmp_path))
+
+    assert reply["output_path"] == str(tmp_path / "escaped.bin")
+    assert service.calls[-1][2].parent == tmp_path
+
+
 def test_add_numbers_a_name_that_is_taken(tmp_path):
     (tmp_path / "a.tar.gz").write_bytes(b"x")
     service = FakeService(api.DownloadInfo(1, "http://h/other", str(tmp_path / "a (1).tar.gz"),

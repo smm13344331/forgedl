@@ -176,7 +176,13 @@ is paused, so it can go on from them.
 
 The one stream (`_download_with_session`) writes straight to the destination, 64 KiB
 at a time. It checks the length against the expected size at the end, and applies
-`bandwidth_limit` when it is set; a download in chunks is not limited.
+`bandwidth_limit` when it is set; a download in chunks is not limited. Once complete,
+its downloaded bytes are the file's size, and so is its total when the server gave
+none (a compressed or a chunked answer); it writes them to the database, as the
+assembly of chunks does, before the service records the download completed (#40).
+When an attempt fails, the file it left is the download's own: with no validator to
+resume it, the next attempt starts it over, on the chunk path's fallback as on the
+one-stream path.
 
 Every request, the probe and the HEAD included, waits for a place among
 `max_http_requests` (8) requests at once, all downloads together (one
@@ -193,8 +199,9 @@ ranges of the compressed stream instead of the file.
 
 - The one-stream GET takes its expected size, ETag and Last-Modified only from an
   identity answer. A compressed answer (a server or proxy that compresses anyway)
-  leaves the size unknown and keeps no validator, so an interrupted stream starts over
-  rather than resuming.
+  leaves the size unknown while it arrives and keeps no validator, so an interrupted
+  stream starts over rather than resuming; once complete, its total is the size it
+  decompressed to (#40).
 - A weak ETag (`W/...`) is never sent in `If-Range`, since it never matches there;
   Last-Modified stands in when known, else no `If-Range` is sent.
 
@@ -310,8 +317,8 @@ lower-cased, names the `ServiceHandler` method that answers it, which hands it t
 | Method | What it does | Sent by |
 |--------|--------------|---------|
 | `HEALTH` | Running, pid, lock held, how many downloads run | `service status` |
-| `LIST_DOWNLOADS` | Every download record, or those of some states | `list`, `flush --all`, the app's `list` and `flush` |
-| `GET_DOWNLOAD` | One download record | `info`, the app's `info` |
+| `LIST_DOWNLOADS` | Every download record, or those of some states; a running download's with its live numbers | `list`, `flush --all`, the app's `list` and `flush` |
+| `GET_DOWNLOAD` | One download record; a running download's with its live numbers | `info`, the app's `info` |
 | `ADD_DOWNLOAD` | Record a download and start it; an optional `site` (section 8, "The browser extension") | `download`, the app's `download`, the browser extension's helper |
 | `PAUSE_DOWNLOAD`, `RESUME_DOWNLOAD`, `CANCEL_DOWNLOAD`, `RETRY_DOWNLOAD` | The commands of section 4; `RESUME_DOWNLOAD` and `RETRY_DOWNLOAD` take an optional `site` | `pause`, `resume`, `cancel`, `retry`, and the app's; the helper |
 | `VERIFY_DOWNLOAD` | Verify one download's file (section 6.4) | `verify`, the app's `verify` |
@@ -338,15 +345,17 @@ it recorded (`output_path`). Every download it is given runs at once: no limit a
 to how many (section 14). A destination that names a folder that exists is recorded
 as the URL's file name in that folder, so `-o ~/Downloads` saves in it (#54), and a
 request with no destination as the URL's file name; it was recorded as `.`, the
-service's folder, and failed at once (#53).
+service's folder, and failed at once (#53). That name is never itself read as a
+folder to save in, so its path's parent is always the service's folder (#84).
 
 - `pause` cancels the download's task and records it as paused; `cancel` does the same
   and records it as cancelled, with the error `Cancelled by user`.
 - `resume` and `retry` start a new task for the download; `retry` first sets it back to
   pending, and refuses (409) a destination that holds a non-empty file it cannot
   resume.
-- A task that ends records the download as completed or failed (with its error), from
-  the downloader's report, then publishes `completed` or `error`.
+- A task that ends records the download as completed (with the bytes and total the
+  downloader wrote, section 5.1) or failed (with its error), from the downloader's
+  report, then publishes `completed` or `error`.
 - A task that is cancelled ends after the command that cancelled it, and records the
   bytes it holds with the state the command gave the download: cancelled, with its
   error, after a `cancel`, then publishes `cancelled`; paused after a `pause` or the
@@ -485,7 +494,10 @@ is not a gap.
   fresh snapshot first.
 - **`telemetry.py`** - `TelemetryCollector`, the live numbers of the running
   downloads from the progress callbacks. It feeds the stream: the service builds its
-  `progress` updates from it and lays it over the database's records in a snapshot.
+  `progress` updates from it and lays it over the database's records in a snapshot,
+  and in the `LIST_DOWNLOADS` and `GET_DOWNLOAD` replies (the bytes, the total and
+  the percentage), since a download in one stream writes its record only when it ends
+  (#40).
 - **`coalescer.py`** - `ProgressCoalescer`: a running download reports every 64 KiB a
   chunk writes, far more often than a client can use. The progress callbacks mark
   which downloads and which of their chunks changed; once an interval the coalescer
@@ -565,9 +577,14 @@ imports no Rich, Typer or prompt_toolkit; what to print is the front end's.
 `cli.py` parses arguments, calls the API and prints. The helpers the CLI, the app and
 the service share (`get_database_path`, `get_next_download_id`, `filename_from_url`,
 `read_url_file`, and `format_time` for the times that `info` and `verify` show) are in
-`utils.py`, so the service imports nothing from `cli.py` and loads no Typer. The CLI
-and the app put a file name, a URL or an error text into Rich
-markup through `markup.escape`, so a `[hd]` in it is kept and a backslash at its end
+`utils.py`, so the service imports nothing from `cli.py` and loads no Typer.
+`filename_from_url` gives one name in a folder: it splits the URL's path before it
+percent-decodes the last part, then keeps only what follows a `/` or `\` in it
+(`safe_filename`, which the browser hand-over's `safe_name` uses too), drops control
+characters, turns a leading `~` into `_` and falls back to `download.bin`, so an
+encoded slash (`%2F`) never names a file outside its folder or at an absolute path
+(#84). The CLI and the app put a file name, a URL or an error text into Rich markup
+through `markup.escape`, so a `[hd]` in it is kept and a backslash at its end
 prints once (#17, #44, #58). The hint after `download` prints with Rich's highlighter
 off: it reads the text from the first `<` to the last `>` as one tag, and bolded
 parts of each `<ID>` (#59).
