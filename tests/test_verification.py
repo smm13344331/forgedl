@@ -772,6 +772,28 @@ def test_an_unchanged_file_passes_every_verify(svc):
     assert _stored(svc) == (len(payload), len(payload), _sha(payload))
 
 
+def test_an_expected_sha256_is_kept_after_its_verify_fails(svc):
+    """#59: an expected SHA-256 given to a verify that failed, such as a
+    mistyped one, is kept: a later verify without one compares the unchanged
+    file with it, as verify --help says, until another is given."""
+    payload = b"unchanged-file-checked-with-a-mistyped-sha256"
+    _make_download(svc, "mistyped.bin", payload, status=DownloadStatus.COMPLETED)
+    assert svc.verify_download({"download_id": 1})["verified"] is True
+
+    mistyped = svc.verify_download({"download_id": 1, "expected_sha256": "0" * 64})
+    plain = svc.verify_download({"download_id": 1})
+
+    assert mistyped["verified"] is False
+    assert plain["verified"] is False
+    assert plain["verification_error"] == "SHA-256 checksum mismatch"
+    assert plain["expected_sha256"] == "0" * 64
+
+    corrected = svc.verify_download({"download_id": 1, "expected_sha256": _sha(payload)})
+    assert corrected["verified"] is True
+    assert svc.verify_download({"download_id": 1})["verified"] is True
+    assert svc.database.get_download(1).expected_sha256 == _sha(payload)
+
+
 def test_with_no_known_total_the_verified_size_is_the_reference(svc):
     """#36: a download whose server gave no size is checked against the size
     its last passing verify recorded."""
