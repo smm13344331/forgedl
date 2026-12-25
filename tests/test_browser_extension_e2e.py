@@ -395,13 +395,17 @@ def test_a_link_handed_over_is_added_and_the_popup_pauses_and_resumes_it(
     assert ("Firefox" if browser.kind == "firefox" else "Chrome") in sent[0].headers[
         "User-Agent"]
 
-    # The popup: the download, paused, then resumed.
+    # The popup: the download, paused, then resumed. Progress redraws its row in
+    # place: the button found before a redraw is the one clicked after it (#94).
     browser.page("popup.html")
     row = f'li[data-id="{added.id}"]'
-    wait_until(lambda: browser.driver.find_element(
+    button = wait_until(lambda: browser.driver.find_element(
         By.CSS_SELECTOR, f'{row}[data-status="downloading"] button'), what="its row")
     assert browser.driver.find_element(By.ID, "service").text == "Service running"
-    browser.click(f"{row} button")
+    drawn = browser.driver.find_element(By.ID, "list").get_attribute("data-drawn")
+    wait_until(lambda: browser.driver.find_element(
+        By.ID, "list").get_attribute("data-drawn") != drawn, what="a redraw")
+    button.click()
     wait_until(lambda: _status(added.id) == "paused", what="the pause")
     wait_until(lambda: browser.driver.find_element(
         By.CSS_SELECTOR, f'{row}[data-status="paused"] button').text == "Resume",
