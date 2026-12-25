@@ -392,7 +392,8 @@ class TestService:
         """#90: a download whose server stops sending and holds the connection
         reports nothing more. A second after its last report its update says
         so (its bytes, no speed), where the stream had sent its last speed and
-        nothing after it; its next bytes have a speed again."""
+        nothing after it. Its next bytes start the measurement again, as a
+        download's first do (#103), and the bytes after them have a speed."""
         svc, fake, sent, _ = service
         _add(svc, 1, tmp_path)
         total = CHUNK_SIZE * CHUNKS
@@ -418,8 +419,11 @@ class TestService:
         fake.advance(10.0)
         assert len(sent) == 4
         report(600_000)
+        fake.advance(0.25)
+        assert sent[-1].speed_bytes_per_sec == 0.0
+        report(850_000)
         fake.advance()
-        assert sent[-1].speed_bytes_per_sec > 0
+        assert sent[-1].speed_bytes_per_sec == pytest.approx(1_000_000.0)
 
     def test_the_interval_follows_the_config(self, service) -> None:
         """#5: one setting, ``progress_interval_ms``: 100 to 200 accepted and

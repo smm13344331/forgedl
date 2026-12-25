@@ -411,5 +411,37 @@ is made.
 - `download --watch` of a file of 0 bytes ends at `0/0 bytes` and 100%, as a 1 kB
   file ends at 100%: it ended at `0/0 bytes ? 0%` though it completed, since Rich
   gives a total of 0 a percentage of 0 (#90).
+- `service stop` and `service restart` no longer take a service that answers nothing
+  for gone: with the service stopped (`kill -STOP`) a second into `service stop -t 1`,
+  the stop said `Service stopped successfully.` and exited 0 at 11 s while it still
+  ran, and a restart started a service that exited with `Another instance is already
+  running`, leaving none. Each connect the stop polled with waited in the service's
+  socket backlog, and once its 100 places were full one timed out. The stop now waits
+  for the service to let its lock go, and says `Service did not stop within timeout.`
+  if it has not by the end of its wait (#103).
+- After a crash of the service (`kill -9`), `list` and `info` show a paused download
+  in chunks at the bytes its chunk files hold: they showed `Downloaded: 0 bytes` while
+  its chunk files held 5.2 MB, which a resume went on from, since a chunk's record
+  gets its bytes only when the chunk stops, and 0 when it is planned. At its start the
+  service gives each download a crash left running the bytes its chunk files hold
+  (#103).
+- After a crash of the service (`kill -9`), `resume` of a download in one stream
+  from a server with no byte ranges and no ETag or Last-Modified starts its partial
+  file over, as after a pause: it failed it with `File already exists and cannot be
+  safely resumed` over its own file, as its record said 0 bytes; `retry` then refused
+  it until the file was deleted, and `verify` said it `failed before writing a file of
+  its own`. At its start the service gives such a download its file's size (#103).
+- `download --watch` shows a stream that stalls again soon after a stall at
+  `0 bytes/s` a second after its last bytes: sending 1 MiB, holding 6 s, sending
+  256 KiB in 0.1 s and holding 15 s showed 46.7 kB/s for 12 s of the second hold,
+  since the first hold counted as a wait between bursts, whose speed is kept for
+  twice that wait (#90). A stall, after which a download that had a speed lost it,
+  is no such wait (#103).
+- `download --watch` shows the speed of a download that goes on after a stall
+  without the stall in it: a download in one stream at 262 kB/s, held 4 s, then
+  sending again showed 3.6 kB/s rising to 50 kB/s over 1.4 s before 262 kB/s, since
+  its speed was measured from its last report before the stall. The report after a
+  stall starts the measurement again, as a download's first does, so the next one
+  shows the stream's rate (#103).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

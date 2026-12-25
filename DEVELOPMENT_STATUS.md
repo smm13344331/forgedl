@@ -43,8 +43,11 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
   bytes are the sum of the bytes its chunks have written, and its speed is measured
   over the last second (#42). A download whose bytes stop, in chunks or in one
   stream, has no speed a second after its last bytes (#90); one whose bytes come in
-  bursts seconds apart keeps their speed between them. Paused or failed, `list` and `info` show the bytes its
-  chunk files hold, as the app does (#69).
+  bursts seconds apart keeps their speed between them, while one that stalls again
+  after a stall has none a second after its last bytes, and the speed after a stall
+  leaves the stall out (#103). Paused or failed,
+  `list` and `info` show the bytes its chunk files hold, as the app does (#69), also
+  after a crash (`kill -9`) of the service (#103).
 - Pause and resume: a resumed download keeps its completed chunks, and an unfinished
   chunk goes on after the bytes it kept, when the server's file is unchanged (ETag or
   Last-Modified); otherwise it starts over (#43). Those bytes count from the resume's
@@ -85,15 +88,17 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
   pauses the rest and exits, and the command waits for it; `resume` goes on with a
   paused one (#39). Meanwhile `service status` says `STOPPING` and how long the wait
   has left (#69). The command gives the pause up to 30 s, which on a busy machine
-  takes seconds (#69). While it waits the service starts no download: `download`,
+  takes seconds (#69), and waits for the service to let its lock go, so a service
+  that answers nothing meanwhile is not taken for gone (#103). While it waits the service starts no download: `download`,
   `resume` and `retry` are refused (#69).
 - `pause`, `resume`, `cancel` and `retry` refuse a download in a state that does not
   allow them, and change nothing (#15).
 - `cancel` of a running download leaves it cancelled, with `Cancelled by user`, and
   `retry` starts it again; `pause` of one leaves it paused, to resume (#38). From a
   server with no byte ranges and no ETag or Last-Modified, `retry` and `resume` start
-  its partial file over (#69). A cancel or pause handled in the same turn of the loop as the retry
-  or resume it follows leaves no download counted as active (#69).
+  its partial file over (#69), also after a crash (`kill -9`) of the service (#103).
+  A cancel or pause handled in the same turn of the loop as the retry or resume it
+  follows leaves no download counted as active (#69).
 - `pause --all` pauses every running download as `pause` pauses one, and counts each
   under Paused; `resume --all` resumes them (#45).
 

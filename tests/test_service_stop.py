@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import os
+import signal
 import socket
 import sys
 import threading
@@ -32,6 +34,7 @@ from forgedl.service.lifecycle import (
 )
 
 from .browser_server import FileServer
+from .conftest import is_running
 
 # 2 MiB at 128 KiB a second: 16 seconds on its one connection (a file of 4 MiB
 # or less is one chunk), so it still runs when restart's 10 s wait ends.
@@ -665,3 +668,96 @@ def test_a_restart_waits_for_a_service_slow_to_pause(slow_to_pause):
     assert "Existing service stopped." in restarted.output
     assert "Service restarted successfully." in restarted.output
     assert api.ServiceAPI().health().running
+
+
+# -- a service still there that accepts nothing -----------------------------
+@pytest.fixture
+def held(tmp_path, monkeypatch):
+    """A lifecycle whose service holds its lock and has accepted the stop:
+    another lifecycle of the same folder holds the lock, as a service's
+    process does."""
+    lifecycle = ServiceLifecycle(str(tmp_path))
+    service = ServiceLifecycle(str(tmp_path))
+    assert service.acquire_singleton_lock()
+    monkeypatch.setattr(lifecycle, "send_shutdown", lambda timeout: True)
+    yield lifecycle, service
+    service.release_singleton_lock()
+
+
+def test_the_lock_probe_says_whether_a_service_holds_it(held, tmp_path) -> None:
+    lifecycle, service = held
+
+    assert lifecycle.service_holds_lock()
+    service.release_singleton_lock()
+    assert not lifecycle.service_holds_lock()
+    assert not ServiceLifecycle(str(tmp_path / "never")).service_holds_lock()
+    # The probe keeps nothing: a service can still take the lock.
+    assert service.acquire_singleton_lock()
+
+
+def test_a_stop_never_takes_a_service_that_accepts_nothing_for_gone(held) -> None:
+    """A service stopped (SIGSTOP) a second into ``service stop -t 1`` filled
+    its socket's backlog with the stop's polls, so a connect timed out: the
+    stop said 'Service stopped successfully.' and exited 0 while it still
+    ran, and a restart started a service that exited 'Another instance is
+    already running'. This backlog fills at the second poll."""
+    lifecycle, _ = held
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(lifecycle.socket_path))
+    listener.listen(0)
+    try:
+        with pytest.raises(api.StopTimeout):
+            api.stop_service(0, lifecycle, grace=1.5)
+    finally:
+        listener.close()
+
+
+def test_a_stop_ends_once_the_service_lets_its_lock_go(held, monkeypatch) -> None:
+    """The service closes its socket a moment before it lets its lock go; a
+    restart that started a new service in that moment had it exit."""
+    lifecycle, service = held
+    listening = iter([True])  # the stop's first look; then its socket is gone
+    monkeypatch.setattr(lifecycle, "is_service_running", lambda: next(listening, False))
+    letting_go = threading.Timer(0.5, service.release_singleton_lock)
+    letting_go.start()
+    started = time.monotonic()
+    try:
+        assert api.stop_service(0, lifecycle, grace=5) is True
+    finally:
+        letting_go.join()
+
+    assert time.monotonic() - started >= 0.5
+    assert not lifecycle.service_holds_lock()
+
+
+# Seconds the end-to-end test keeps the service stopped (SIGSTOP): past the
+# 10 s in which the stop's polls, ten a second, filled its socket's backlog of
+# 100 connections.
+HELD_STOPPED = 12.0
+
+
+def test_a_stop_waits_for_a_service_held_stopped(slow_server, service, tmp_path):
+    """``kill -STOP`` the service a second into ``service stop -t 1``: at 11 s
+    the stop said 'Service stopped successfully.' and exited 0 while the
+    service still ran. It waits until the service, let go on, has gone."""
+    _start_download(slow_server, service, tmp_path)
+    pid = service.health().pid
+    stops: list = []
+    stopping = threading.Thread(
+        target=lambda: stops.append(_run("service", "stop", "-t", "1")), daemon=True
+    )
+    stopping.start()
+    _until(lambda: not api.ServiceAPI().health().running, "stopping")
+    os.kill(pid, signal.SIGSTOP)
+    try:
+        stopping.join(timeout=HELD_STOPPED)
+        said = stops[0].output if stops else ""
+    finally:
+        os.kill(pid, signal.SIGCONT)
+    stopping.join(timeout=api.STOP_GRACE)
+
+    assert said == "", f"the stop ended while the service was stopped: {said}"
+    assert stops and stops[0].exit_code == 0, stops
+    assert stops[0].output.strip() == "Service stopped successfully."
+    assert not api.is_running()
+    _until(lambda: not is_running(pid), "gone", 5)  # it lets its lock go, then exits

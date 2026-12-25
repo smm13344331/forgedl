@@ -2040,6 +2040,57 @@ def chunk_folder(download: Download) -> Path:
     return get_data_dir() / "chunks" / DownloadManager._chunk_dir_name(download)
 
 
+def _bytes_in(path: Path) -> int:
+    """How many bytes the file at ``path`` holds; 0 when there is no file."""
+    try:
+        return path.stat().st_size if path.is_file() else 0
+    except OSError:
+        return 0
+
+
+def count_bytes_on_disk(download: Download) -> bool:
+    """Give a download the bytes its files hold, as a pause records them, for
+    one a crash left running (``kill -9``, a power cut); returns whether its
+    record changed.
+
+    A running download in chunks writes each chunk's bytes into its record
+    only when the chunk stops (a pause, a failure, its end), and 0 when it is
+    planned. So after a crash ``list`` and ``info`` showed 0 bytes, or what an
+    earlier pause left, while its chunk files held more (#103). Each
+    unfinished chunk now holds what its file holds, at most its size.
+
+    A download in one stream writes its bytes only when it stops too, and a
+    resume takes the partial file at its destination for its own only when
+    its record holds that file's size: with no ranges and no ETag or
+    Last-Modified, a resume after a crash refused it as another's file
+    (:data:`DESTINATION_TAKEN`) (#103). It now holds its file's size. The file
+    is its own: a download runs only once its destination is free, its own,
+    or a file it can resume (:meth:`DownloadManager._check_destination`). A
+    file bigger than the download's total is not what it wrote, and is left
+    uncounted.
+    """
+    changed = False
+    if not download.chunks:
+        held = _bytes_in(download.output_path)
+        if download.total_bytes is not None and held > download.total_bytes:
+            return False
+        if held != download.downloaded_bytes:
+            download.downloaded_bytes = held
+            changed = True
+        return changed
+    for chunk in download.chunks:
+        if chunk.temp_path is None or chunk.status in (
+            ChunkStatus.COMPLETED,
+            ChunkStatus.VERIFIED,
+        ):
+            continue
+        held = min(_bytes_in(Path(chunk.temp_path)), chunk.chunk_size)
+        if held != chunk.downloaded_bytes:
+            chunk.downloaded_bytes = held
+            changed = True
+    return changed
+
+
 def remove_chunk_files(download: Download) -> None:
     """Remove a download's chunk files, for a record that is deleted (#50).
 

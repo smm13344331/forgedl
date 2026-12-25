@@ -127,7 +127,10 @@ measures over the last second, shown from the first bytes (#42). A download whos
 bytes stop, as when its server holds the connection and sends nothing, shows
 `0 bytes/s` about a second after its last bytes (#90); one whose bytes come in
 bursts seconds apart keeps their speed between them, until twice the longest wait
-between them has passed with none. A download in one
+between them has passed with none. A stall is no such wait: bytes that stop again
+within a second of a stall's end show `0 bytes/s` a second after them, and the speed
+of the bytes after a stall leaves the stall out, as a download's first bytes do
+(#103). A download in one
 stream (a server without byte ranges, a compressed or a chunked answer) moves the bar
 as it arrives too, with no total until it completes when the server gave no size; a
 completed download's bar ends on its file's size at 100%, a file of 0 bytes at
@@ -505,9 +508,10 @@ Ask the service to stop, and wait for it to go.
   negative number is). It then pauses the rest and exits. The command waits
   that long and up to 30 seconds more for the service to go, since pausing many
   downloads takes seconds on a busy machine; it ends as soon as the service has
-  gone. A stop sent while another one waits can shorten the service's wait, never
-  lengthen it: `forgedl service stop -t 0` stops a service that a
-  `service stop -t 30` still waits on at once.
+  gone, and a service that still runs but answers nothing, as one stopped with
+  `kill -STOP`, has not gone. A stop sent while another one waits can shorten the
+  service's wait, never lengthen it: `forgedl service stop -t 0` stops a service
+  that a `service stop -t 30` still waits on at once.
 
 While the service waits it starts no download: `download`, `resume`, `retry` and
 their `--all` forms are refused with `The service is stopping and starts no download;

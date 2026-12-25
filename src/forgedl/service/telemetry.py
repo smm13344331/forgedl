@@ -36,6 +36,12 @@ SPEED_WINDOW = 1.0
 # One whose bytes come in bursts further apart than SPEED_WINDOW (a server that
 # sends 16 KiB every 2 s) keeps its speed for this many times the longest wait
 # between the reports its speed spans, so it has a speed between two bursts.
+# A stall is not such a wait: a download that had a speed, measured over two
+# reports or more, and lost it after reporting nothing for its stall time
+# (TelemetryCollector._stall_after) has stalled, and its next report starts
+# its measurement again, as its first does. So the stall's seconds are not in
+# the speed of the bytes after it, and those bytes, as 256 KiB after a stall
+# of 6 s, are not a burst whose speed is kept for twice that.
 SPEED_STALL_FACTOR = 2.0
 # The shortest time a speed is measured over: the bytes of a download's first
 # reports, a few milliseconds apart, count as gained over this long, so its
@@ -282,9 +288,14 @@ class TelemetryCollector:
         the bytes gained since its oldest report in the window, over the time
         since (at least :data:`SPEED_MIN_SPAN`). Its first report has none.
         Bytes that fall (a chunk that starts its file over) start the
-        measurement again from them. Call it holding the lock."""
+        measurement again from them, and so does a report after a stall
+        (:meth:`_stalled`): the speed of a stream that goes on after a stall of
+        4 s read far too low for a second, the stall's seconds in it (#103).
+        Call it holding the lock."""
         samples = self._samples.setdefault(download_id, deque())
-        if samples and downloaded_bytes < samples[-1][1]:
+        if samples and (
+            downloaded_bytes < samples[-1][1] or self._stalled(download_id, now)
+        ):
             samples.clear()
         if not samples or now - samples[-1][0] >= SPEED_SAMPLE_GAP:
             samples.append((now, downloaded_bytes))
@@ -297,11 +308,28 @@ class TelemetryCollector:
             return 0.0
         return (downloaded_bytes - base) / max(now - since, SPEED_MIN_SPAN)
 
+    def _stalled(self, download_id: int, now: float) -> bool:
+        """Whether the download, reporting at ``now``, had stalled: it had a
+        speed, measured over two reports or more, and has reported nothing
+        since for its stall time (:meth:`_stall_after`), so it lost that speed.
+        A wait after a single report, as after the first burst of a server
+        that sends 16 KiB every 2 s, is a wait between bursts. Call it holding
+        the lock."""
+        last = self._downloads.get(download_id)
+        return (
+            last is not None
+            and len(self._samples.get(download_id, ())) > 1
+            and now - last.timestamp >= self._stall_after(download_id)
+        )
+
     def _stall_after(self, download_id: int) -> float:
         """How long the download may report nothing before it has no speed:
         :data:`SPEED_WINDOW`, or :data:`SPEED_STALL_FACTOR` times the longest
         wait between the reports its speed spans when that is longer, as for
-        bytes that come in bursts seconds apart. Call it holding the lock."""
+        bytes that come in bursts seconds apart. A stall is no such wait: the
+        reports before it are dropped (:meth:`_measure_speed`), so a stream
+        that stalls again within a second of a stall ending has no speed a
+        second after its last bytes (#103). Call it holding the lock."""
         samples = self._samples.get(download_id, ())
         waits = (later[0] - earlier[0] for earlier, later in pairwise(samples))
         return max(SPEED_WINDOW, SPEED_STALL_FACTOR * max(waits, default=0.0))

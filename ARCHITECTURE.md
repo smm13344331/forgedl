@@ -311,8 +311,9 @@ service does not use it.
    when another service holds it, it exits 0;
 4. opens its log file, and writes its pid to `forgedl.pid`;
 5. sets up: connects the database, takes the database's exclusive lock, marks every
-   download that was downloading or verifying (and its chunks) as paused, reads
-   `config.toml`, and makes its `DownloadManager` (`DownloadService.initialize`);
+   download that was downloading or verifying (and its chunks) as paused, with the
+   bytes its files hold (section 10.1), reads `config.toml`, and makes its
+   `DownloadManager` (`DownloadService.initialize`);
 6. listens on the socket (`IPCServer`) until SIGTERM, SIGINT or a `SHUTDOWN` request;
 7. stops: waits for the running downloads to finish, up to the `SHUTDOWN` request's
    `timeout` (5 seconds when it gives none, and on a signal: `SHUTDOWN_TIMEOUT`), then
@@ -619,6 +620,14 @@ is not a gap.
     further apart, as bytes a server sends in bursts seconds apart, keeps its speed
     until it has reported nothing for `SPEED_STALL_FACTOR` (2) times the longest wait
     between the reports its speed spans, rather than showing none between bursts.
+    A stall is no such wait: a download that had a speed over two reports or more,
+    and lost it after reporting nothing for that long, has stalled
+    (`TelemetryCollector._stalled`), and its next report starts the measurement
+    again, as its first does. So the stall's seconds are not in the speed of the
+    bytes after it, which read far too low for a second, and a stream that stalls
+    again within a second of a stall ending has no speed a second after its last
+    bytes, where it kept a speed for twice the first stall (#103). A wait after a
+    single report, as after a server's first burst, is still a wait between bursts.
 - **`coalescer.py`** - `ProgressCoalescer`: a running download reports every 64 KiB a
   chunk writes, far more often than a client can use. The progress callbacks mark
   which downloads and which of their chunks changed; once an interval the coalescer
@@ -939,7 +948,14 @@ CREATE TABLE chunks (
   replaced whole (`replace_chunks`); deleting a download deletes its chunks.
 - At the service's start, every download that was downloading or verifying, and each
   of its chunks that was, is marked paused (`recover_interrupted_downloads`). Nothing
-  resumes it until a `resume`.
+  resumes it until a `resume`. A service that crashed (`kill -9`) left those records
+  with the bytes the last pause wrote, or 0, since a chunk's record gets its bytes
+  only when the chunk stops: each unfinished chunk is given the bytes its file holds,
+  at most its size (`count_bytes_on_disk`), as a pause gives them (#103). A download
+  in one stream is given its file's size, unless the file is bigger than its total:
+  a resume takes a partial file it cannot resume (no ranges, no ETag or
+  Last-Modified) for its own only when its record holds that size, and refused it
+  after a crash as `File already exists and cannot be safely resumed` (#103).
 - `held_destinations` gives the id, destination and status of every download that
   may still write its file (`HOLDING_STATUSES`), for the service's check that no two
   save to one (section 6.3, #41).
@@ -1016,13 +1032,19 @@ These are apart:
 - Leaving the app (`exit`, `quit`, `q`, Ctrl+C) closes its connection and nothing
   more. The service and its downloads go on.
 - `forgedl service stop` sends `SHUTDOWN` with its `--timeout` (5 s), the service's
-  wait for running downloads (section 6.1), and waits for the socket to close: that
-  long and up to 30 seconds more (`STOP_GRACE`), so it never gives up while the
-  service still waits or pauses the rest, which takes seconds on a busy machine (nine
-  downloads took up to 7 s at a load of 11, #69). `service restart` does the same with
-  its own `--timeout` (10 s) before it starts a new service, whose start waits that
-  long too, and at least `START_TIMEOUT` (10 s, `service start`'s). A download the stop
-  paused stays paused until `forgedl resume` (#39).
+  wait for running downloads (section 6.1), and waits for the service to let its lock
+  go: that long and up to 30 seconds more (`STOP_GRACE`), so it never gives up while
+  the service still waits or pauses the rest, which takes seconds on a busy machine
+  (nine downloads took up to 7 s at a load of 11, #69). It tries a shared lock on
+  `forgedl-service.lock` and lets it go at once (`ServiceLifecycle.is_service_alive`),
+  and connects to the socket only once the lock is free: a service that accepts
+  nothing (stopped, or its loop busy) kept each connect in its socket's backlog of
+  100, and once that was full a connect timed out as if it had gone (#103). The
+  service closes its socket a moment before it lets its lock go, and a new one cannot
+  start before that. `service restart` does the same with its own `--timeout` (10 s)
+  before it starts a new service, whose start waits that long too, and at least
+  `START_TIMEOUT` (10 s, `service start`'s). A download the stop paused stays paused
+  until `forgedl resume` (#39).
 
 Only the service removes its runtime files. The pid file is for information only;
 nothing is killed by its pid.
