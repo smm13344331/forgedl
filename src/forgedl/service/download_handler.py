@@ -816,19 +816,20 @@ class DownloadService:
             return refused
 
         # Check if destination file exists and cannot be safely resumed
-        # A download cannot be retried if:
-        # - The output file exists
-        # - The file is not empty
-        # - There is no etag or last_modified to validate against
-        if download.output_path and download.output_path.exists():
-            if download.output_path.stat().st_size > 0:
-                if not download.etag and not download.last_modified:
-                    return {
-                        "error": {
-                            "code": 409,  # Conflict
-                            "message": f"Cannot retry: destination file '{download.output_path.name}' exists and cannot be safely resumed. Delete or rename the file to retry."
-                        }
-                    }
+        # A download cannot be retried if the output file exists, is not
+        # empty, has no etag or last_modified to validate against, and is not
+        # the download's own partial file, which the retry starts over (#69).
+        partial, own = _unresumable_file(download)
+        if partial is not None and not own:
+            return {
+                "error": {
+                    "code": 409,  # Conflict
+                    "message": f"Cannot retry: destination file '{download.output_path.name}' exists and cannot be safely resumed. Delete or rename the file to retry."
+                }
+            }
+        if partial is not None:
+            partial.unlink(missing_ok=True)
+            download.downloaded_bytes = 0
 
         # Reset status to allow retry
         download.status = DOWNLOAD_COMMANDS[DownloadCommand.RETRY].target
@@ -1284,17 +1285,17 @@ class DownloadService:
                 failed += 1
                 continue
 
-            # Check if destination file exists and cannot be safely resumed
-            if download.output_path and download.output_path.exists():
-                if download.output_path.stat().st_size > 0:
-                    if not download.etag and not download.last_modified:
-                        results.append({
-                            "download_id": download.id,
-                            "status": "skipped",
-                            "reason": "destination file exists and cannot be safely resumed",
-                        })
-                        skipped += 1
-                        continue
+            # Check if destination file exists and cannot be safely resumed;
+            # the download's own partial file is started over (#69).
+            partial, own = _unresumable_file(download)
+            if partial is not None and not own:
+                results.append({
+                    "download_id": download.id,
+                    "status": "skipped",
+                    "reason": "destination file exists and cannot be safely resumed",
+                })
+                skipped += 1
+                continue
 
             # Try to schedule retry - check for active download first
             if download.id in self.download_tasks:
@@ -1308,6 +1309,9 @@ class DownloadService:
 
             # Reset status and schedule download
             try:
+                if partial is not None:
+                    partial.unlink(missing_ok=True)
+                    download.downloaded_bytes = 0
                 download.status = DOWNLOAD_COMMANDS[DownloadCommand.RETRY].target
                 download.error = None
                 _clear_verification(download)
@@ -1700,6 +1704,26 @@ def _no_file_reason(download: Download) -> str | None:
     if download.status == DownloadStatus.FAILED:
         return f"the download failed and {why}"
     return f"the download was cancelled and {why}"
+
+
+def _unresumable_file(download: Download) -> tuple[Path | None, bool]:
+    """The file with bytes at ``download``'s destination that a retry cannot
+    resume, the download having no ETag or Last-Modified to check it with,
+    and whether it is the download's own partial file; ``(None, False)`` when
+    there is no such file.
+
+    The download's own is the one its record's downloaded bytes say it
+    wrote, as a transfer cancelled or cut part-way leaves it: the retry
+    removes it and starts the file over, as it would have done with no file
+    there (#69). Any other, as a file of the user's, is never overwritten.
+    """
+    path = download.output_path
+    if not path or download.etag or download.last_modified or not path.exists():
+        return None, False
+    size = path.stat().st_size
+    if size == 0:
+        return None, False
+    return path, path.is_file() and size == download.downloaded_bytes
 
 
 def _clear_verification(download: Download) -> None:

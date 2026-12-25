@@ -354,7 +354,10 @@ folder to save in, so its path's parent is always the service's folder (#84).
   and records it as cancelled, with the error `Cancelled by user`.
 - `resume` and `retry` start a new task for the download; `retry` first sets it back to
   pending, with no verification result (section 6.4), and refuses (409) a destination
-  that holds a non-empty file it cannot resume.
+  that holds a non-empty file it cannot resume (no ETag or Last-Modified), unless that
+  is the download's own partial file, its size the record's `downloaded_bytes`: that
+  one it removes, and the download starts over, as with no file there
+  (`_unresumable_file`, #69). `retry --all` skips what `retry` refuses.
 - A task that ends records the download as completed (with the bytes and total the
   downloader wrote, section 5.1) or failed (with its error), from the downloader's
   report, then publishes `completed` or `error`.

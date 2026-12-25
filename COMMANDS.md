@@ -246,7 +246,9 @@ with it.
 A destination that holds a non-empty file the download cannot resume (it has no ETag
 or Last-Modified from the server) is not overwritten: the retry is refused with
 `Cannot retry: destination file 'NAME' exists and cannot be safely resumed. Delete or
-rename the file to retry.`, and exits 1.
+rename the file to retry.`, and exits 1. The partial file the download wrote itself,
+as one cancelled or cut part-way leaves it (its size is the bytes the download
+recorded), is not refused: the retry removes it and starts the file over.
 
 - `-a`, `--all`: retry every failed or cancelled download. One with no URL fails, and
   one already running or whose destination cannot be resumed is skipped.

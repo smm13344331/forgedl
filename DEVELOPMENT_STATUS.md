@@ -66,7 +66,9 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
 - `pause`, `resume`, `cancel` and `retry` refuse a download in a state that does not
   allow them, and change nothing (#15).
 - `cancel` of a running download leaves it cancelled, with `Cancelled by user`, and
-  `retry` starts it again; `pause` of one leaves it paused, to resume (#38).
+  `retry` starts it again; `pause` of one leaves it paused, to resume (#38). From a
+  server with no byte ranges and no ETag or Last-Modified, `retry` starts its partial
+  file over (#69).
 
 ### The event stream
 

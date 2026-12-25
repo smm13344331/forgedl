@@ -408,6 +408,80 @@ async def test_the_cli_cancels_a_running_download_and_retries_it(
     assert service.downloader.started == [1, 1]
 
 
+# -- retry and the file at the destination (#69) -----------------------------
+
+RETRIES = {
+    "retry": ("retry_download", {"download_id": 1}),
+    "retry-all": ("bulk_retry_downloads", {}),
+}
+
+
+def _add_with_file(service, status: DownloadStatus, written: int, on_disk: bytes):
+    """Download 1, from a server with no ETag or Last-Modified, whose record
+    says it wrote ``written`` bytes, and ``on_disk`` at its destination."""
+    path = service.tmp_path / "file1"
+    path.write_bytes(on_disk)
+    service.database.add_download(
+        Download(
+            id=1,
+            url="http://127.0.0.1:9/file1",
+            output_path=path,
+            status=status,
+            downloaded_bytes=written,
+        )
+    )
+    return path
+
+
+@pytest.mark.parametrize("how", RETRIES)
+@pytest.mark.parametrize("status", [S.CANCELLED, S.FAILED])
+async def test_a_retry_starts_over_the_partial_file_its_download_wrote(
+    service, how, status
+) -> None:
+    # A download cancelled or cut part-way keeps the partial file it wrote,
+    # which it cannot resume with no validator: retry refused it as one that
+    # 'cannot be safely resumed', and only deleting the file let it run.
+    path = _add_with_file(service, status, 5, b"12345")
+    method, params = RETRIES[how]
+
+    getattr(service.service, method)(params)
+    await asyncio.sleep(0)
+
+    assert not path.exists()
+    assert service.downloader.started == [1]
+    assert service.record().status == S.PENDING
+    assert service.record().downloaded_bytes == 0
+
+
+@pytest.mark.parametrize("how", RETRIES)
+@pytest.mark.parametrize("written", [0, 3], ids=["wrote-nothing", "another-size"])
+async def test_a_retry_never_overwrites_a_file_its_download_did_not_write(
+    service, how, written
+) -> None:
+    # A file at the destination of a download that failed before its first
+    # byte, or one of another size than the bytes it wrote, is someone else's.
+    path = _add_with_file(service, S.FAILED, written, b"users")
+    method, params = RETRIES[how]
+
+    reply = getattr(service.service, method)(params)
+    await asyncio.sleep(0)
+
+    assert path.read_bytes() == b"users"
+    assert service.downloader.started == []
+    assert service.record().status == S.FAILED
+    if how == "retry":
+        assert reply["error"]["code"] == 409
+        assert "cannot be safely resumed" in reply["error"]["message"]
+    else:
+        assert reply["results"] == [
+            {
+                "download_id": 1,
+                "status": "skipped",
+                "reason": "destination file exists and cannot be safely resumed",
+            }
+        ]
+
+
 # -- every download (--all) --------------------------------------------------
 
 # The downloads each --all takes, as before #15: pause takes the downloading

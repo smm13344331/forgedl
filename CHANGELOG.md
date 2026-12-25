@@ -230,5 +230,10 @@ is made.
 - `verify` refuses a paused download, as a pending or downloading one, and leaves it
   paused: it failed it with `Destination file does not exist`, since its bytes are in
   its chunk files, and `resume` then refused it as failed (#69).
+- `retry` and `retry --all` start over a cancelled download from a server that sends
+  no byte ranges and no ETag or Last-Modified: they refused it (`cannot be safely
+  resumed`, exit 1) though the partial file is the download's own, and only deleting
+  the file let it run. A file the download did not write is still never overwritten
+  (#69).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

@@ -56,6 +56,7 @@ class OneStreamServer:
 
     - ``norange``: its ``Content-Length``, an ETag and a Last-Modified date,
       no ``Accept-Ranges``;
+    - ``plain``: as ``norange``, with no ETag and no Last-Modified date;
     - ``gzip``: ``Content-Encoding: gzip`` and the compressed stream's length;
     - ``chunked``: ``Transfer-Encoding: chunked`` and no ``Content-Length``;
     - ``cut``: as ``norange``, but the first transfer (a GET that is not the
@@ -302,6 +303,52 @@ async def test_a_cut_stream_restarted_from_byte_0_records_the_file(
     path = tmp_path / "cut.bin"
     _assert_holds_the_file(await _record(service, dl_id), path)
     _assert_holds_the_file(await _listed(service, dl_id), path)
+
+
+async def _until_record(lifecycle, download_id: int, condition) -> dict:
+    """The download's record once ``condition`` holds for it."""
+    for _ in range(400):
+        record = await _record(lifecycle, download_id)
+        if condition(record):
+            return record
+        await asyncio.sleep(0.05)
+    raise AssertionError(f"not reached: {record}")
+
+
+async def test_retry_of_a_cancelled_stream_with_no_validator_starts_it_over(
+    service, server, tmp_path
+):
+    """#69: download from a server that sends no byte ranges and no ETag or
+    Last-Modified, cancel it while it runs, retry it. The retry was refused
+    (409, 'cannot be safely resumed') though the partial file is the
+    download's own, and only deleting the file let it run. It starts the file
+    over and completes it."""
+    path = tmp_path / "plain.bin"
+    dl_id = await _add_download(service, server.url("plain"), tmp_path, "plain.bin")
+    for _ in range(400):
+        if path.exists() and path.stat().st_size > 0:
+            break
+        await asyncio.sleep(0.01)
+    cancelled = await _request(service, "c", "CANCEL_DOWNLOAD", {"download_id": dl_id})
+    assert cancelled["result"] == {"status": "cancelled"}, cancelled
+    for _ in range(400):
+        health = await _request(service, "h", "HEALTH", {})
+        if health["result"]["active_downloads"] == 0:
+            break
+        await asyncio.sleep(0.05)
+    record = await _record(service, dl_id)
+    assert record["status"] == "cancelled"
+    assert 0 < path.stat().st_size < len(PAYLOAD)
+    assert record["downloaded_bytes"] == path.stat().st_size
+
+    retried = await _request(service, "r", "RETRY_DOWNLOAD", {"download_id": dl_id})
+
+    assert retried.get("result") == {"status": "scheduled"}, retried
+    record = await _until_record(
+        service, dl_id, lambda r: r["status"] not in ("pending", "downloading")
+    )
+    _assert_holds_the_file(record, path)
+    assert server.transfers["plain"] == 2
 
 
 # -- the downloader alone ------------------------------------------------------
