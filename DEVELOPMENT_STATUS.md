@@ -35,9 +35,12 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
   (#43).
 - A destination that holds a file is not overwritten unless the download can resume
   it.
+- A destination that is a folder that exists gets the file in it, under the URL's
+  file name (#54).
 - A connection error names the host, the port and the cause (#43).
 - Chunk files follow `XDG_DATA_HOME`, beside the database, and a download paused with
-  them in the old home folder moves them on resume (#43).
+  them in the old home folder moves them on resume (#43), then removes the old
+  `chunks` and `forgedl` folders when it leaves them empty (#54).
 
 ### The service
 
@@ -169,7 +172,6 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
 | #45 | `pause --all` skips every running download and pauses none. |
 | #48 | The interactive app drops text in square brackets: its `list` shows no status, and a file name or error text loses its `[..]` parts. |
 | #50 | `flush` and the `--all` commands never ask for confirmation; `flush --all` leaves running downloads without their records. |
-| #53 | The interactive app's `download` without `-o` always fails: the service names the file `.`. |
 
 ### Found while these docs were brought up to the code
 

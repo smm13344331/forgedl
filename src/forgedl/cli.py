@@ -426,7 +426,10 @@ def download(
         None,
         "--output",
         "-o",
-        help="Destination file path for a single download.",
+        help=(
+            "Destination file path for a single download, or an existing "
+            "folder to save it in under the URL's file name."
+        ),
     ),
     input_file: Path | None = typer.Option(
         None,
@@ -527,7 +530,7 @@ def download(
         console.print(
             f"[green]Submitted[/]  "
             f"ID {added.download_id}: {_escape(url)}  →  "
-            f"{_escape(str(output_path))}"
+            f"{_escape(str(added.output_path))}"
         )
 
     console.print()

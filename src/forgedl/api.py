@@ -169,7 +169,12 @@ class DownloadInfo:
 
 @dataclass(frozen=True)
 class Added:
-    """A download the service took (``add``)."""
+    """A download the service took (``add``).
+
+    ``output_path`` is the file it saves to, as the service's reply names it
+    (an existing folder given gets the URL's file name in it); the path sent
+    when the reply names none.
+    """
 
     download_id: int
     url: str
@@ -564,7 +569,10 @@ def _add(url: str, output_path: Path | None, site: SiteRequest | None = None) ->
             raise UnexpectedReply("Unknown error")
         if "download_id" not in result:
             raise ServiceRefused.from_error(result.get("error", {}))
-        return Added(result["download_id"], url, output_path)
+        saved_to = result.get("output_path")
+        return Added(
+            result["download_id"], url, Path(saved_to) if saved_to else output_path
+        )
 
     return _Call(ADD_DOWNLOAD, params, read)
 
