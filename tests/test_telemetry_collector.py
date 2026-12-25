@@ -131,8 +131,8 @@ def test_a_download_that_reports_nothing_for_a_window_has_no_speed(
 ) -> None:
     """#90: a server that stops sending and holds the connection sends no
     report: a second after its last one the download has no speed, rather
-    than the one its last report measured. Its next bytes are measured from
-    that report."""
+    than the one its last report measured. Its next bytes start the
+    measurement again (#103)."""
     collector = TelemetryCollector()
     report(collector, clock, 0.0, 0)
     assert report(collector, clock, 0.5, 50_000) == pytest.approx(100_000)
@@ -140,7 +140,8 @@ def test_a_download_that_reports_nothing_for_a_window_has_no_speed(
     assert collector.get(1).speed_bytes_per_sec == pytest.approx(100_000)
     clock.now = 100.5 + SPEED_WINDOW
     assert collector.get(1).speed_bytes_per_sec == 0.0
-    assert report(collector, clock, 3.0, 60_000) == pytest.approx(10_000 / 2.5)
+    assert report(collector, clock, 3.0, 60_000) == 0.0
+    assert report(collector, clock, 3.1, 70_000) == pytest.approx(100_000)
 
 
 def test_bytes_in_bursts_seconds_apart_keep_their_speed_between_them(
@@ -210,3 +211,25 @@ def test_a_stream_that_stalls_again_after_a_stall_has_no_speed_a_second_on(
     assert collector.get(1).speed_bytes_per_sec > 0
     clock.now = 100.0 + last + SPEED_WINDOW
     assert collector.get(1).speed_bytes_per_sec == 0.0
+
+
+def test_the_speed_after_a_stall_leaves_the_stall_out(clock: Clock) -> None:
+    """#103: a stream at 256 KiB/s held 4 s after 512 KiB, then going on at
+    that rate: ``download --watch`` showed 3.6 kB/s rising to 50 kB/s over
+    1.4 s before 262 kB/s, as the speed was measured from the last report
+    before the stall. It starts again after the stall, so from the second
+    report on it is the stream's rate."""
+    rate = 256 * 1024
+    collector = TelemetryCollector()
+    report(collector, clock, 0.0, 0)
+    held = _stream(collector, clock, 0.0, 0, 512 * 1024, rate)
+    clock.now = 100.0 + held + SPEED_WINDOW
+    assert collector.get(1).speed_bytes_per_sec == 0.0  # the stall
+
+    at, done, speeds = held + 4.0, 512 * 1024, []
+    for _ in range(8):  # two seconds of the stream
+        at += 65536 / rate
+        done += 65536
+        speeds.append(report(collector, clock, at, done))
+    assert speeds[0] == 0.0  # its first report since the stall, as a start's
+    assert speeds[1:] == [pytest.approx(rate)] * 7

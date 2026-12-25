@@ -437,5 +437,11 @@ is made.
   since the first hold counted as a wait between bursts, whose speed is kept for
   twice that wait (#90). A stall, after which a download that had a speed lost it,
   is no such wait (#103).
+- `download --watch` shows the speed of a download that goes on after a stall
+  without the stall in it: a download in one stream at 262 kB/s, held 4 s, then
+  sending again showed 3.6 kB/s rising to 50 kB/s over 1.4 s before 262 kB/s, since
+  its speed was measured from its last report before the stall. The report after a
+  stall starts the measurement again, as a download's first does, so the next one
+  shows the stream's rate (#103).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

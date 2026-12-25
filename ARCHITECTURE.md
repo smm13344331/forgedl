@@ -622,11 +622,12 @@ is not a gap.
     between the reports its speed spans, rather than showing none between bursts.
     A stall is no such wait: a download that had a speed over two reports or more,
     and lost it after reporting nothing for that long, has stalled
-    (`TelemetryCollector._stalled`), and the waits up to its next report are left
-    out. A stream that stalls again within a second of a stall ending has no speed a
-    second after its last bytes; it kept a speed for twice the first stall (#103). A
-    wait after a single report, as after a server's first burst, is still a wait
-    between bursts.
+    (`TelemetryCollector._stalled`), and its next report starts the measurement
+    again, as its first does. So the stall's seconds are not in the speed of the
+    bytes after it, which read far too low for a second, and a stream that stalls
+    again within a second of a stall ending has no speed a second after its last
+    bytes, where it kept a speed for twice the first stall (#103). A wait after a
+    single report, as after a server's first burst, is still a wait between bursts.
 - **`coalescer.py`** - `ProgressCoalescer`: a running download reports every 64 KiB a
   chunk writes, far more often than a client can use. The progress callbacks mark
   which downloads and which of their chunks changed; once an interval the coalescer
