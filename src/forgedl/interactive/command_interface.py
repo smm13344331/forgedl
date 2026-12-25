@@ -26,6 +26,7 @@ from dataclasses import dataclass
 
 from prompt_toolkit.buffer import Buffer
 
+from ..markup import escape
 from .app_state import CommandFeedback
 
 logger = logging.getLogger(__name__)
@@ -282,9 +283,10 @@ class CommandInterface:
         """Structural validation only. Returns an error string or None.
 
         Semantic checks (unknown download id, etc.) are the executor's job.
+        The error is Rich markup, so the typed text in it is escaped (#48).
         """
         if parsed.command not in COMMANDS:
-            return f"Unknown command: '{parsed.raw}' (type 'help' for commands)"
+            return f"Unknown command: '{escape(parsed.raw)}' (type 'help' for commands)"
         if parsed.command in ("download", "info", "pause", "resume", "cancel", "retry", "verify"):
             if not parsed.args:
                 return f"No argument provided for '{parsed.command}'"
@@ -318,7 +320,7 @@ class CommandInterface:
         self.history.add(raw)
         self.history.reset()
 
-        result = CommandFeedback(raw)
+        result = CommandFeedback(escape(raw))
         if self.executor is not None:
             try:
                 result = self.executor.submit(parsed, self)
@@ -327,7 +329,9 @@ class CommandInterface:
                 # feedback; the traceback is logged at debug level (the app
                 # shows its warnings in the same output area).
                 logger.debug("Submitting %s failed", parsed.command, exc_info=True)
-                result = CommandFeedback(f"[red]Executor error:[/] {exc}", "red")
+                result = CommandFeedback(
+                    f"[red]Executor error:[/] {escape(str(exc))}", "red"
+                )
 
         self.buffer.text = ""
         return result

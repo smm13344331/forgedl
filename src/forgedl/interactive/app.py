@@ -84,6 +84,21 @@ def _text_rich(text: str, style: str | None = None) -> Text:
     return Text(text, style=style)
 
 
+def _styled(value: str, style: str) -> str:
+    """``value`` in ``style``, as markup that prints it as written (#48).
+
+    The value goes through :func:`escape` (``rich.markup.escape``). Rich reads
+    the backslashes before a tag as escapes, two for each one it shows, so the
+    backslashes at the value's end, before the closing tag, are doubled: the
+    tag stays a tag. ``rich.markup.escape`` alone does not do it on every
+    version: 13.0's doubles none, later ones only a single one.
+    """
+    escaped = escape(value)
+    body = escaped.rstrip("\\")
+    ending = "\\" * (2 * (len(escaped) - len(body)))
+    return f"[{style}]{body}{ending}[/]"
+
+
 # ---------------------------------------------------------------------------
 # Rich -> prompt_toolkit rendering bridge
 # ---------------------------------------------------------------------------
@@ -211,7 +226,9 @@ class CommandExecutor(CommandExecutorProtocol):
             try:
                 urls = read_url_file(Path(input_file))
             except (OSError, ValueError) as exc:
-                return _text_rich(f"[red]Error reading URL file:[/] {exc}", "red")
+                return _text_rich(
+                    f"[red]Error reading URL file:[/] {escape(str(exc))}", "red"
+                )
             if not urls:
                 return _text_rich(f"[red]No valid URLs in:[/] {escape(input_file)}", "red")
             added = 0
@@ -263,9 +280,9 @@ class CommandExecutor(CommandExecutorProtocol):
         except UnexpectedReply:
             return _text_rich("[red]Error:[/] Unexpected empty response", "red")
         except ServiceError as exc:
-            return _text_rich(f"[red]Error:[/] {exc}", "red")
+            return _text_rich(f"[red]Error:[/] {escape(str(exc))}", "red")
         if added.note:
-            notes.append(f"[yellow]{escape(added.note)}[/]")
+            notes.append(_styled(added.note, "yellow"))
         # Success: signal by returning None.
         return None
 
@@ -276,18 +293,22 @@ class CommandExecutor(CommandExecutorProtocol):
         except UnexpectedReply:
             return _text_rich("[yellow]No downloads found.[/]", "yellow")
         except ServiceError as exc:
-            return _text_rich(f"[red]Error:[/] {exc}", "red")
+            return _text_rich(f"[red]Error:[/] {escape(str(exc))}", "red")
         if not downloads:
             return _text_rich("[cyan]No downloads found.[/]", "cyan")
         lines = ["[bold]Downloads:[/]"]
         for dl in downloads:
-            dl_id = dl.id
-            status = escape(str(dl.status))
-            filename = escape(str(Path(dl.output_path).name))
+            # Padded, then escaped, so a name's escapes take none of its width.
+            # The brackets around the status are text: Rich read an unescaped
+            # '[downloading ]' as a tag and showed an empty gap (#48).
+            status = escape(f"{dl.status:<12}")
+            filename = escape(f"{Path(dl.output_path).name:<30}")
             downloaded = dl.downloaded_bytes
             # A download that failed before its size came has no total.
             total = "Unknown" if dl.total_bytes is None else dl.total_bytes
-            lines.append(f"  #{dl_id}: {filename:<30} [{status:<12}] {downloaded}/{total} bytes")
+            lines.append(
+                f"  #{dl.id}: {filename} \\[{status}] {downloaded}/{total} bytes"
+            )
         return _text_rich("\n".join(lines))
 
     async def _run_info(self, parsed: ParsedCommand, interface: CommandInterface):
@@ -300,7 +321,7 @@ class CommandExecutor(CommandExecutorProtocol):
         except DownloadNotFound:
             return _text_rich(f"[red]Download #{download_id} not found.[/]", "red")
         except ServiceError as exc:
-            return _text_rich(f"[red]Error:[/] {exc}", "red")
+            return _text_rich(f"[red]Error:[/] {escape(str(exc))}", "red")
         lines = [f"[bold]Download #{escape(str(download_id))}:[/]"]
         lines.append(f"  URL: {escape(str(dl.url))}")
         lines.append(f"  Destination: {escape(str(dl.output_path))}")
@@ -320,7 +341,9 @@ class CommandExecutor(CommandExecutorProtocol):
         try:
             download_id = int(parsed.args[0])
         except ValueError:
-            return _text_rich(f"[red]Invalid download ID '{parsed.args[0]}'[/]", "red")
+            return _text_rich(
+                f"[red]Invalid download ID '{escape(parsed.args[0])}'[/]", "red"
+            )
         service = self._producer.api
         method = {
             "pause": service.pause,
@@ -336,7 +359,11 @@ class CommandExecutor(CommandExecutorProtocol):
         except ServiceRefused as exc:
             msg = exc.message
         except ServiceError as exc:
-            return _text_rich(f"[red]Error {parsed.command} download #{download_id}:[/] {exc}", "red")
+            return _text_rich(
+                f"[red]Error {parsed.command} download #{download_id}:[/] "
+                f"{escape(str(exc))}",
+                "red",
+            )
         else:
             if parsed.command == "verify":
                 return _verify_feedback(download_id, result)
@@ -369,7 +396,7 @@ class CommandExecutor(CommandExecutorProtocol):
         except UnexpectedReply:
             return _text_rich("[red]Could not list downloads for confirmation[/]", "red")
         except ServiceError as exc:
-            return _text_rich(f"[red]Error:[/] {exc}", "red")
+            return _text_rich(f"[red]Error:[/] {escape(str(exc))}", "red")
         if delete_all:
             return _text_rich(f"[yellow]Would delete {len(downloads)} download record(s)[/]", "yellow")
         completed_count = sum(1 for d in downloads if d.status == "completed")
@@ -662,7 +689,8 @@ class InteractiveDashboard:
             parts.append("Service: [green]RUNNING[/]")
         elif conn.last_error:
             parts.append(
-                f"Service: [red]DISCONNECTED[/] [black]({conn.last_error})[/]"
+                "Service: [red]DISCONNECTED[/] "
+                f"[black]({escape(str(conn.last_error))})[/]"
             )
         else:
             parts.append("Service: [red]STOPPED[/]")
@@ -693,8 +721,8 @@ class InteractiveDashboard:
         filled, blank = self._progress_bar(pct)
         line = (
             f"  [bold]#{dl.id:<4}[/] "
-            f"[white]{_truncate(dl.filename, 30)}[/] "
-            f"[black]{dl.status:<11}[/] "
+            f"{_styled(_truncate(dl.filename, 30), 'white')} "
+            f"{_styled(f'{dl.status:<11}', 'black')} "
             f"[green]{filled}[/][black]{blank}[/] "
             f"[yellow]{pct:5.1f}%[/]"
         )

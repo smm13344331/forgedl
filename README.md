@@ -90,9 +90,6 @@ relative `-o` path resolved there; an absolute `-o` path is used as given. One t
 starts with `~/` names your home folder and `~user/` that user's, as in the shell;
 any other `~` name, as `~tmp.bin`, is a file in the app's folder.
 
-Known problem in the app: its output drops text in square brackets, so `list` shows
-no status (#48). See [DEVELOPMENT_STATUS.md](DEVELOPMENT_STATUS.md).
-
 ### The commands
 
 `forgedl` with a command runs it and exits. [COMMANDS.md](COMMANDS.md) has every

@@ -87,6 +87,8 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
   server with no byte ranges and no ETag or Last-Modified, `retry` and `resume` start
   its partial file over (#69). A cancel or pause handled in the same turn of the loop as the retry
   or resume it follows leaves no download counted as active (#69).
+- `pause --all` pauses every running download as `pause` pauses one, and counts each
+  under Paused; `resume --all` resumes them (#45).
 
 ### The event stream
 
@@ -99,9 +101,10 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
 ### The commands
 
 - `download` with a URL, `-o`, `-i` and `--watch`; `list`; `info`; `pause`, `resume`,
-  `cancel` and `retry`; `resume --all`, `retry --all` and `verify --all`; `verify`
-  with `--expected-sha256`; `flush` and `flush --all`; `service start`, `stop`,
-  `restart` and `status`; `--version` (#18); shell completion.
+  `cancel` and `retry`; `pause --all`, `resume --all`, `retry --all` and
+  `verify --all`; `verify` with `--expected-sha256`; `flush` and `flush --all`;
+  `service start`, `stop`, `restart` and `status`; `--version` (#18); shell
+  completion.
 - The help prints as written, with no `[]` or `<bool>` (#17).
 - In colour, the hint after `download` shows every `<ID>` in the same cyan (#59).
 - A URL, a file name or an error text prints as written: a `[hd]` in it is kept
@@ -140,6 +143,9 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
   the URLs' file names (#53), in the folder the app runs in (#37).
 - A file name or an error text that ends in a backslash prints with one, as in the
   CLI (#58).
+- A file name, URL, path, status, error text or typed argument prints as written: a
+  `[hd]` in it is kept, and its `list` shows each status in its brackets, as
+  `[downloading ]` (#48).
 - Its `list` gives a total it does not know as `Unknown` (#58).
 - Its `clear` empties the output area, as Ctrl+L does (#66).
 - Its `exit`, `quit` and `q`, in any case, leave it (#80).
@@ -211,8 +217,6 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
 
 | Issue | What is broken |
 |-------|----------------|
-| #45 | `pause --all` skips every running download and pauses none. |
-| #48 | The interactive app drops text in square brackets: its `list` shows no status, and a file name or error text loses its `[..]` parts. |
 | #50 | `flush` and the `--all` commands never ask for confirmation; `flush --all` leaves running downloads without their records. |
 
 ### Found while these docs were brought up to the code
