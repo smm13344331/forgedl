@@ -551,10 +551,10 @@ loads no Typer. The CLI and the app put a file name, a URL or an error text into
 markup through `markup.escape`, so a `[hd]` in it is kept and a backslash at its end
 prints once (#17, #44, #58).
 
-A destination is the client's: `add` resolves a relative path against the folder the
-client runs in and sends it absolute, since the service runs in a folder of its own
-(section 6.3). `download` without `--output`, in the CLI or the app, sends the URL's
-file name in that folder (`default_output_path`).
+A destination is the client's: `add` expands a leading `~` to the home folder, resolves
+a relative path against the folder the client runs in and sends it absolute, since the
+service runs in a folder of its own (section 6.3). `download` without `--output`, in
+the CLI or the app, sends the URL's file name in that folder (`default_output_path`).
 
 ### `download --watch`
 

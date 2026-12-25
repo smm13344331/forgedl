@@ -142,6 +142,21 @@ class TestRequests:
             ("ADD_DOWNLOAD", {"url": "https://example.com/a.bin", "output_path": "/d/../a.bin"})
         ]
 
+    def test_add_names_a_home_path_in_the_home_folder(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A leading ``~`` is the home folder, not a folder named ``~`` in
+        this one."""
+        home = tmp_path / "home"
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.chdir(tmp_path)
+        wire = Wire(ADD_DOWNLOAD=ok({"download_id": 7}))
+        added = api.ServiceAPI(wire).add("https://example.com/a.bin", Path("~/x.bin"))
+        assert added.output_path == home / "x.bin"
+        assert wire.sent == [
+            ("ADD_DOWNLOAD", {"url": "https://example.com/a.bin", "output_path": f"{home}/x.bin"})
+        ]
+
     async def test_the_async_add_names_a_relative_path_in_this_folder(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -613,7 +628,10 @@ class TestTheAppUsesTheAPI:
     ) -> None:
         """#37: the app's download sends an absolute path in the folder it runs
         in, not the service's: with no -o the URL's file name, a relative -o
-        resolved there, an absolute one as given; and -i names each URL's file."""
+        resolved there, an absolute one as given, a ``~`` one in the home
+        folder; and -i names each URL's file."""
+        home = tmp_path / "home"
+        monkeypatch.setenv("HOME", str(home))
         monkeypatch.chdir(tmp_path)
         (tmp_path / "urls.txt").write_text(
             "https://example.com/c.bin\nhttps://example.com/d/e.bin\n"
@@ -623,6 +641,7 @@ class TestTheAppUsesTheAPI:
             "download https://example.com/b.bin",
             "download https://example.com/b.bin -o sub/rel.bin",
             "download https://example.com/b.bin -o /abs/x.bin",
+            "download https://example.com/b.bin -o ~/x.bin",
             "download -i urls.txt",
         ):
             assert "Added" in (await self._run(wire, text)).plain
@@ -630,6 +649,7 @@ class TestTheAppUsesTheAPI:
             f"{tmp_path}/b.bin",
             f"{tmp_path}/sub/rel.bin",
             "/abs/x.bin",
+            f"{home}/x.bin",
             f"{tmp_path}/c.bin",
             f"{tmp_path}/e.bin",
         ]

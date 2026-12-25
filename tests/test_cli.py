@@ -1867,8 +1867,12 @@ class TestDestinationFolder:
             (["-o", "sub/../rel.bin"], "{here}/sub/../rel.bin"),
             ([], "{here}/a.bin"),
             (["-o", "/abs/x.bin"], "/abs/x.bin"),
+            # A '~' the shell left as written (quoted, or after '=') is the
+            # home folder, not a folder named '~' here.
+            (["-o", "~/x.bin"], "{home}/x.bin"),
+            (["--output=~/x.bin"], "{home}/x.bin"),
         ],
-        ids=["relative", "dot-dot", "default", "absolute"],
+        ids=["relative", "dot-dot", "default", "absolute", "home", "home-after-equals"],
     )
     def test_download_sends_an_absolute_path(
         self,
@@ -1879,13 +1883,15 @@ class TestDestinationFolder:
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        home = tmp_path / "home"
+        monkeypatch.setenv("HOME", str(home))
         monkeypatch.chdir(tmp_path)
         result = CliRunner().invoke(
             cli.app, ["download", "https://example.com/d/a.bin", *options]
         )
 
         assert result.exit_code == 0, result.output
-        expected = path.format(here=tmp_path)
+        expected = path.format(here=tmp_path, home=home)
         assert [params["output_path"] for params in sent] == [expected]
         assert f"→  {expected}" in result.output
 

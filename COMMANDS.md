@@ -78,8 +78,10 @@ forgedl download https://example.com/file.zip --watch
 - Without `--output`, the file is named after the URL's last path segment
   (`file.zip`), or `download.bin` when the URL has none, in the folder the command
   runs in. A relative `--output` path is resolved against that folder too, never the
-  folder the service was started from; an absolute one is used as given. The service
-  gets the absolute path, and `list` and `info` show it.
+  folder the service was started from; an absolute one is used as given. A path that
+  starts with `~` names the home folder, also when the shell leaves the `~` as written
+  (`--output=~/file.zip`). The service gets the absolute path, and `list` and `info`
+  show it.
 - The command prints one line per URL: `Submitted ID 3: URL → PATH`, with the absolute
   path, or `Failed` with the reason. If any URL failed, it exits 1, and `--watch` does
   not start.

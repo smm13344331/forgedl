@@ -552,9 +552,11 @@ def _add(url: str, output_path: Path | None, site: SiteRequest | None = None) ->
     if output_path is not None:
         # The service runs in a folder of its own, so a relative path would
         # be read against that one: it goes as the sender's absolute path.
+        # A leading ``~`` names the home folder, as it would in a shell, so
+        # it is expanded first rather than read as a folder named ``~``.
         # ``absolute`` keeps any ``..``, so the path names what opening it
         # from here would.
-        output_path = Path(output_path).absolute()
+        output_path = Path(output_path).expanduser().absolute()
         params["output_path"] = str(output_path)
     _site_params(params, site)
 
@@ -674,9 +676,9 @@ class ServiceAPI:
     ) -> Added:
         """Add a download of ``url``; the service starts it at once.
 
-        A relative ``output_path`` is resolved against the folder this runs
-        in, not the service's: the request and the result name the absolute
-        path. With no ``output_path`` the request names none and the service
+        A leading ``~`` in ``output_path`` names the home folder, and a
+        relative path is resolved against the folder this runs in, not the
+        service's: the request and the result name the absolute path. With no ``output_path`` the request names none and the service
         picks (the CLI and the interactive app pass
         :func:`default_output_path`). ``site`` is what a
         browser hands over with it (its cookies, referer and user agent),
