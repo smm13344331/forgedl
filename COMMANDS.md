@@ -432,9 +432,11 @@ Ask the service to stop, and wait for it to go.
 - `-t`, `--timeout FLOAT`: how many seconds the service lets its running downloads
   finish (default 5, 0 or more; `inf` and `nan` are refused with exit code 2, as a
   negative number is). It then pauses the rest and exits. The command waits
-  that long and 2 seconds more for the service to go. A stop sent while another one
-  waits can shorten the service's wait, never lengthen it: `forgedl service stop -t
-  0` stops a service that a `service stop -t 30` still waits on at once.
+  that long and up to 30 seconds more for the service to go, since pausing many
+  downloads takes seconds on a busy machine; it ends as soon as the service has
+  gone. A stop sent while another one waits can shorten the service's wait, never
+  lengthen it: `forgedl service stop -t 0` stops a service that a
+  `service stop -t 30` still waits on at once.
 
 A download the stop paused goes on with `forgedl resume ID` once a service runs
 again; the service does not resume it by itself. When the service is still running
@@ -451,10 +453,10 @@ Stop the service if it runs, then start a new one. It never starts a second serv
 while the first is still running.
 
 - `-t`, `--timeout FLOAT`: how many seconds to wait for each step (default 10, 0 or
-  more): the stop, as `service stop --timeout` (the command waits 3 seconds more for
-  the service to go), then the new service's start, which waits at least 10 seconds,
-  as `service start`, so `-t 0` pauses running downloads at once and still starts the
-  new service.
+  more): the stop, as `service stop --timeout` (the command waits up to 30 seconds
+  more for the service to go), then the new service's start, which waits at least 10
+  seconds, as `service start`, so `-t 0` pauses running downloads at once and still
+  starts the new service.
 - `--log-level LEVEL`: as for `service start`: `forgedl service restart --log-level
   debug` brings a running service back with a debug log.
 

@@ -1499,7 +1499,7 @@ def service_restart(
     if api.is_running(lifecycle):
         console.print("[yellow]Stopping existing service...[/]")
         try:
-            api.stop_service(timeout, lifecycle, grace=api.RESTART_STOP_GRACE)
+            api.stop_service(timeout, lifecycle)
         except api.ShutdownFailed as exc:
             console.print("[red]Error:[/] Failed to send shutdown request.")
             raise typer.Exit(code=1) from exc

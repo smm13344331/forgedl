@@ -939,9 +939,10 @@ These are apart:
   more. The service and its downloads go on.
 - `forgedl service stop` sends `SHUTDOWN` with its `--timeout` (5 s), the service's
   wait for running downloads (section 6.1), and waits for the socket to close: that
-  long and 2 seconds more (`STOP_GRACE`), so it never gives up while the service still
-  waits. `service restart` does the same with its own `--timeout` (10 s) and 3 seconds
-  more (`RESTART_STOP_GRACE`) before it starts a new service, whose start waits that
+  long and up to 30 seconds more (`STOP_GRACE`), so it never gives up while the
+  service still waits or pauses the rest, which takes seconds on a busy machine (nine
+  downloads took up to 7 s at a load of 11, #69). `service restart` does the same with
+  its own `--timeout` (10 s) before it starts a new service, whose start waits that
   long too, and at least `START_TIMEOUT` (10 s, `service start`'s). A download the stop
   paused stays paused until `forgedl resume` (#39).
 

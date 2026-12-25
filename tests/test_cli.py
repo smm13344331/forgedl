@@ -971,7 +971,7 @@ class TestServiceRestart:
         result = CliRunner().invoke(cli.app, ["service", "restart", *args])
 
         assert result.exit_code == 0, result.output
-        assert stops == [(sent, api.RESTART_STOP_GRACE)]
+        assert stops == [(sent, api.STOP_GRACE)]
         assert starts == [start_wait]
 
 

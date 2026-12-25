@@ -287,6 +287,11 @@ is made.
   4.5 MB and the app showed 10.2%, since a download in chunks writes its own bytes
   only once it completes. They now give the sum of its chunks' bytes, as the event
   stream does (#69).
+- `service stop` and `service restart` wait up to 30 seconds past their `--timeout`
+  for the service to go: they gave it 2 seconds (a restart 3), so on a busy machine
+  `service stop -t 2` with nine running downloads said `Service did not stop within
+  timeout.` and exited 1, and `restart` started no service, though the service paused
+  them all and exited seconds later (#69).
 - In the interactive app, `download URL`, a pasted URL and each URL of
   `download -i FILE`, without `-o`, save under the URL's file name, as `forgedl
   download URL` does: each failed at once with `File already exists and cannot be
