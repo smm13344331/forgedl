@@ -145,7 +145,8 @@ forgedl info DOWNLOAD_ID
 Show one download: its ID, URL, destination, status, bytes downloaded (so far, while
 it runs), total (`Unknown` when the server did not say and the download has not
 completed; a completed download's total is its file's size), its error (`None` when
-it has none), and when it was created and last updated. A verified download also
+it has none), and when it was created and last updated (a verify that changed its
+result, as one that failed a changed file, updates it). A verified download also
 shows when it was verified, its SHA-256 and size, and whether it matched an expected
 checksum. One whose last verify failed shows `Status: FAILED` under `Verification:`,
 the verification error, the expected SHA-256 the download keeps, if it has one
@@ -228,7 +229,9 @@ forgedl resume [OPTIONS] [DOWNLOAD_ID]
 
 Resume a paused download. The chunks it finished are kept, and an unfinished chunk
 goes on after the bytes it kept, when the server's file has not changed (see
-[ARCHITECTURE.md](ARCHITECTURE.md#55-resuming-a-download)).
+[ARCHITECTURE.md](ARCHITECTURE.md#55-resuming-a-download)). A download paused in one
+stream from a server with no byte ranges and no ETag or Last-Modified starts over, as
+`retry` starts it: its partial file is written over once the server sends the file.
 
 A download whose destination another pending, downloading or paused download saves to
 is not resumed: `Cannot resume: PATH is already the destination of download 4
@@ -467,9 +470,13 @@ Say whether the service runs:
 
 - `RUNNING`, with its process ID, whether it holds its lock, how many downloads it is
   running, and that it answered;
+- `STOPPING`, while a `service stop` or `service restart` waits for its running
+  downloads: its process ID, how many downloads it is running, how many seconds
+  more it waits for them before it pauses the rest, and that
+  `forgedl service stop -t 0` pauses them now;
 - `STOPPED`, when nothing listens on its socket;
 - `UNRESPONSIVE`, when its socket accepts a connection but the service does not
-  answer that it runs, with the error and whether the socket file exists.
+  answer, with the error and whether the socket file exists.
 
 Each ends with the `CLI version` line, the installed version, as `forgedl --version`
 prints it.

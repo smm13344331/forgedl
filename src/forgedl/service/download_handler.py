@@ -156,8 +156,10 @@ class DownloadService:
         # Configuration
         self.config: DownloadConfig | None = None
 
-        # Running flag
+        # Running flag: False once a stop began, while it waits for the running
+        # downloads until ``stop_deadline``.
         self.running = True
+        self.stop_deadline: StopDeadline | None = None
 
     async def initialize(self) -> None:
         """Initialize the service components.
@@ -509,9 +511,17 @@ class DownloadService:
                 self.lifecycle.release_database_lock()
 
     def health(self, params: dict) -> dict:
-        """Handle HEALTH request."""
+        """Handle HEALTH request.
+
+        While a stop waits for the running downloads, ``running`` is False,
+        ``stopping`` True and ``stop_in`` the seconds left until it pauses the
+        rest; a later stop can bring that closer (:class:`StopDeadline`).
+        """
+        deadline = self.stop_deadline
         return {
             "running": self.running,
+            "stopping": not self.running,
+            "stop_in": None if deadline is None else deadline.remaining(),
             "pid": os.getpid(),
             "lock_fd": self.lifecycle.get_lock_fd() is not None,
             "active_downloads": len(self.download_tasks),
@@ -623,7 +633,7 @@ class DownloadService:
     ) -> asyncio.Task:
         """Run ``download`` in a task of its own, held in :attr:`download_tasks`
         until it ends (``owns_partial_file``: as the downloader's, the file at
-        its destination being its own, as a retry finds it).
+        its destination being its own, as a retry or a resume finds it).
 
         A task cancelled before it first runs (a cancel or a pause handled in
         the same turn of the loop as the retry or resume that started it)
@@ -880,7 +890,12 @@ class DownloadService:
         if site is not None:
             self._sites[download.id] = site
 
-        self._start_task(download, self.config or DownloadConfig())
+        # A download paused in one stream with no ETag or Last-Modified keeps
+        # its own partial file at its destination, which it starts over (#69).
+        _, own = _unresumable_file(download)
+        self._start_task(
+            download, self.config or DownloadConfig(), owns_partial_file=own
+        )
 
         download.status = DOWNLOAD_COMMANDS[DownloadCommand.RESUME].target
         self.database.update_download(download)
@@ -1078,6 +1093,7 @@ class DownloadService:
             deadline.remaining(),
         )
 
+        self.stop_deadline = deadline
         self.running = False
 
         # Wait for active downloads.
@@ -1332,24 +1348,31 @@ class DownloadService:
         """Persist a download record, coalescing reads for repeat verification.
 
         The download record is the authoritative source of truth, so this is the
-        only place that writes verification results. The ``update_at`` timestamp
-        is bumped only when a verification value actually changes so repeated
-        verifications of an already-verified file are idempotent reads rather
-        than redundant writes.
+        only place that writes verification results. The ``updated_at``
+        timestamp is bumped only when a verification value actually changes
+        (``info``'s Updated, #69), so repeated verifications of an
+        already-verified file are idempotent reads rather than redundant writes.
         """
         if not self.database:
             return
 
+        current = self.database.get_download(download.id)
+        changed = current is None or _verification_values(
+            current
+        ) != _verification_values(download)
+
         # Avoid redundant writes when re-verifying an already verified file:
         # only when no verification value changed, so a pass in the same second
         # as an earlier one still replaces a failure recorded between them.
-        if download.status == DownloadStatus.VERIFIED and download.verified_at is not None:
-            current = self.database.get_download(download.id)
-            if current is not None and _verification_values(
-                current
-            ) == _verification_values(download):
-                return
+        if (
+            not changed
+            and download.status == DownloadStatus.VERIFIED
+            and download.verified_at is not None
+        ):
+            return
 
+        if changed:
+            download.updated_at = int(time.time())
         self._with_shared_lock(lambda: self.database.update_download(download))
         event_type = _STATUS_EVENTS.get(download.status)
         if event_type is not None:
@@ -1527,9 +1550,12 @@ class DownloadService:
                     skipped += 1
                     continue
 
-            # Try to schedule resume
+            # Try to schedule resume; its own partial file, as resume_download.
             try:
-                self._start_task(download, self.config or DownloadConfig())
+                _, own = _unresumable_file(download)
+                self._start_task(
+                    download, self.config or DownloadConfig(), owns_partial_file=own
+                )
 
                 download.status = DOWNLOAD_COMMANDS[DownloadCommand.RESUME].target
                 self.database.update_download(download)
@@ -1875,17 +1901,17 @@ def _no_file_reason(download: Download) -> str | None:
 
 
 def _unresumable_file(download: Download) -> tuple[Path | None, bool]:
-    """The file with bytes at ``download``'s destination that a retry cannot
-    resume, the download having no ETag or Last-Modified to check it with,
-    and whether it is the download's own partial file; ``(None, False)`` when
-    there is no such file.
+    """The file with bytes at ``download``'s destination that a retry or a
+    resume cannot resume, the download having no ETag or Last-Modified to
+    check it with, and whether it is the download's own partial file;
+    ``(None, False)`` when there is no such file.
 
     The download's own is the one its record's downloaded bytes say it
-    wrote, as a transfer cancelled or cut part-way leaves it: the retry
-    starts the file over, as it would have done with no file there, and the
-    downloader writes over it only once the server sends the file, so a link
-    that no longer serves leaves it as it was (#69). Any other, as a file of
-    the user's, is never overwritten.
+    wrote, as a transfer cancelled, paused or cut part-way leaves it: the
+    retry or the resume starts the file over, as it would have done with no
+    file there, and the downloader writes over it only once the server sends
+    the file, so a link that no longer serves leaves it as it was (#69). Any
+    other, as a file of the user's, is never overwritten.
     """
     path = download.output_path
     if not path or download.etag or download.last_modified or not path.exists():

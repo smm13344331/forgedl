@@ -545,6 +545,43 @@ def test_repeated_verification_requests(svc):
     assert reloaded.verified_at == first_verified_at
 
 
+def _set_updated_at(svc, when: int) -> None:
+    record = svc.database.get_download(1)
+    record.updated_at = when
+    svc.database.update_download(record)
+
+
+def test_a_verify_that_changes_the_record_moves_its_updated_at(svc):
+    """#69: download a file, verify it, change a byte, verify it again (now
+    failed): ``info``'s Updated still showed the download's own time, though
+    each verify changed the record. A verify that changes a verification value
+    moves it; one that changes nothing leaves it."""
+    payload = b"the file as it was downloaded"
+    download = _make_download(
+        svc, "moved.bin", payload, status=DownloadStatus.COMPLETED
+    )
+    path = download.output_path
+    _set_updated_at(svc, 1000)
+    started = int(time.time())
+
+    passed = svc.verify_download({"download_id": 1})
+    after_pass = svc.database.get_download(1).updated_at
+    _set_updated_at(svc, 1000)
+    path.write_bytes(b"X" + payload[1:])
+    failed = svc.verify_download({"download_id": 1})
+    after_fail = svc.database.get_download(1).updated_at
+    _set_updated_at(svc, 1000)
+    again = svc.verify_download({"download_id": 1})
+    after_same_failure = svc.database.get_download(1)
+
+    assert passed["verified"] is True and failed["verified"] is False
+    assert again["verified"] is False
+    assert after_pass >= started
+    assert after_fail >= started
+    assert after_same_failure.status == DownloadStatus.FAILED
+    assert after_same_failure.updated_at == 1000
+
+
 # ---------------------------------------------------------------------------
 # 12. Existing destination files remain untouched.
 # ---------------------------------------------------------------------------

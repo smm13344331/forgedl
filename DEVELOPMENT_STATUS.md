@@ -72,13 +72,14 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
 - `service stop` and `service restart` succeed while downloads run: the service lets
   them finish for the command's `--timeout` (5 s for `stop`, 10 s for `restart`),
   pauses the rest and exits, and the command waits for it; `resume` goes on with a
-  paused one (#39).
+  paused one (#39). Meanwhile `service status` says `STOPPING` and how long the wait
+  has left (#69).
 - `pause`, `resume`, `cancel` and `retry` refuse a download in a state that does not
   allow them, and change nothing (#15).
 - `cancel` of a running download leaves it cancelled, with `Cancelled by user`, and
   `retry` starts it again; `pause` of one leaves it paused, to resume (#38). From a
-  server with no byte ranges and no ETag or Last-Modified, `retry` starts its partial
-  file over (#69). A cancel or pause handled in the same turn of the loop as the retry
+  server with no byte ranges and no ETag or Last-Modified, `retry` and `resume` start
+  its partial file over (#69). A cancel or pause handled in the same turn of the loop as the retry
   or resume it follows leaves no download counted as active (#69).
 
 ### The event stream
@@ -153,6 +154,10 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
   `output-dir` or "Ask each time" (a small window with ForgeDL's folder, recent folders
   and the desktop's folder dialog; Cancel sends nothing, and a download the switch took
   stays the browser's).
+- The popup changes its rows in place as progress comes, up to five times a second: a
+  row's Pause or Resume button stays the same while its download is listed, so a
+  click on it is not lost to a redraw, and the end-to-end test clicks the button it
+  found before a redraw (#94).
 - In one Downloads folder for both (the default), a download the switch takes keeps
   the browser's name (ForgeDL takes the browser's path, beside its `.part` or
   `.crdownload`), and when the browser finishes first ForgeDL's copy is dropped and the
