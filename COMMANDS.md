@@ -402,6 +402,11 @@ When this version has none (a version not released, or not signed), the command 
 how to load the extension in Firefox until it restarts (about:debugging). With no browser
 found, it exits with code 1.
 
+A Chrome-family browser installed as a snap (Ubuntu's Chromium is one) runs no helper from
+outside its snap, so the command does not register the helper with it and says so; with no
+other browser left, it exits with code 1. A browser installed as a Flatpak is not found.
+See README's [Installing It](README.md#installing-it).
+
 ```
 $ forgedl browser install -b firefox -b chromium
 Registered ForgeDL's helper with Firefox: /home/user/.mozilla/native-messaging-hosts/forgedl.json

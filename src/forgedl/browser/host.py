@@ -26,11 +26,13 @@ true, ...}``, or ``{"id": N, "ok": false, "error": TEXT}``. The commands:
   ``resumed`` or ``active`` (it was running already).
 - ``pause``, ``resume``: one download (``download_id``); a resume of a failed
   or cancelled download retries it.
-- ``downloads``: every download, as the popup shows them.
+- ``downloads``: the downloads, as the popup shows them, and their ``total``.
+  When they pass a message's 1 MiB, the oldest that are not being fetched are
+  left out (:func:`listing`).
 - ``watch``: the same, then again each time they change (at most 5 times a
-  second), as ``{"event": "downloads", "downloads": [...]}``, until the
-  browser closes the connection. ``{"event": "service", "running": false}``
-  says the service went; the helper starts it again.
+  second), as ``{"event": "downloads", "downloads": [...], "total": N}``,
+  until the browser closes the connection. ``{"event": "service", "running":
+  false}`` says the service went; the helper starts it again.
 - ``choose_folder``: the desktop's folder dialog (zenity or kdialog), from
   ``start``: ``{"folder": PATH}``, or ``{"cancelled": true}``.
 - ``withdraw``: the browser finished a download it handed over before ForgeDL
@@ -72,6 +74,8 @@ logger = logging.getLogger(__name__)
 # The largest message a browser takes from a helper is 1 MiB; ForgeDL's
 # requests are far smaller, so a longer one is refused.
 MAX_MESSAGE = 1024 * 1024
+# What a list of downloads leaves of a message for its other fields.
+ENVELOPE = 1024
 
 # How long ``add`` with ``confirm`` waits for ForgeDL to start fetching.
 CONFIRM_TIMEOUT = 20.0
@@ -284,6 +288,29 @@ def row(download) -> dict:
     }
 
 
+def listing(downloads) -> dict:
+    """The popup's rows of ``downloads`` that fit in one message
+    (``downloads``), and how many downloads there are (``total``).
+
+    A browser takes no message over 1 MiB from its helper, which some 3,500
+    rows pass. The rows go in this order until the message is full: those
+    being fetched (the popup's summary counts them and adds up their speed),
+    then the newest; the oldest are left out.
+    """
+    rows = sorted(
+        (row(d) for d in downloads),
+        key=lambda r: (r["status"] not in ACTIVE, -r["id"]),
+    )
+    room = MAX_MESSAGE - ENVELOPE - 2  # the list's brackets
+    kept = []
+    for one in rows:
+        size = len(json.dumps(one, separators=(",", ":"))) + 1  # and a comma
+        if size <= room:
+            kept.append(one)
+            room -= size
+    return {"downloads": kept, "total": len(rows)}
+
+
 class Host:
     """One connection from the browser: its requests, its replies and its watch.
 
@@ -335,6 +362,9 @@ class Host:
                     self.send(reply)
                 except (OSError, ValueError):
                     return 0  # the browser went
+                except ProtocolError as exc:
+                    logger.warning("Closing: %s", exc)
+                    return 1
         finally:
             self.close()
 
@@ -561,7 +591,7 @@ class Host:
 
     def _downloads(self, message: dict) -> dict:
         self._ensure_service()
-        return {"downloads": [row(d) for d in self._service.list_downloads()]}
+        return listing(self._service.list_downloads())
 
     def _watch_command(self, message: dict) -> dict:
         if self._watch is None:
@@ -607,6 +637,12 @@ class Host:
                 self._follow(stream)
             except (OSError, ValueError):
                 return  # the browser went
+            except ProtocolError as exc:
+                # A list fits (listing); should a message not, the browser's
+                # log and the popup say why the watch ended.
+                logger.warning("The watch stopped: %s", exc)
+                self._notify({"ok": False, "error": f"ForgeDL's list stopped: {exc}"})
+                return
             finally:
                 stream.disconnect()
             if not self._closed.is_set():
@@ -632,7 +668,7 @@ class Host:
                 self.send({
                     "event": "downloads",
                     "running": True,
-                    "downloads": [row(d) for d in state.ordered()],
+                    **listing(state.ordered()),
                 })
                 sent_at, dirty = now, False
 

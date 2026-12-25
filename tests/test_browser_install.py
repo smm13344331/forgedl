@@ -137,6 +137,64 @@ def test_install_registers_with_each_installed_browser_and_opens_it(
     assert f"Choose the folder {browser.extension_dir()}" in text
 
 
+def _snap(tmp_path: Path, name: str) -> Path:
+    """A command as snapd makes one in /snap/bin: a link to its launcher."""
+    launcher = _program(tmp_path, "snap")
+    command = tmp_path / "bin" / name
+    command.symlink_to(launcher)
+    return command
+
+
+def test_a_chrome_family_snap_is_told_apart(places, tmp_path):
+    chromium = setup.by_keys(["chromium"])[0]
+    assert setup.snap_program(chromium) is None
+    _program(tmp_path, "chromium-browser")
+    assert setup.snap_program(chromium) is None, "a Chromium of its own"
+
+    # Ubuntu's chromium-browser only starts the snap.
+    wrapper = tmp_path / "bin" / "chromium-browser"
+    wrapper.write_text('#!/bin/sh\nexec /snap/bin/chromium "$@"\n')
+    assert setup.snap_program(chromium) == str(wrapper)
+    command = _snap(tmp_path, "chromium")
+    assert setup.snap_program(chromium) == str(command)
+
+    _snap(tmp_path, "firefox")
+    assert setup.snap_program(setup.by_keys(["firefox"])[0]) is None, (
+        "Firefox's snap starts a helper through the desktop's portal"
+    )
+
+
+def test_install_does_not_register_a_chrome_family_snap(places, tmp_path, monkeypatch):
+    (places.home / ".mozilla").mkdir()
+    _program(tmp_path, "firefox")
+    command = _snap(tmp_path, "chromium")
+    monkeypatch.setattr(setup, "launch", lambda argv: pytest.fail("opened a browser"))
+
+    result = runner.invoke(app, ["browser", "install", "--no-open"])
+
+    assert result.exit_code == 0, result.output
+    text = " ".join(result.output.split())
+    assert f"Chromium is a snap ({command})" in text
+    assert "ForgeDL's helper was not registered with it" in text
+    assert "Registered ForgeDL's helper with Chromium" not in text
+    assert "Registered ForgeDL's helper with Firefox" in text
+    assert not places.manifest(setup.by_keys(["chromium"])[0]).exists()
+    assert places.manifest(setup.by_keys(["firefox"])[0]).is_file()
+
+
+def test_install_with_only_a_snap_fails(places, tmp_path, monkeypatch):
+    _snap(tmp_path, "chromium")
+    monkeypatch.setattr(setup, "launch", lambda argv: pytest.fail("opened a browser"))
+    for argv in (["browser", "install"], ["browser", "install", "-b", "chromium"]):
+        result = runner.invoke(app, argv)
+        assert result.exit_code == 1, result.output
+        text = " ".join(result.output.split())
+        assert "Chromium is a snap" in text
+        assert "No browser here can start ForgeDL's helper" in text
+    assert not places.manifest(setup.by_keys(["chromium"])[0]).exists()
+    assert not places.helper.exists()
+
+
 def test_install_without_a_browser_fails(places):
     result = runner.invoke(app, ["browser", "install"])
     assert result.exit_code == 1

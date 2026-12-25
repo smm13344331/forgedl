@@ -41,7 +41,9 @@ extension may start it: each browser's manifest for it (`forgedl browser install
 - **Ask each time.** Cancel in the window sends nothing to ForgeDL. A browser download the switch took over stays the
   browser's, which goes on downloading it.
 - **The popup** keeps one connection to the helper, which follows the service's event stream and sends the downloads
-  again when they change, at most five times a second.
+  again when they change, at most five times a second. A browser takes no message over 1 MiB from a helper (some 3,500
+  rows): the helper sends those being fetched, then the newest, with the total, and the popup says how many older ones
+  it leaves out.
 
 ## Checking it
 

@@ -159,6 +159,13 @@ of them):
 `--no-open` only registers the helper. Firefox's install prompt says the extension can read
 your data on all websites: it needs that to read a site's cookies (see below).
 
+**Snap and Flatpak browsers.** A Chrome-family browser installed as a snap, such as
+Ubuntu's Chromium, runs no helper from outside its snap, so it cannot use the extension:
+`forgedl browser install` does not register the helper with it and says so. Install that
+browser from its maker's package (a `.deb` or `.rpm`), or use Firefox, whose snap starts
+the helper through the desktop's portal. A browser installed as a Flatpak keeps the helper
+out of its sandbox too, and the command does not look for one.
+
 New versions of the extension come with forgedl's own updates. After an update, run
 `forgedl browser install` again; in the Chrome family it is enough to click the
 extension's reload button on the extensions page, or to restart the browser. The popup
@@ -180,6 +187,9 @@ extensions page.
   before ForgeDL could start, the browser's file is kept and ForgeDL's copy dropped.
 - **The ForgeDL button** in the toolbar opens a popup of ForgeDL's downloads, live, with
   their progress, **Pause** and **Resume**, and the last hand-overs: added, or the error.
+  With thousands of downloads (some 3,500, more than one message to the browser
+  carries), it shows those being fetched and the newest, and says how many older ones
+  it leaves out; `forgedl list` shows them all.
 - **Where files are saved.** In ForgeDL's folder, its `output-dir` setting (`download_dir`
   in `config.toml`, see [Configuration](#configuration); when it is not set, the desktop's
   Downloads folder). The settings page's other choice is **Ask each time**: a small

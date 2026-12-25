@@ -80,6 +80,14 @@ is made.
 - The interactive app's `list` gives a total it does not know as `Unknown`, as the
   CLI's `info` does: a download that failed before its size came showed
   `0/None bytes` (#58).
+- The browser extension's popup shows the downloads being fetched and the newest
+  when ForgeDL holds more than one message to the browser can carry (1 MiB, some
+  3,500 downloads), and says how many older ones it leaves out; it stayed empty, with
+  no error (#61).
+- `forgedl browser install` no longer says it registered the helper with a
+  Chrome-family browser installed as a snap, such as Ubuntu's Chromium, which reads
+  no manifest outside its snap and cannot start the helper: it says so instead, and
+  README names the snap and Flatpak limit (#61).
 - The test that progress reaches the client within 250 ms judges the 95th percentile
   of the changes it measures, with a ceiling of 1 s for the slowest, so one slow
   sample on a busy shared CI runner no longer fails it (#52).

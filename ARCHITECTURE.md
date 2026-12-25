@@ -578,7 +578,10 @@ extension (browser/extension/)  --native messaging (stdin/stdout)-->  helper
   machine's byte order, then UTF-8 JSON. Its commands: `hello`, `add`, `pause`,
   `resume` (a failed download is retried), `downloads`, `watch` (the downloads,
   then again on each change of the service's event stream, at most five times a
-  second), `choose_folder` (zenity or kdialog) and `withdraw`. Each command that
+  second), `choose_folder` (zenity or kdialog) and `withdraw`. A browser takes no
+  message over 1 MiB from its helper, so `downloads` and `watch` send the rows
+  that fit (`host.listing`: those being fetched, then the newest) and the
+  `total`; the popup says how many it leaves out. Each command that
   needs the service starts it first when it is not running
   (`api.start_service`). `add` picks the path: the folder given, else ForgeDL's
   `output-dir` (`download_dir` in `config.toml`, else the desktop's Downloads
@@ -608,7 +611,11 @@ extension (browser/extension/)  --native messaging (stdin/stdout)-->  helper
   allows only the extension's id (`forgedl.browser.GECKO_ID`, and `CHROME_ID`,
   which the manifest's `key` fixes). No network port is opened. The command then
   opens the extension: the signed file in Firefox (from the wheel, the data
-  folder, or the release's assets), the extensions page in the Chrome family.
+  folder, or the release's assets), the extensions page in the Chrome family. A
+  Chrome-family browser whose program runs a snap (`install.snap_program`:
+  snapd's launcher, or a script that starts `/snap/bin/...`) reads manifests
+  only in its own folder and runs the helper confined, so it is not registered,
+  and the command says why. A Flatpak browser is not found.
 - **The site request** (`forgedl.site_request.SiteRequest`): the site's cookies,
   the referring page and the user agent of one download. `ADD_DOWNLOAD`,
   `RESUME_DOWNLOAD` and `RETRY_DOWNLOAD` take it as `site`; a malformed one is

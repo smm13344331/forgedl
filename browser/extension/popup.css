@@ -12,7 +12,7 @@ header, footer {
   padding: 10px 12px;
 }
 header strong { font-size: 14px; }
-.service, footer, .notice, #handovers { color: GrayText; font-size: 12px; }
+.service, footer, .notice, #handovers, .more { color: GrayText; font-size: 12px; }
 .notice, #handovers {
   margin: 0;
   padding: 0 12px 8px;
