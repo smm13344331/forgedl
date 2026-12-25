@@ -75,6 +75,8 @@ class EventStream:
     """
 
     QUEUE_LIMIT = 1000
+    # How long close() waits, in all, for the writers to send what is queued.
+    CLOSE_WAIT = 0.5
 
     def __init__(
         self, snapshot: Callable[[], Snapshot], queue_limit: int | None = None
@@ -164,9 +166,24 @@ class EventStream:
             )
 
     async def close(self) -> None:
-        """Stop every subscriber's writer task."""
+        """Stop every subscriber's writer task, once it has sent the frames
+        queued for it, or after :attr:`CLOSE_WAIT` in all.
+
+        A stop publishes the record of each download it paused just before
+        it closes the stream: a client that misses them took the downloads
+        for running still."""
         subscribers = list(self._subscribers.items())
         self._subscribers.clear()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.CLOSE_WAIT
+        for _key, subscriber in subscribers:
+            while (
+                not subscriber.queue.empty()
+                and subscriber.task is not None
+                and not subscriber.task.done()
+                and loop.time() < deadline
+            ):
+                await asyncio.sleep(0.01)
         for key, subscriber in subscribers:
             _report_drops(key, subscriber, "the stream closed")
             if subscriber.task is not None:

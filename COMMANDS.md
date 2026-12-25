@@ -88,6 +88,11 @@ forgedl download https://example.com/file.zip --watch
   Any other path that starts with `~` is a name like any other, as in the shell:
   `-o ~tmp.bin` saves `~tmp.bin` in the command's folder, unless a user is named
   `tmp.bin`. The service gets the absolute path, and `list` and `info` show it (#37).
+- Run from a folder that was deleted under the shell, without `--output` or with a
+  relative one, the command adds nothing and exits 1 with one line,
+  `Error: The current folder no longer exists: run from a folder that exists, or give
+  -o an absolute path.`, before it starts the service; an absolute `--output` still
+  works (#90).
 - The command prints one line per URL: `Submitted ID 3: URL → PATH`, with the absolute
   path, or `Failed` with the reason. If any URL failed, it exits 1, and `--watch` does
   not start.
@@ -110,13 +115,17 @@ forgedl download https://example.com/file.zip --watch
   in the folder is treated as above (#54).
 
 With `--watch` (`-w`), Ctrl+C stops watching and the downloads go on in the
-background. If the service closes the connection, the watch stops and says so. The
-watch reads the service's event stream, the same one the interactive app reads: a
+background. If the service closes the connection, the watch stops and says so; when a
+`service stop` closed it, it names the downloads the stop paused, as
+`Paused, not running: ID 1`, which `forgedl resume` continues once a service runs
+again (#90). The watch reads the service's event stream, the same one the interactive app reads: a
 download's bar follows its progress, sent up to 10 times a second (the
 `progress_interval_ms` setting, 100 to 200 ms, in `config.toml`), and it ends when the
 download completes, fails, is cancelled or is removed. A download in chunks moves the
 bar as its chunks write, not only when one ends, and its speed is the one the service
-measures over the last second, shown from the first bytes (#42). A download in one
+measures over the last second, shown from the first bytes (#42). A download whose
+bytes stop, as when its server holds the connection and sends nothing, shows
+`0 bytes/s` about a second after its last bytes (#90). A download in one
 stream (a server without byte ranges, a compressed or a chunked answer) moves the bar
 as it arrives too, with no total until it completes when the server gave no size; a
 completed download's bar ends on its file's size. A download that fails, or whose
@@ -135,7 +144,9 @@ forgedl list
 
 Show every download record as a table: its ID, its status, its integrity (`✗` its
 last verify failed, `✓` verified, `?` completed but not verified, `-` otherwise), the
-bytes downloaded, the total, and the destination. With no records it prints
+bytes downloaded, the total, and the destination. A destination, an absolute path,
+too long for its column wraps after a `/`, so its file name is whole on its own line
+when it fits, and no part of it is cut (#90). With no records it prints
 `No downloads found.` A verify, or `verify --all`, that fails replaces an earlier
 pass: the download shows `failed` and `✗`, never `✓`, until a verify passes again.
 
@@ -156,8 +167,8 @@ when the server did not say and the download has not completed; a completed
 download's total is its file's size), its error (`None` when it has none), and when
 it was created and last updated (a verify that changed its
 result, as one that failed a changed file, updates it). A verified download also
-shows when it was verified, its SHA-256 and size, and whether it matched an expected
-checksum. One whose last verify failed shows `Status: FAILED` under `Verification:`,
+shows when it was verified, its SHA-256 and size (`Actual size: 0 bytes` for an empty
+file, #90), and whether it matched an expected checksum. One whose last verify failed shows `Status: FAILED` under `Verification:`,
 the verification error, the expected SHA-256 the download keeps, if it has one
 (`Expected SHA-256: ...`, the one the next verify compares with, so a mistyped one
 shows here), and when a verify last passed, if one did (`Last passed: ...`). It

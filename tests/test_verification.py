@@ -1577,6 +1577,41 @@ def test_info_shows_the_expected_sha256_a_failed_verify_kept(svc, cli_on):
     ]
 
 
+def test_info_of_a_verified_download_of_0_bytes_gives_its_size(svc, cli_on):
+    """#90: a download of 0 bytes (a 200 with Content-Length 0), then
+    ``verify 1``, which says ``Size: 0 bytes``, then ``info 1``: its
+    Verification had no ``Actual size`` line, as every other verified
+    download has, since info took a size of 0 for none."""
+    _make_download(svc, "empty.bin", b"", status=DownloadStatus.COMPLETED)
+
+    code, verified = cli_on("verify", "1")
+    assert code == 0, verified
+    assert "  Size: 0 bytes" in verified
+
+    code, info = cli_on("info", "1")
+    assert code == 0, info
+    verified_at = format_time(svc.database.get_download(1).verified_at)
+    assert info[info.index("Verification:") :] == [
+        "Verification:",
+        "  Status: VERIFIED",
+        f"  Verified at: {verified_at}",
+        f"  SHA-256: {EMPTY_SHA}",
+        "  Actual size: 0 bytes",
+    ]
+
+
+async def test_the_app_s_info_of_a_verified_download_of_0_bytes_gives_its_size(svc):
+    """#90: the app's info, by the same code as the CLI's, had no ``Actual
+    size`` line for a verified file of 0 bytes either."""
+    _make_download(svc, "empty.bin", b"", status=DownloadStatus.COMPLETED)
+    assert svc.verify_download({"download_id": 1})["verified"] is True
+
+    assert (await _app_shows(svc, "info 1"))[-2:] == [
+        f"    SHA-256: {EMPTY_SHA}",
+        "    Actual size: 0 bytes",
+    ]
+
+
 def test_an_upper_case_expected_sha256_is_kept_and_a_bad_one_named_hexadecimal(
     svc, cli_on
 ):

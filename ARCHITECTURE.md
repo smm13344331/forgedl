@@ -316,7 +316,9 @@ service does not use it.
 6. listens on the socket (`IPCServer`) until SIGTERM, SIGINT or a `SHUTDOWN` request;
 7. stops: waits for the running downloads to finish, up to the `SHUTDOWN` request's
    `timeout` (5 seconds when it gives none, and on a signal: `SHUTDOWN_TIMEOUT`), then
-   cancels the rest, which leaves them paused; closes the event stream; stops
+   cancels the rest, which leaves them paused; closes the event stream, once each
+   subscriber's writer has sent what is queued for it, the `paused` records among
+   it, or after 0.5 s (`EventStream.CLOSE_WAIT`, #90); stops
    listening; and removes the socket and pid files (`DownloadService.shutdown`). To
    stop listening (`IPCServer.close`) it removes the socket's file first, so no client
    connects from then on, takes the connections already waiting, then closes the
@@ -612,7 +614,8 @@ is not a gap.
     millisecond, so the rate between two reports means nothing. Its first report has
     no speed; its first bytes after a chunk's start do. Bytes that fall (a chunk that
     starts its file over) start the measurement again, and a download that stops
-    has none.
+    has none; nor has one that has reported nothing for `SPEED_WINDOW`, as when its
+    server holds the connection and sends nothing (#90).
 - **`coalescer.py`** - `ProgressCoalescer`: a running download reports every 64 KiB a
   chunk writes, far more often than a client can use. The progress callbacks mark
   which downloads and which of their chunks changed; once an interval the coalescer
@@ -625,6 +628,9 @@ is not a gap.
     it go out together at its end, so a change reaches a client within one interval.
     Each download sends at most one update an interval.
   - Nothing changes, nothing is sent: no timer runs while no change waits.
+  - A download whose last update had a speed gets one more once it has been quiet
+    for `SPEED_WINDOW` (`quiet`), with no speed: a stall sends no report, so a client
+    kept the last speed for as long as the stall lasted (#90).
   - An event that carries a download's whole record (`completed`, `paused`, `removed`
     ...) drops its waiting changes, which the record holds, so no update follows it
     with older numbers.
@@ -723,6 +729,10 @@ folder of its own (section 6.3). `download` without `--output`, in the CLI or th
 sends that folder, as `-o .` would: the service saves under the URL's file name in it,
 and never reads that name as a folder to save in. The CLI sent the name as the
 destination, so with a folder of that name there the file was saved inside it (#77).
+A relative path from a folder deleted under the client names nothing (`os.getcwd`
+fails): `api.absolute_path` raises `FolderGone`, a `ServiceError` that says so, and
+`add` sends nothing; the CLI's `download` checks it before it starts the service
+(#90).
 
 ### `download --watch`
 
@@ -730,13 +740,17 @@ destination, so with a folder of that name there the file was saved inside it (#
 subscribes, and draws a Rich progress bar for each download the command added, from
 the snapshot and then each `added`, `progress` and record event. Its speed column
 (`cli.ServiceSpeedColumn`) shows the speed the stream carries, the service's; Rich's
-own estimate, which needs two updates of the bar, stands in only when the stream sends
-none, as for a download that has ended (#42). A download's bar ends
+own estimate, which needs two updates of the bar and holds its last value while no
+byte arrives, stands in only for a completed download, as its average (#42). A
+download with bytes and no speed shows `0 bytes/s`, as a stalled one does a second
+after its last bytes (#90). A download's bar ends
 when it completes, fails, is cancelled or is removed: a failed or removed one as
 `FAILED` and the reason, in red, and a cancelled one as `CANCELLED`, in the grey of a
 cancelled download, since a cancel is no failure. The watch ends when every one has,
 when the service closes the connection, or on Ctrl+C, and exits 0. It subscribes again
-after a gap.
+after a gap. When the connection closes it names the downloads the stream last showed
+paused, as a stop leaves those it stops, and says that `forgedl resume` continues
+them; only the others are said to run on in the background (#90).
 
 ### The browser extension
 

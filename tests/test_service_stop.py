@@ -18,6 +18,7 @@ import time
 import warnings
 
 import pytest
+from rich.console import Console
 from typer.testing import CliRunner
 
 import forgedl.cli as cli
@@ -422,6 +423,40 @@ def test_restart_with_no_wait_pauses_the_download_and_starts_a_service(
     assert took < api.SHUTDOWN_TIMEOUT, took
     assert api.ServiceAPI().health().pid != old_pid
     assert api.ServiceAPI().info(download_id).status == "paused"
+
+
+def test_a_watch_a_stop_ends_says_the_download_is_paused(
+    slow_server, service, tmp_path, monkeypatch
+):
+    """#90: ``forgedl download URL --watch``, then ``forgedl service stop -t 0``
+    in another terminal. The watch said 'Lost the connection to the service.
+    Downloads continue running in background.', though the stop paused the
+    download and nothing ran. It says the download is paused, and how to go
+    on with it."""
+    monkeypatch.setattr(cli, "console", Console(width=200, color_system=None))
+    stops = []
+
+    def stop_from_another_terminal() -> None:
+        _until(lambda: _transfers(slow_server), "downloading")
+        time.sleep(0.5)  # the bar has some bytes
+        stops.append(_run("service", "stop", "-t", "0"))
+
+    other = threading.Thread(target=stop_from_another_terminal, daemon=True)
+    other.start()
+    watched = _run(
+        "download", "-w", slow_server.url("/slow.bin"), "-o", str(tmp_path / "slow.bin")
+    )
+    other.join(timeout=30)
+
+    assert stops and stops[0].exit_code == 0, stops
+    assert watched.exit_code == 0, watched.output
+    assert "continue running" not in watched.output
+    lost = watched.output.split("Lost the connection to the service.")[1]
+    assert " ".join(lost.split()).startswith(
+        "Paused, not running: ID 1. forgedl resume <ID> continues one once a "
+        "service runs again."
+    ), watched.output
+    assert not api.is_running()
 
 
 def test_stop_timeout_bounds_the_services_wait(slow_server, service, tmp_path):

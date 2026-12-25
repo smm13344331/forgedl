@@ -124,3 +124,20 @@ def test_a_stopped_download_has_no_speed(clock: Clock) -> None:
     assert collector.get(1).speed_bytes_per_sec == 0.0
     # Its next run measures from its own first report.
     assert report(collector, clock, 5.0, 60_000) == 0.0
+
+
+def test_a_download_that_reports_nothing_for_a_window_has_no_speed(
+    clock: Clock,
+) -> None:
+    """#90: a server that stops sending and holds the connection sends no
+    report: a second after its last one the download has no speed, rather
+    than the one its last report measured. Its next bytes are measured from
+    that report."""
+    collector = TelemetryCollector()
+    report(collector, clock, 0.0, 0)
+    assert report(collector, clock, 0.5, 50_000) == pytest.approx(100_000)
+    clock.now = 100.5 + SPEED_WINDOW - 0.01
+    assert collector.get(1).speed_bytes_per_sec == pytest.approx(100_000)
+    clock.now = 100.5 + SPEED_WINDOW
+    assert collector.get(1).speed_bytes_per_sec == 0.0
+    assert report(collector, clock, 3.0, 60_000) == pytest.approx(10_000 / 2.5)

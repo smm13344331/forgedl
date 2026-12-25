@@ -302,7 +302,11 @@ async def test_progress_list_and_info_show_the_bytes_the_chunks_wrote(
 
     assert state.downloads[dl_id].status == "completed"
     assert all(done == summed for done, summed, *_ in updates), updates
-    assert all(speed > 0 for done, _, speed, *_ in updates if done > 0), updates
+    # Bytes that moved have a speed; a hold of a second sends none (#90).
+    moved = zip([0] + [done for done, *_ in updates], updates, strict=False)
+    assert all(speed > 0 for before, (done, _, speed, *_) in moved if done > before), (
+        updates
+    )
     before_any_end = [done for done, _, _, ended, _ in updates if not ended]
     assert CHUNKS * FIRST_HOLD in before_any_end
     assert CHUNKS * SECOND_HOLD in before_any_end
@@ -383,6 +387,48 @@ async def test_a_resume_counts_the_bytes_its_chunks_kept_from_its_start(
     await server.allow(SIZE)
     await _until(lambda: dl_id not in svc.download_tasks, "the download's end")
     assert svc.database.get_download(dl_id).status is DownloadStatus.COMPLETED
+    assert (tmp_path / "held.bin").read_bytes() == PAYLOAD
+
+
+async def test_a_held_download_in_chunks_shows_no_speed(service, server, tmp_path):
+    """#90: every chunk's transfer held part-way, its connection open and no
+    byte sent: a second after the last bytes the stream sends the download's
+    bytes with no speed, and ``download --watch``'s bar shows ``0 bytes/s``
+    rather than the last speed, held for as long as the hold lasts."""
+    _, lifecycle = service
+    dl_id = await _add_download(lifecycle, server.url, tmp_path, "held.bin")
+    sub = await Subscriber.open(lifecycle)  # as the watch, once it is added
+    held = CHUNKS * FIRST_HOLD
+
+    def update(message, done=None, moving=None) -> bool:
+        if not _of(dl_id, EventType.PROGRESS)(message):
+            return False
+        data = message["data"]
+        return (done is None or data["downloaded_bytes"] == done) and (
+            moving is None or (data["speed_bytes_per_sec"] > 0) == moving
+        )
+
+    await server.allow(FIRST_HOLD)
+    last = await sub.until(lambda m: update(m, held, moving=True), timeout=10.0)
+    stalled = await sub.until(lambda m: update(m, moving=False), timeout=5.0)
+    assert stalled["data"]["downloaded_bytes"] == held
+    waited = stalled["data"]["sampled_at"] - last["data"]["sampled_at"]
+    assert 0.9 <= waited <= 1.5, waited
+
+    handler = WatchProgressHandler(Console(file=io.StringIO()), lifecycle.get_socket_path())
+    [speed_column] = [
+        c for c in handler.progress.columns if isinstance(c, ServiceSpeedColumn)
+    ]
+    for message in sub.messages:
+        handler.handle_message(message, {dl_id})
+    task = handler.progress.tasks[handler.download_tasks[dl_id]]
+    assert task.completed == held
+    assert speed_column.render(task).plain == "0 bytes/s"
+
+    await server.allow(SIZE)
+    await sub.until(lambda m: update(m, moving=True), timeout=10.0)
+    await sub.until(_of(dl_id, EventType.COMPLETED, EventType.ERROR))
+    await sub.close()
     assert (tmp_path / "held.bin").read_bytes() == PAYLOAD
 
 

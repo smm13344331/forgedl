@@ -451,7 +451,8 @@ def _verification_lines(dl: DownloadInfo) -> list[str]:
     ]
     if dl.sha256:
         lines.append(f"    SHA-256: {escape(dl.sha256)}")
-    if dl.actual_size:
+    # A verified file of 0 bytes has a size too (#90).
+    if dl.actual_size is not None:
         lines.append(f"    Actual size: {dl.actual_size:,} bytes")
     if dl.sha256 and dl.expected_sha256:
         if dl.sha256 == dl.expected_sha256:

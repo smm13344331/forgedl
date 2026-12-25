@@ -369,5 +369,32 @@ is made.
   running or queued download and deletes its record once it has stopped: the
   download ran on without its record, which no command could reach, until it failed.
   A deleted record's chunk files go with it (#50).
+- `download --watch` shows a stalled download at `0 bytes/s` about a second after
+  its last bytes: it kept the last speed it had for as long as no byte arrived, as
+  `255.7 kB/s` for a download whose server stopped after 1 MB and held the
+  connection, in one stream or in chunks, since a stall sends no progress report.
+  The service now sends a download that had a speed one more update once it has
+  reported nothing for a second, with no speed, so the app stops showing its speed
+  too (#90).
+- `download --watch` ended by a `service stop` says that the stop paused the download,
+  as `Paused, not running: ID 1`, and that `forgedl resume` continues it once a
+  service runs again: it said `Lost the connection to the service. Downloads continue
+  running in background.`, though nothing ran. The service now sends each subscriber
+  what is queued for it, the `paused` records among it, before it closes the stream,
+  for up to half a second (#90).
+- `forgedl download` run from a folder deleted under the shell, without `-o` or with
+  a relative one, says `Error: The current folder no longer exists: run from a folder
+  that exists, or give -o an absolute path.` and exits 1, before it starts the
+  service: it crashed with a Python traceback (`FileNotFoundError` from
+  `os.getcwd`). The interactive app's `download` says the same, where it showed
+  `Executor error: [Errno 2] No such file or directory` (#90).
+- `list` wraps a destination too long for its column after a `/`, so its file name
+  stays whole on a line of its own when it fits: it cut each at the column's end, and
+  since every destination is an absolute path (#37), at 80 columns the rows read
+  `/home/me/Downloads/ubun…` and the file names were hidden (#90).
+- `info` of a verified download of 0 bytes shows `Actual size: 0 bytes` under
+  Verification, as every other verified download shows its size and as `verify`
+  printed `Size: 0 bytes`: it took a size of 0 for none and showed no line. The
+  interactive app's `info` does the same (#90).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

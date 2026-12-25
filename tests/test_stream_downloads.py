@@ -25,7 +25,7 @@ import pytest
 from aiohttp import web
 from rich.console import Console
 
-from forgedl.cli import WatchProgressHandler
+from forgedl.cli import ServiceSpeedColumn, WatchProgressHandler
 from forgedl.database import DownloadDatabase
 from forgedl.downloader import DownloadManager
 from forgedl.models import Download, DownloadConfig, DownloadStatus
@@ -44,6 +44,7 @@ COMPRESSED = gzip.compress(PAYLOAD, mtime=0)
 SLICE = 64 * 1024
 PAUSE = 0.02  # seconds between two slices: about 0.7 s for the file
 CUT = 300_000  # bytes the first transfer of /cut/ sends before it drops
+HELD = 1024 * 1024  # bytes a transfer of /held/ sends before it holds
 ETAG = '"one-stream"'
 LAST_MODIFIED = "Wed, 21 Oct 2026 07:28:00 GMT"
 
@@ -62,7 +63,10 @@ class OneStreamServer:
     - ``chunked``: ``Transfer-Encoding: chunked`` and no ``Content-Length``;
     - ``cut``: as ``norange``, but the first transfer (a GET that is not the
       one-byte range probe) drops after :data:`CUT` bytes;
-    - ``cut-plain``: as ``cut``, with no ETag and no Last-Modified date.
+    - ``cut-plain``: as ``cut``, with no ETag and no Last-Modified date;
+    - ``held``: as ``norange``, but each transfer stops after :data:`HELD`
+      bytes and holds its connection open, sending nothing, until
+      :attr:`released` is set.
 
     A kind in :attr:`gone` answers 404, as a link that no longer serves.
     """
@@ -70,10 +74,12 @@ class OneStreamServer:
     def __init__(self) -> None:
         self.transfers: dict[str, int] = {}
         self.gone: set[str] = set()
+        self.released: asyncio.Event | None = None
         self._runner: web.AppRunner | None = None
         self.base = ""
 
     async def start(self) -> OneStreamServer:
+        self.released = asyncio.Event()
         app = web.Application()
         app.router.add_get("/{kind}/{name}", self.handle)
         # A transfer still streaming at the end is cut off, not waited for.
@@ -86,6 +92,8 @@ class OneStreamServer:
         return self
 
     async def stop(self) -> None:
+        if self.released is not None:
+            self.released.set()
         if self._runner is not None:
             await self._runner.cleanup()
 
@@ -102,7 +110,7 @@ class OneStreamServer:
             headers["Content-Length"] = str(len(body))
         if kind == "gzip":
             headers["Content-Encoding"] = "gzip"
-        if kind in ("norange", "cut"):
+        if kind in ("norange", "cut", "held"):
             headers["ETag"] = ETAG
             headers["Last-Modified"] = LAST_MODIFIED
 
@@ -123,6 +131,8 @@ class OneStreamServer:
         try:
             for offset in range(0, len(body), SLICE):
                 piece = body[offset : offset + SLICE]
+                if kind == "held" and transfer and offset == HELD:
+                    await self.released.wait()
                 if cut and sent + len(piece) > CUT:
                     await response.write(piece[: CUT - sent])
                     break
@@ -291,6 +301,65 @@ async def test_the_watch_bar_moves_and_ends_on_the_file(
     assert handler.download_info[dl_id]["total_bytes"] == len(PAYLOAD)
     task = handler.progress.tasks[0]
     assert task.completed == task.total == len(PAYLOAD)
+
+
+async def test_the_watch_bar_shows_no_speed_while_the_stream_holds(
+    service, server, tmp_path
+):
+    """#90: a download in one stream whose server stops after 1 MiB and holds
+    the connection. ``download --watch``'s bar showed the last speed it had
+    (255.7 kB/s) for as long as the hold lasted, since a stall sends no
+    report. About a second after the last bytes it shows ``0 bytes/s`` at
+    1 MiB; once the server sends again the bar ends on the file."""
+    dl_id = await _add_download(service, server.url("held"), tmp_path, "held.bin")
+    handler = WatchProgressHandler(Console(file=io.StringIO()), service.get_socket_path())
+    handler.EVENT_WAIT = 0.2
+    [speed_column] = [
+        c for c in handler.progress.columns if isinstance(c, ServiceSpeedColumn)
+    ]
+    seen: list[tuple[float, float, str]] = []  # when, the bar's bytes, its speed
+    handle = handler.handle_message
+
+    def handle_and_record(message, download_ids):
+        handle(message, download_ids)
+        task_id = handler.download_tasks.get(dl_id)
+        if task_id is not None and dl_id not in handler.finished_downloads:
+            task = handler.progress.tasks[task_id]
+            seen.append(
+                (time.monotonic(), task.completed, speed_column.render(task).plain)
+            )
+
+    handler.handle_message = handle_and_record
+
+    def watch() -> None:
+        # Blocking reads, as the CLI's own loop makes: off the service's loop.
+        assert handler.connect()
+        handler.start()
+        try:
+            deadline = time.monotonic() + 40
+            while (
+                dl_id not in handler.finished_downloads
+                and time.monotonic() < deadline
+            ):
+                asyncio.run(handler.read_events({dl_id}))
+        finally:
+            handler.stop()
+
+    watching = asyncio.ensure_future(asyncio.to_thread(watch))
+    deadline = time.monotonic() + 20
+    while not (seen and seen[-1][1:] == (HELD, "0 bytes/s")):
+        assert time.monotonic() < deadline, seen[-5:]
+        await asyncio.sleep(0.02)
+    at_hold = [(at, speed) for at, done, speed in seen if done == HELD]
+    assert at_hold[0][1] not in ("?", "0 bytes/s")  # its speed as it arrived
+    assert at_hold[-1][0] - at_hold[0][0] <= 2.0, at_hold
+
+    server.released.set()
+    await watching
+    assert dl_id in handler.completed_downloads
+    task = handler.progress.tasks[0]
+    assert task.completed == task.total == len(PAYLOAD)
+    assert (tmp_path / "held.bin").read_bytes() == PAYLOAD
 
 
 @pytest.mark.parametrize("kind", ["cut", "cut-plain"])

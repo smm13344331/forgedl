@@ -6,13 +6,16 @@ and print what it returns.
 
 import logging
 import math
+import re
 import sys
 from pathlib import Path
 from typing import NoReturn
 
 import typer
 from rich import filesize
+from rich.cells import cell_len
 from rich.console import Console
+from rich.measure import Measurement
 from rich.progress import (
     BarColumn,
     DownloadColumn,
@@ -287,16 +290,22 @@ class RichProgressHandler:
 class ServiceSpeedColumn(TransferSpeedColumn):
     """A watched download's speed as the service measures it.
 
-    The stream carries each running download's speed (``speed_bytes_per_sec``,
-    the one the app shows), held in the task's ``speed`` field. Rich's own
-    estimate needs two updates of the bar before it has one, so it showed
-    ``?`` at a download's first bytes; it stands in only when the service
-    sends no speed, as for a download that has ended.
+    The stream carries each download's speed (``speed_bytes_per_sec``, the one
+    the app shows), held in the task's ``speed`` field. Rich's own estimate
+    needs two updates of the bar before it has one, so it showed ``?`` at a
+    download's first bytes, and it holds its last value while no byte
+    arrives; it stands in only for a completed download (``speed`` is
+    ``None``), as its average. A download with bytes and a speed of nothing
+    has stalled or stopped, and shows it; one with no bytes yet shows ``?``.
     """
 
     def render(self, task) -> Text:
-        speed = task.fields.get("speed") or task.finished_speed or task.speed
-        if not speed:
+        speed = task.fields.get("speed")
+        if speed is None:
+            speed = task.finished_speed or task.speed
+        elif not speed and not task.completed:
+            speed = None
+        if speed is None:
             return Text("?", style="progress.data.speed")
         return Text(
             f"{filesize.decimal(int(speed))}/s", style="progress.data.speed"
@@ -447,13 +456,18 @@ class WatchProgressHandler:
                 continue
 
             filename = Path(download.output_path).name or f"ID {download_id}"
+            # A completed download's speed is Rich's average of its bytes
+            # (ServiceSpeedColumn); any other's is the one the service measures.
+            speed = (
+                None if download.status in self._DONE else download.speed_bytes_per_sec
+            )
             task_id = self.download_tasks.get(download_id)
             if task_id is None:
                 task_id = self.progress.add_task(
                     f"ID {download_id}: {_escape(filename)}",
                     total=download.total_bytes,
                     completed=download.downloaded_bytes,
-                    speed=download.speed_bytes_per_sec,
+                    speed=speed,
                 )
                 self.download_tasks[download_id] = task_id
                 self.download_info[download_id] = {
@@ -466,7 +480,7 @@ class WatchProgressHandler:
                     task_id,
                     completed=download.downloaded_bytes,
                     total=download.total_bytes,
-                    speed=download.speed_bytes_per_sec,
+                    speed=speed,
                 )
                 info = self.download_info[download_id]
                 info["downloaded_bytes"] = download.downloaded_bytes
@@ -485,6 +499,16 @@ class WatchProgressHandler:
     def finished_downloads(self) -> set[int]:
         """The watched downloads whose bars have ended, however they ended."""
         return self.completed_downloads | self.error_downloads | self.cancelled_downloads
+
+    def paused(self, download_ids: set[int]) -> set[int]:
+        """Those of ``download_ids`` the stream last showed paused, as a
+        service stop leaves the downloads it stops."""
+        downloads = self._stream.downloads
+        return {
+            download_id
+            for download_id in download_ids
+            if download_id in downloads and downloads[download_id].status == "paused"
+        }
 
     def _finish_failed(self, download_id: int, reason: str) -> None:
         """End a watched download's bar as failed."""
@@ -507,6 +531,29 @@ class WatchProgressHandler:
             )
         else:
             self.progress.update(task_id, description=description)
+
+
+def _say_connection_lost(paused: set[int], unfinished: set[int]) -> None:
+    """Say that the watch lost the service, and what became of the watched
+    downloads that had not ended: a stop pauses those it stops before it
+    closes the connection, so the stream's last word on them is ``paused``;
+    the others were running when it went quiet."""
+    message = "[yellow]Lost the connection to the service."
+    if paused:
+        message += (
+            f" Paused, not running: {_ids(paused)}. [cyan]forgedl resume <ID>[/]"
+            " continues one once a service runs again."
+        )
+    running = unfinished - paused
+    if running and paused:
+        message += f" Still running in background: {_ids(running)}."
+    elif running:
+        message += " Downloads continue running in background."
+    console.print(message + "[/]", highlight=False)
+
+
+def _ids(download_ids: set[int]) -> str:
+    return ", ".join(f"ID {download_id}" for download_id in sorted(download_ids))
 
 
 @app.command(name="download")
@@ -576,6 +623,15 @@ def download(
             urls = [url]
 
     except ValueError as exc:
+        console.print(f"[red]Error:[/] {_escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+
+    # Unless -o names an absolute path, the file is saved in this folder (#37):
+    # one deleted under the command names none, which is said once, before
+    # the service is started.
+    try:
+        api.absolute_path(output if output is not None else Path("."))
+    except api.FolderGone as exc:
         console.print(f"[red]Error:[/] {_escape(str(exc))}")
         raise typer.Exit(code=1) from exc
 
@@ -716,9 +772,9 @@ def download(
 
                     if not connected and finished_ids != watch_ids:
                         # The service closed the connection: no more events.
-                        console.print(
-                            "[yellow]Lost the connection to the service. "
-                            "Downloads continue running in background.[/]"
+                        _say_connection_lost(
+                            watch_handler.paused(watch_ids - finished_ids),
+                            watch_ids - finished_ids,
                         )
                         break
 
@@ -742,6 +798,36 @@ def download(
         return
 
     return
+
+
+class _PathCell:
+    """A path in a table cell, wrapped after a ``/`` where the column is too
+    narrow for it, so its file name stays whole on a line of its own when it
+    fits; a part longer than the column wraps as any text does.
+
+    Rich cuts a long word at the column's end, and a path has no space to
+    wrap at: at 80 columns ``list`` showed every destination, an absolute
+    path since #37, as ``/home/me/Downloads/ubun…``, the file names hidden.
+    """
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        # Each folder with its '/', then the name.
+        self.parts = re.findall(r"[^/]*/|[^/]+", path) or [path]
+
+    def __rich_measure__(self, console, options) -> Measurement:
+        # As a text's: its longest part at least, all of it at most.
+        return Measurement(
+            max(cell_len(part) for part in self.parts), cell_len(self.path)
+        ).clamp(max_width=options.max_width)
+
+    def __rich_console__(self, console, options):
+        lines = [""]
+        for part in self.parts:
+            if lines[-1] and cell_len(lines[-1] + part) > options.max_width:
+                lines.append("")
+            lines[-1] += part
+        yield Text("\n".join(lines), overflow="fold")
 
 
 @app.command(name="list")
@@ -792,7 +878,7 @@ def list_downloads() -> None:
             integrity,
             f"{item.downloaded_bytes:,}",
             total,
-            _escape(item.output_path),
+            _PathCell(item.output_path),
         )
 
     console.print(table)
@@ -857,7 +943,8 @@ def info(
         if item.sha256:
             console.print(f"  SHA-256: {_escape(item.sha256)}")
 
-        if item.actual_size:
+        # A verified file of 0 bytes has a size too (#90).
+        if item.actual_size is not None:
             console.print(f"  Actual size: {item.actual_size:,} bytes")
 
         if item.sha256 and item.expected_sha256:

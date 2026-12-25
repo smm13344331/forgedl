@@ -160,6 +160,59 @@ class TestListIPC:
         assert result.exit_code == 0, f"Output: {result.output}"
         assert "No downloads found" in result.output
 
+    def test_list_at_80_columns_keeps_each_file_name_whole(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#90: two downloads without -o, then ``COLUMNS=80 forgedl list``.
+        Every destination is an absolute path (#37), and the column cut each
+        at its end, as ``/home/me/Downloads/ubun…``, so the file names were
+        hidden. A destination too long for the column wraps after a ``/``:
+        its file name is whole on its own line, and its lines give the whole
+        path. A part longer than the column wraps too, and is cut nowhere."""
+        import forgedl.service.lifecycle as lifecycle_module
+
+        paths = [
+            "/home/me/Downloads/ubuntu-24.04.iso",
+            "/home/me/Downloads/archlinux-2026.12.01-x86_64.iso",
+            "/home/me/a-folder-name-longer-than-the-column-is-wide/x.bin",
+        ]
+        records = [
+            {"id": n, "url": f"https://example.com/{n}", "output_path": path,
+             "status": "completed", "downloaded_bytes": 1_048_576,
+             "total_bytes": 1_048_576}
+            for n, path in enumerate(paths, start=1)
+        ]
+
+        class MockLifecycle:
+            def is_service_running(self):
+                return True
+
+        monkeypatch.setattr(
+            api, "send_ipc_request", lambda method, params: (True, {"downloads": records}, None)
+        )
+        monkeypatch.setattr(lifecycle_module, "ServiceLifecycle", lambda: MockLifecycle())
+        monkeypatch.setattr(cli, "console", Console(width=80, color_system=None))
+
+        result = CliRunner().invoke(cli.app, ["list"])
+
+        assert result.exit_code == 0, result.output
+        assert "…" not in result.output
+        rows: list[list[str]] = []  # each row's destination, line by line
+        for line in result.output.splitlines():
+            cells = line.split("│")
+            if len(cells) != 8:
+                continue
+            if cells[1].strip():
+                rows.append([])
+            rows[-1].append(cells[6].strip())
+        assert ["".join(lines) for lines in rows] == paths
+        assert max(len(line) for line in result.output.splitlines()) <= 80
+        for lines in rows:
+            assert len(lines) > 1  # too long for the column
+            assert all(line.endswith("/") for line in lines[:-1] if "/" in line)
+        assert rows[0][-1] == "ubuntu-24.04.iso"
+        assert rows[2][-1] == "x.bin"
+
     def test_list_service_unavailable(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1270,6 +1323,91 @@ class TestWatchProgressHandler:
         assert task.completed == 40
         assert speed_column.render(task).plain == "5.0 kB/s"
 
+    def test_watch_handler_shows_a_stalled_download_with_no_speed(self) -> None:
+        """#90: once a download has sent nothing for a second the service
+        sends its bytes with no speed, and the bar shows ``0 bytes/s``. Rich's
+        own estimate, from the bar's earlier updates, holds the last speed
+        for as long as no byte arrives, so it does not stand in there. A
+        completed download shows Rich's average."""
+        from dataclasses import replace
+        from pathlib import Path
+
+        from forgedl.cli import ServiceSpeedColumn, WatchProgressHandler
+        from forgedl.service.events import (
+            DownloadChanged,
+            EventType,
+            Progress,
+            StreamState,
+        )
+
+        handler = WatchProgressHandler(Console(quiet=True), Path("/tmp/test.socket"))
+        messages = self._stream(
+            (EventType.PROGRESS, Progress(1, 20, 100, 20.0, 4000.0, "downloading")),
+            (EventType.PROGRESS, Progress(1, 40, 100, 40.0, 5000.0, "downloading")),
+            (EventType.PROGRESS, Progress(1, 40, 100, 40.0, 0.0, "downloading")),
+        )
+        [speed_column] = [
+            c for c in handler.progress.columns if isinstance(c, ServiceSpeedColumn)
+        ]
+        for message in messages[:3]:
+            handler.handle_message(message, {1})
+        task = handler.progress.tasks[0]
+        assert speed_column.render(task).plain == "5.0 kB/s"
+
+        handler.handle_message(messages[3], {1})  # stalled
+        assert task.completed == 40
+        assert task.speed  # Rich's estimate: the last speed, held
+        assert speed_column.render(task).plain == "0 bytes/s"
+
+        done = StreamState()
+        for message in messages:
+            done.receive(message)
+        record = replace(done.downloads[1], status="completed", downloaded_bytes=100)
+        handler.handle_message(
+            {
+                "v": 1, "seq": 5, "type": EventType.COMPLETED.value,
+                "data": DownloadChanged(record).to_wire(),
+            },
+            {1},
+        )
+        assert handler.completed_downloads == {1}
+        assert speed_column.render(task).plain not in ("?", "0 bytes/s")
+
+    def test_a_lost_connection_says_which_downloads_are_paused(
+        self, monkeypatch
+    ) -> None:
+        """#90: a service stop pauses the downloads it stops, and the stream's
+        last word on them is ``paused``, before it closes the connection. The
+        watch said they continue running in background; it names those paused
+        and how to go on, and says the others run on."""
+        from pathlib import Path
+
+        import forgedl.cli as cli
+        from forgedl.cli import WatchProgressHandler
+        from forgedl.service.events import DownloadChanged, DownloadState, EventType
+
+        handler = WatchProgressHandler(Console(quiet=True), Path("/tmp/test.socket"))
+        paused = DownloadState(2, "http://127.0.0.1:9/b", "/d/b.bin", "paused",
+                               total_bytes=100)
+        for message in self._stream((EventType.PAUSED, DownloadChanged(paused))):
+            handler.handle_message(message, None)
+        assert handler.paused({1, 2}) == {2}
+        assert handler.finished_downloads == set()
+
+        console = Console(width=200, color_system=None, record=True)
+        monkeypatch.setattr(cli, "console", console)
+        cli._say_connection_lost({1, 2}, {1, 2})
+        cli._say_connection_lost({2}, {1, 2})
+        cli._say_connection_lost(set(), {1})
+        resume = "forgedl resume <ID> continues one once a service runs again."
+        assert console.export_text().splitlines() == [
+            f"Lost the connection to the service. Paused, not running: ID 1, ID 2. {resume}",
+            f"Lost the connection to the service. Paused, not running: ID 2. {resume} "
+            "Still running in background: ID 1.",
+            "Lost the connection to the service. Downloads continue running in "
+            "background.",
+        ]
+
     def test_watch_handler_error_tracking(self) -> None:
         """``error`` ends the bar as failed, with the error's text."""
         from pathlib import Path
@@ -2264,6 +2402,58 @@ class TestDestinationFolder:
         expected = path.format(here=tmp_path, home=home)
         assert [params["output_path"] for params in sent] == [expected]
         assert f"→  {expected}" in result.output
+
+    @pytest.mark.parametrize(
+        "args",
+        [["{url}"], ["{url}", "-o", "rel.bin"], ["-i", "{urls}"]],
+        ids=["default", "relative", "from-a-file"],
+    )
+    def test_download_from_a_deleted_folder_says_so_once(
+        self,
+        wide,
+        sent,
+        args: list[str],
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """#90: ``mkdir /tmp/x; cd /tmp/x; rmdir /tmp/x; forgedl download URL``
+        crashed with a traceback (``FileNotFoundError`` from ``os.getcwd``),
+        exit 1, after it started the service. With no ``-o``, a relative one
+        or ``-i``, it says in one ``Error:`` line that the folder is gone,
+        starts no service and sends nothing."""
+        (tmp_path / "urls.txt").write_text("https://example.com/b.bin\n")
+        gone = tmp_path / "x"
+        gone.mkdir()
+        monkeypatch.chdir(gone)
+        gone.rmdir()
+        started: list[object] = []
+        monkeypatch.setattr(api, "ensure_service", lambda *a, **k: started.append(a))
+        url, urls = "https://example.com/d/a.bin", tmp_path / "urls.txt"
+
+        result = CliRunner().invoke(
+            cli.app, ["download", *(a.format(url=url, urls=urls) for a in args)]
+        )
+
+        assert result.exit_code == 1, result.output
+        assert result.exception is None or isinstance(result.exception, SystemExit)
+        assert result.output.splitlines() == [f"Error: {api.FOLDER_GONE}"]
+        assert started == [] and sent == []
+
+    def test_download_from_a_deleted_folder_to_an_absolute_path(
+        self, wide, sent, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An absolute ``-o`` needs no folder to run in."""
+        gone = tmp_path / "x"
+        gone.mkdir()
+        monkeypatch.chdir(gone)
+        gone.rmdir()
+        result = CliRunner().invoke(
+            cli.app,
+            ["download", "https://example.com/d/a.bin", "-o", str(tmp_path / "a.bin")],
+        )
+
+        assert result.exit_code == 0, result.output
+        assert [params["output_path"] for params in sent] == [str(tmp_path / "a.bin")]
 
     def test_download_from_a_file_sends_this_folder_for_each(
         self, wide, sent, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
