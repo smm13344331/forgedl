@@ -306,7 +306,13 @@ service does not use it.
 7. stops: waits for the running downloads to finish, up to the `SHUTDOWN` request's
    `timeout` (5 seconds when it gives none, and on a signal: `SHUTDOWN_TIMEOUT`), then
    cancels the rest, which leaves them paused; closes the event stream; stops
-   listening; and removes the socket and pid files (`DownloadService.shutdown`). The
+   listening; and removes the socket and pid files (`DownloadService.shutdown`). To
+   stop listening (`IPCServer.close`) it removes the socket's file first, so no client
+   connects from then on, takes the connections already waiting, then closes the
+   server and waits up to 1 s for every connection to close: asyncio makes a
+   connection's transport a turn of the loop after accepting it, and one made after
+   the close was left half made, which on Python 3.13 printed a `TypeError` from
+   `Server._wakeup` in `service.log` (#69). The
    first request or signal sets the wait's deadline (`Shutdown`, `StopDeadline`); a
    later one can bring it closer, never put it off, so a `service stop -t 0` sent
    while a `service stop -t 30` waits stops the service at once. While it waits it

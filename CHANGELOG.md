@@ -261,5 +261,12 @@ is made.
 - `info`'s Updated moves when a verify changes the download's verification, as the
   first verify of a file or one that fails a changed file: it kept showing the
   download's own time. A verify that changes nothing leaves it (#69).
+- A stop or a restart while clients connect, as `service restart -t 1` with many
+  downloads running, no longer ends the service with
+  `Exception ignored in: <function _SelectorTransport.__del__>` and
+  `TypeError: 'NoneType' object is not iterable` in `service.log`: a connection
+  accepted just before the service stopped listening was left half made. The service
+  now takes the waiting connections before it closes its socket, and closes each
+  (#69).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD
