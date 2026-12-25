@@ -158,9 +158,9 @@ with aiohttp. The service makes one for its lifetime.
    `max_concurrent_chunks_per_file` (4), so its downloads take the chunk path.
 
 `download_parallel` asks for the first byte (`Range: bytes=0-0`, the probe). When the
-answer cannot be used for chunks (a 200 to the range request, a compressed answer, a
-body of the wrong length), the file downloads in one stream from the start. Otherwise
-it:
+answer cannot be used for chunks (a 200 to the range request, a 416 for an empty file,
+a compressed answer, a body of the wrong length), the file downloads in one stream
+from the start. Otherwise it:
 
 1. reads the file's size, ETag and Last-Modified with a HEAD request, or, when HEAD
    is refused (405, 501) or gives no size, a one-byte GET;
@@ -214,7 +214,9 @@ ranges of the compressed stream instead of the file.
 - The probe (`Range: bytes=0-0`) decides between chunks and one stream. A 200, a
   `Content-Encoding` other than identity, or a body of the wrong length means one
   stream; a 206 with no `Content-Range`, or a wrong one, is a protocol error; another
-  status is an error, retried when temporary.
+  status is an error, retried when temporary. A 416 means one stream too: a file with
+  no first byte is empty, and a server that takes ranges answers so for it
+  (`Content-Range: bytes */0`, RFC 9110) (#89).
 - A chunk's answer must be a 206 whose `Content-Range` starts and ends where the
   request asked, and whose body has that length.
 - A one-stream resume sends `Range: bytes=<size on disk>-` with `If-Range`; a 206 must

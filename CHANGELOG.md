@@ -329,5 +329,10 @@ is made.
   starts with `~/` or `~user/` names that home folder, also as `--output=~/file.zip`;
   any other `~` name, as `-o ~tmp.bin`, is a file of that name in the command's
   folder, as the shell names it (#37).
+- An empty file downloads from a server that takes byte ranges: such a server
+  answers the range probe (`Range: bytes=0-0`) with 416 and `Content-Range:
+  bytes */0`, as RFC 9110 has it for 0 bytes, and the download failed with
+  `Unexpected HTTP response: 416` and `Total: Unknown`. A 416 to the probe now means
+  one stream, which completes with the file's size, 0 (#89).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

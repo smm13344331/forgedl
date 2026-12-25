@@ -1021,8 +1021,9 @@ class DownloadManager:
         """Detect byte-range support using a bounded one-byte probe.
 
         Return False when the answer cannot be used for chunks (a 200 to the
-        range request, a compressed answer, a body of the wrong length): the
-        file then downloads in one stream from the start.
+        range request, a 416 for a file with no first byte, a compressed
+        answer, a body of the wrong length): the file then downloads in one
+        stream from the start.
         """
 
         headers = {"Range": "bytes=0-0", **IDENTITY_ENCODING}
@@ -1035,6 +1036,12 @@ class DownloadManager:
             # HTTP 200 means the server ignored Range.
             # This is unsupported Range, not a protocol error.
             if response.status == 200:
+                return False
+
+            # A 416 to the first byte says the file has none: it is empty
+            # (RFC 9110 answers so for 0 bytes, with ``bytes */0``). It has
+            # no chunks to plan, and one stream fetches it whole.
+            if response.status == 416:
                 return False
 
             # Other non-206 statuses are classified explicitly.

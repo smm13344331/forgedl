@@ -28,7 +28,8 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
   and `info` shows it (#37).
 - A file whose server takes byte ranges downloads in 4 MiB chunks, four at a time,
   each in its own file, then is assembled and renamed into place. Any other file
-  downloads in one stream.
+  downloads in one stream, as does an empty file whose server answers the range
+  probe with 416 (#89).
 - Every request asks for the file's own bytes (`Accept-Encoding: identity`), so a
   server that compresses its answers downloads the right file (#13).
 - A download in one stream (a server without byte ranges, a compressed or a chunked

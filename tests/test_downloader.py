@@ -1686,6 +1686,74 @@ async def test_accept_valid_one_byte_probe(
 
 
 @pytest.mark.asyncio
+async def test_probe_answered_416_for_an_empty_file_means_one_stream() -> None:
+    """A 416 to the first byte (``bytes */0``) is an empty file: one stream."""
+
+    manager = DownloadManager()
+    config = DownloadConfig()
+    manager._ensure_http_semaphore(config.max_http_requests)
+
+    response = FakeResponse(
+        status=416,
+        headers={"Content-Range": "bytes */0"},
+    )
+
+    result = await manager._detect_range_support(
+        FakeSession(response),
+        "http://example.com/empty",
+    )
+
+    assert result is False
+    assert response.content.bytes_read == 0
+
+
+@pytest.mark.asyncio
+async def test_empty_file_downloads_from_a_server_that_answers_its_range_416(
+    chunk_home: Path,
+    tmp_path: Path,
+) -> None:
+    """An empty file whose server honours Range (416, ``bytes */0``) arrives
+    with its size, 0, from the one stream that follows the probe."""
+
+    ranges: list[str | None] = []
+
+    async def serve_empty(request: web.Request) -> web.Response:
+        headers = {"ETag": '"empty"', "Accept-Ranges": "bytes"}
+        if request.method == "HEAD":
+            return web.Response(headers={**headers, "Content-Length": "0"})
+        ranges.append(request.headers.get("Range"))
+        if request.headers.get("Range"):
+            return web.Response(
+                status=416, headers={**headers, "Content-Range": "bytes */0"}
+            )
+        return web.Response(body=b"", headers=headers)
+
+    app = web.Application()
+    app.router.add_route("*", "/empty", serve_empty)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+
+    try:
+        output_path = tmp_path / "empty.bin"
+        download = make_download(f"http://127.0.0.1:{port}/empty", output_path)
+        manager = DownloadManager()
+        manager.set_max_concurrent_chunks(4)
+
+        await manager.download(download, chunked_config())
+    finally:
+        await runner.cleanup()
+
+    assert download.status == DownloadStatus.COMPLETED, download.error
+    assert output_path.read_bytes() == b""
+    assert download.total_bytes == 0
+    assert download.downloaded_bytes == 0
+    assert ranges == ["bytes=0-0", None]
+
+
+@pytest.mark.asyncio
 async def test_confirm_http_200_triggers_unsupported_range_result(
     tmp_path: Path,
 ) -> None:
