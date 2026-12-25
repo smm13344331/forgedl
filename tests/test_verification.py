@@ -9,6 +9,7 @@ existing test files.
 import asyncio
 import errno
 import hashlib
+import os
 import time
 from pathlib import Path
 
@@ -2256,3 +2257,105 @@ def test_verify_all_still_skips_a_404_a_verify_failed(svc, cli_on):
 
     assert code == 0, lines
     assert "ID 1: Skipped — the download failed and has no file" in lines
+
+
+# ---------------------------------------------------------------------------
+# 23. The steps of #70: verify --all after verify passed two downloads' files.
+# ---------------------------------------------------------------------------
+SERVED = bytes(i % 239 for i in range(10_240))
+
+
+def _row_of(lines: list[str], download_id: int) -> list[str]:
+    """The cells of ``list``'s row for download ``download_id``."""
+    rows = ([cell.strip() for cell in line.split("│") if cell.strip()] for line in lines)
+    return next(cells for cells in rows if cells and cells[0] == str(download_id))
+
+
+def _emptied_file(path: Path) -> tuple[str, str]:
+    path.write_bytes(b"")
+    reason = "Destination file is empty"
+    return reason, f"ID 2: Error — {reason}"
+
+
+def _unreadable_file(path: Path) -> tuple[str, str]:
+    path.chmod(0)
+    reason = (
+        "Cannot read destination file for verification: "
+        f"[Errno 13] Permission denied: '{path}'"
+    )
+    return reason, f"ID 2: Error — {reason}"
+
+
+@pytest.mark.parametrize(
+    "break_second",
+    [
+        pytest.param(_emptied_file, id="empty"),
+        pytest.param(
+            _unreadable_file,
+            id="unreadable",
+            marks=pytest.mark.skipif(os.geteuid() == 0, reason="root reads any file"),
+        ),
+    ],
+)
+async def test_the_steps_of_70_verify_all_fails_what_verify_passed(
+    downloading, cli_on, tmp_path, break_second
+):
+    """#70: download file.bin and other.bin, verify 1 and verify 2 (both pass,
+    list shows both ✓), delete file.bin, empty other.bin or take its read
+    permission away, verify --all. It named both as failing and exited 1, but
+    list kept both ``verified ✓`` and info 1 ``Status: VERIFIED``. Each is
+    failed with verify's reason: list shows ✗, info FAILED and the reason."""
+    from .browser_server import FileServer
+
+    paths = [tmp_path / "file.bin", tmp_path / "other.bin"]
+    server = FileServer({"/file.bin": SERVED, "/other.bin": SERVED[::-1]}).start()
+    try:
+        for download_id, path in enumerate(paths, 1):
+            code, added = cli_on("download", server.url(f"/{path.name}"), "-o", str(path))
+            assert code == 0, added
+            record = await _finished(downloading, download_id)
+            assert record.status == DownloadStatus.COMPLETED, record.error
+    finally:
+        server.stop()
+    for download_id in (1, 2):
+        code, lines = cli_on("verify", str(download_id))
+        assert code == 0, lines
+    code, listed = cli_on("list")
+    assert [_row_of(listed, download_id)[1:3] for download_id in (1, 2)] == [
+        ["verified", "✓"],
+        ["verified", "✓"],
+    ]
+    passes = [downloading.database.get_download(i).verified_at for i in (1, 2)]
+
+    paths[0].unlink()
+    second, second_line = break_second(paths[1])
+    reasons = [f"Destination file does not exist: {paths[0]}", second]
+    try:
+        code, lines = cli_on("verify", "--all", "--yes")
+        assert code == 1, lines
+        assert "ID 1: Missing file — destination does not exist" in lines
+        assert second_line in lines
+
+        code, listed = cli_on("list")
+        assert code == 0, listed
+        for download_id, reason, last_passed in zip(
+            (1, 2), reasons, passes, strict=True
+        ):
+            record = downloading.database.get_download(download_id)
+            assert (record.status, record.verification_error) == (
+                DownloadStatus.FAILED,
+                reason,
+            )
+            assert _row_of(listed, download_id)[1:3] == ["failed", "✗"]
+            code, info = cli_on("info", str(download_id))
+            assert code == 0, info
+            assert "Status: failed" in info
+            assert info[info.index("Verification:") :] == [
+                "Verification:",
+                "  Status: FAILED",
+                f"  Verification error: {reason}",
+                f"  Last passed: {format_time(last_passed)}",
+            ]
+            assert "VERIFIED" not in "\n".join(info)
+    finally:
+        paths[1].chmod(0o644)

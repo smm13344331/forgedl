@@ -318,7 +318,7 @@ is made.
   SHA-256 and size in `info`, and `info` of a completed one showed
   `Verification: Not performed`. Each is now `failed ✗`, and `info` says
   `Status: FAILED` with the reason. A later `verify --all` checks such a download
-  again, so a file still gone is still a missing file, not skipped (#65).
+  again, so a file still gone is still a missing file, not skipped (#65, #70).
 - `forgedl download` saves a relative `-o` path and the default file name in the
   folder it runs in, as does the interactive app's `download`, and sends the service
   the absolute path, which the `Submitted` line, `list` and `info` show. They were
