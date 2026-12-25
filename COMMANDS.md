@@ -87,6 +87,16 @@ forgedl download https://example.com/file.zip --watch
 - A destination that already holds a non-empty file is not overwritten: unless the
   download can resume that file (it has the server's ETag or Last-Modified), it fails
   with `File already exists and cannot be safely resumed: PATH`, which `info` shows.
+- No two downloads that may still write a file save to one destination (#41). While a
+  download is pending, downloading or paused, an `--output` that names its file is
+  refused: `Failed URL: PATH is already the destination of download 3 (pending)`, and
+  the command exits 1. A file name taken from the URL (without `--output`, with an
+  `--output` folder, and for each URL of `--input-file`) that such a download holds
+  is saved under the first free numbered name instead, and a line under its
+  `Submitted` line says so: `setup.bin is already the destination of download 3
+  (pending): saved as setup (1).bin`. So two URLs of one name in a URL file, or one
+  URL twice, save two files. Once the other download has ended, its file is in the
+  way as above.
 - An `--output` that names a folder that exists saves the file in it, under the name
   it would get without `--output`: `-o ~/Downloads` saves `~/Downloads/file.zip`, and
   the `Submitted` line, `list` and `info` name that file. A file of that name already
@@ -214,8 +224,13 @@ Resume a paused download. The chunks it finished are kept, and an unfinished chu
 goes on after the bytes it kept, when the server's file has not changed (see
 [ARCHITECTURE.md](ARCHITECTURE.md#55-resuming-a-download)).
 
+A download whose destination another pending, downloading or paused download saves to
+is not resumed: `Cannot resume: PATH is already the destination of download 4
+(pending)`, and the command exits 1 (#41).
+
 - `-a`, `--all`: resume every paused download. One already running is skipped
-  (`already active`).
+  (`already active`), and so is one whose destination another download holds, with
+  that reason.
 - `-y`, `--yes`: leave out the notice of `--all`.
 
 ### `forgedl cancel`
@@ -241,10 +256,13 @@ once.
 A destination that holds a non-empty file the download cannot resume (it has no ETag
 or Last-Modified from the server) is not overwritten: the retry is refused with
 `Cannot retry: destination file 'NAME' exists and cannot be safely resumed. Delete or
-rename the file to retry.`, and exits 1.
+rename the file to retry.`, and exits 1. So is one whose destination another pending,
+downloading or paused download saves to: `Cannot retry: PATH is already the
+destination of download 4 (pending)` (#41).
 
 - `-a`, `--all`: retry every failed or cancelled download. One with no URL fails, and
-  one already running or whose destination cannot be resumed is skipped.
+  one already running, whose destination cannot be resumed, or whose destination
+  another download holds (one retried before it among them, say) is skipped.
 - `-y`, `--yes`: leave out the notice of `--all`.
 
 ### `forgedl verify`

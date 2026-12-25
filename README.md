@@ -12,6 +12,9 @@ that runs the downloads and a live terminal app to watch and manage them.
 - Pause, resume, cancel and retry; a resumed download keeps the bytes it has when the
   server's file has not changed (by its ETag or Last-Modified)
 - Retries with a growing wait between them
+- No two unfinished downloads save to one file: a file `-o` names that another
+  download saves to is refused, and a URL's file name another holds is saved under a
+  free numbered name (`setup (1).bin`), which `download` and the app say
 - Verification: a file's size and SHA-256, checked against its download's size and
   an expected SHA-256 given to this or an earlier verify, or else the one its last
   passing verify recorded; a failed verification exits 1

@@ -7,10 +7,13 @@ import pytest
 
 from forgedl.utils import (
     calculate_progress,
+    destination_key,
     filename_from_url,
     format_bytes,
     get_data_dir,
     get_database_path,
+    numbered,
+    unique_path,
 )
 
 
@@ -133,3 +136,41 @@ def test_filename_from_url_keeps_a_name_within_255_bytes() -> None:
 
     assert name == "é" * 127
     assert len(name.encode("utf-8")) <= 255
+
+
+def test_destination_key_is_one_for_every_way_of_writing_a_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    (tmp_path / "real").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "real")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(tmp_path)
+
+    assert destination_key("a.bin") == tmp_path.resolve() / "a.bin"
+    assert destination_key("./a.bin") == destination_key(tmp_path / "a.bin")
+    assert destination_key("~/a.bin") == destination_key(home / "a.bin")
+    assert destination_key(tmp_path / "link" / "a.bin") == destination_key(
+        tmp_path / "real" / "a.bin"
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("setup.bin", "setup (2).bin"),
+        ("a.tar.gz", "a (2).tar.gz"),
+        ("v1.2.zip", "v1.2 (2).zip"),
+        ("README", "README (2)"),
+    ],
+)
+def test_numbered_puts_the_number_before_the_suffix(name: str, expected: str) -> None:
+    assert numbered(Path("/d") / name, 2) == Path("/d") / expected
+
+
+def test_unique_path_passes_taken_destinations_and_files(tmp_path: Path) -> None:
+    (tmp_path / "setup (1).bin").write_bytes(b"mine")
+    taken = {destination_key(tmp_path / "setup.bin")}
+
+    assert unique_path(tmp_path / "setup.bin", taken) == tmp_path / "setup (2).bin"
+    assert unique_path(tmp_path / "other.bin", taken) == tmp_path / "other.bin"

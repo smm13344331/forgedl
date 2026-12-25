@@ -3,18 +3,23 @@
 
 The CLI, the interactive app and the service share these, so none of them
 imports another's front end: where the database lives, the next download id,
-a URL's file name, reading a file of URLs and how a time is shown.
+a URL's file name, a free name beside a taken one, reading a file of URLs and
+how a time is shown.
 """
 
 from __future__ import annotations
 
 import os
 import time
+from collections.abc import Collection
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .database import DownloadDatabase
+
+# The suffixes kept whole when a file name gets a number: "a (1).tar.gz".
+DOUBLE_SUFFIXES = (".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst", ".tar.lz")
 
 
 def format_bytes(size: int | None) -> str:
@@ -132,6 +137,39 @@ def filename_from_url(url: str) -> str:
         filename = "_" + filename[1:]
 
     return filename
+
+
+def destination_key(path: Path | str) -> Path:
+    """The file ``path`` names, as one key to compare downloads' destinations
+    by: ``~`` expanded, made absolute against the current folder and its links
+    followed, so ``same.bin``, ``./same.bin`` and its absolute path are one
+    destination."""
+    path = Path(path).expanduser()
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError):  # a loop of links, say
+        return Path(os.path.abspath(path))
+
+
+def numbered(path: Path, number: int) -> Path:
+    """``path`` with ``(number)`` before its suffix: ``a (1).iso``."""
+    name = path.name
+    lowered = name.lower()
+    suffix = next((s for s in DOUBLE_SUFFIXES if lowered.endswith(s)), path.suffix)
+    stem = name[: len(name) - len(suffix)] if suffix else name
+    return path.with_name(f"{stem} ({number}){suffix}")
+
+
+def unique_path(path: Path, taken: Collection[Path]) -> Path:
+    """``path``, or the first numbered one (:func:`numbered`) that is neither
+    a file nor taken by another download. ``taken`` holds the other downloads'
+    destinations as :func:`destination_key` gives them."""
+    candidate = path
+    number = 0
+    while destination_key(candidate) in taken or candidate.exists():
+        number += 1
+        candidate = numbered(path, number)
+    return candidate
 
 
 def is_http_url(url: str) -> bool:

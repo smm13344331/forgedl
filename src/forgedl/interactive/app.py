@@ -216,13 +216,16 @@ class CommandExecutor(CommandExecutorProtocol):
                 return _text_rich(f"[red]No valid URLs in:[/] {escape(input_file)}", "red")
             added = 0
             errors: list[str] = []
+            notes: list[str] = []
             for u in urls:
-                fb = await self._submit_one(u, output)
+                fb = await self._submit_one(u, output, notes)
                 if fb is None:
                     added += 1
                 else:
                     errors.append(fb.plain if hasattr(fb, "plain") else str(fb))
             msg = f"[green]Added {added} download(s) from {escape(input_file)}.[/]"
+            if notes:
+                msg += "\n" + "\n".join(notes)
             if errors:
                 msg += "\n" + "\n".join(errors[:5])
             return _text_rich(msg)
@@ -231,25 +234,32 @@ class CommandExecutor(CommandExecutorProtocol):
             return _text_rich("[red]No URL provided.[/]", "red")
         added = 0
         errors: list[str] = []
+        notes: list[str] = []
         for u in positional:
-            fb = await self._submit_one(u, output)
+            fb = await self._submit_one(u, output, notes)
             if fb is None:
                 added += 1
             else:
                 errors.append(fb.plain if hasattr(fb, "plain") else str(fb))
         msg = f"[green]Added {added} download(s).[/]"
+        if notes:
+            msg += "\n" + "\n".join(notes)
         if errors:
             msg += "\n" + "\n".join(errors[:5])
         return _text_rich(msg)
 
-    async def _submit_one(self, url: str, output: str | None):
-        """Submit a single download. Returns None on success, a feedback Text on error."""
+    async def _submit_one(self, url: str, output: str | None, notes: list[str]):
+        """Submit a single download. Returns None on success, a feedback Text on
+        error. The service's note on a download it took (the free name it saves
+        under when another download holds the URL's, #41) goes on ``notes``."""
         try:
-            await self._producer.api.add(url, Path(output) if output else None)
+            added = await self._producer.api.add(url, Path(output) if output else None)
         except UnexpectedReply:
             return _text_rich("[red]Error:[/] Unexpected empty response", "red")
         except ServiceError as exc:
             return _text_rich(f"[red]Error:[/] {exc}", "red")
+        if added.note:
+            notes.append(f"[yellow]{escape(added.note)}[/]")
         # Success: signal by returning None.
         return None
 
