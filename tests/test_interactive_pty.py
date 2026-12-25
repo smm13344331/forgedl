@@ -574,13 +574,16 @@ class TestInteractivePTY:
             session.close()
 
     def test_clear_command(self, started_service, runtime_env):
-        """'clear' clears command output."""
+        """'clear' empties the output area; it added 'Output cleared.' under
+        the answers it left (#66)."""
         session = self._start_session(runtime_env)
         try:
             session.wait_for("Forge-DL - CLI Dashboard", timeout=8.0)
+            session.send_line("list")
+            session.wait_for_drawn("No downloads found.", timeout=8.0)
             session.send_line("clear")
-            # Should not error; just returns.
-            time.sleep(0.5)
+            drawn = session._read(timeout=1.0)
+            assert not _drawn_contains(drawn, "Output cleared.")
         finally:
             session.send_ctrl_c()
             session.close()

@@ -95,6 +95,7 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
 - A file name or an error text that ends in a backslash prints with one, as in the
   CLI (#58).
 - Its `list` gives a total it does not know as `Unknown` (#58).
+- Its `clear` empties the output area, as Ctrl+L does (#66).
 
 ### The browser extension
 

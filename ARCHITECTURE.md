@@ -678,9 +678,10 @@ loop, prompt_toolkit's, and starts no thread beside it:
   prompt_toolkit `Application`, its keys (Tab, Up, Down, Ctrl+L, Ctrl+C), and its one
   renderer. Each row is a download's id, file name, status, a 20-cell bar, its
   percentage and, while it is downloading, its speed; below the rows, the last 10
-  answers of the commands. The `forgedl` logger's warnings show there too while the
-  app runs. Each answer's markup is parsed when it comes, with its style as the base
-  of its text, so no closing tag follows its last value (#58).
+  answers of the commands, which `clear` and Ctrl+L empty (#66). The `forgedl`
+  logger's warnings show there too while the app runs. Each answer's markup is parsed
+  when it comes, with its style as the base of its text, so no closing tag follows its
+  last value (#58).
 - The service is started, when it is not running, before the loop starts (starting it
   waits for its socket). Then the producer connects (waiting up to 2 s for the
   snapshot) and the prompt_toolkit app runs. On exit, also while it reconnects or a

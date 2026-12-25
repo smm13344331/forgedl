@@ -124,5 +124,7 @@ is made.
 - `cancel` of a running download leaves it cancelled, with `Cancelled by user`, and
   `retry` starts it again; its task ended by writing it paused, over the cancel, and
   `retry` then refused it (#38).
+- The interactive app's `clear` empties the output area, as Ctrl+L does: it left the
+  answers there and added `Output cleared.` under them (#66).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

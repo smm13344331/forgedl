@@ -114,6 +114,59 @@ class TestABackslashAtTheEnd:
         assert drawn.splitlines()[-1] == "Skipped back\\"
 
 
+class TestClear:
+    """A typed ``clear`` empties the output area, as Ctrl+L does; it added
+    ``Output cleared.`` under the answers it left (#66)."""
+
+    @staticmethod
+    def screen(dashboard: InteractiveDashboard) -> str:
+        return dashboard._render(dashboard.state.snapshot).plain
+
+    @staticmethod
+    async def dashboard_after_list() -> InteractiveDashboard:
+        dashboard = InteractiveDashboard(
+            app_state=AppState(), executor=CommandExecutor(Producer(RECORD))
+        )
+        listed = ParsedCommand(raw="list", command="list", args=[])
+        dashboard._emit_feedback(await dashboard.command.executor.execute(listed, None))
+        assert "Downloads:" in TestClear.screen(dashboard)
+        return dashboard
+
+    async def test_after_list(self) -> None:
+        dashboard = await self.dashboard_after_list()
+        empty = self.screen(InteractiveDashboard(app_state=AppState()))
+
+        dashboard.command.set_text("clear")
+        dashboard._on_enter(None)
+
+        assert self.screen(dashboard) == empty
+        assert "Output" not in self.screen(dashboard)
+        assert dashboard.command.text == ""
+        assert dashboard.command.history.list() == ["clear"]
+
+    async def test_as_ctrl_l(self) -> None:
+        typed = await self.dashboard_after_list()
+        keyed = await self.dashboard_after_list()
+
+        typed.command.set_text("clear")
+        typed._on_enter(None)
+        keyed._clear_output()
+
+        assert self.screen(typed) == self.screen(keyed)
+
+    def test_after_a_refused_command(self) -> None:
+        dashboard = InteractiveDashboard(app_state=AppState())
+        dashboard.command.set_text("config")
+        dashboard._on_enter(None)
+        assert "Unknown command" in self.screen(dashboard)
+
+        dashboard.command.set_text("clear")
+        dashboard._on_enter(None)
+
+        assert "Unknown command" not in self.screen(dashboard)
+        assert dashboard.command.peek_feedback() == []
+
+
 class TestTheTotalInList:
     """``list`` gives a total the service does not know as Unknown, as the
     CLI's ``info`` does, never as None."""

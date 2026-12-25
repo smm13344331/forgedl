@@ -105,7 +105,8 @@ def _local_feedback(parsed: ParsedCommand):
     if parsed.command == "help":
         return _help_feedback(parsed)
     if parsed.command == "clear":
-        return _text_rich("[dim]Output cleared.[/]")
+        # Nothing to show: the dashboard empties its output area (_on_enter).
+        return Text()
     if parsed.command in ("exit", "quit"):
         return _text_rich("[yellow]Exiting dashboard...[/]")
     return None
@@ -461,7 +462,12 @@ class InteractiveDashboard:
     def _on_enter(self, buf) -> None:
         """Buffer accept-handler: pressing Enter submits the command."""
         text = self.command.text
+        command = self.command.parse(text).command
         result = self.command.submit()
+        if command == "clear":
+            # A typed 'clear' empties the output area, as Ctrl+L does.
+            self._clear_output()
+            return
         if result is not None:
             feedback_text = getattr(result, "plain", getattr(result, "text", "")) or ""
             if feedback_text.strip():
