@@ -1610,3 +1610,251 @@ async def test_cli_verify_of_a_download_of_an_empty_file(
     assert code == 0, again
     assert verified_line in again
     assert "  Skipped (no file): 0" in again
+
+
+# ---------------------------------------------------------------------------
+# 20. A retry downloads the file again, with no verify's result (#69).
+# ---------------------------------------------------------------------------
+RETRIED = bytes(i % 251 for i in range(64 * 1024))
+
+
+def _row(lines: list[str], name: str) -> list[str]:
+    """The cells of ``list``'s row for the file ``name``."""
+    row = next(line for line in lines if name in line)
+    return [cell.strip() for cell in row.split("│") if cell.strip()]
+
+
+async def test_a_retry_drops_a_failed_verify_s_result(downloading, cli_on, tmp_path):
+    """#69: verify a download (passes), delete its file, verify (fails:
+    Destination file does not exist), retry (downloads it again, completed):
+    list showed 'completed ✗' and info 'Verification: FAILED, Destination
+    file does not exist' for a file that is there. The retried download is
+    completed and not verified until a verify of its new file, which passes."""
+    from .browser_server import FileServer
+
+    server = FileServer({"/r.bin": RETRIED}).start()
+    target = tmp_path / "r.bin"
+    try:
+        code, added = cli_on("download", server.url("/r.bin"), "-o", str(target))
+        assert code == 0, added
+        assert (await _finished(downloading, 1)).status == DownloadStatus.COMPLETED
+        code, passed = cli_on("verify", "1")
+        assert code == 0, passed
+        target.unlink()
+        code, failed = cli_on("verify", "1")
+        assert code == 1, failed
+        assert "Destination file does not exist" in failed[0]
+
+        code, retried = cli_on("retry", "1")
+        assert code == 0, retried
+        record = await _finished(downloading, 1)
+    finally:
+        server.stop()
+
+    assert record.status == DownloadStatus.COMPLETED, record.error
+    assert target.read_bytes() == RETRIED
+    assert record.verification_error is None
+    assert record.verified_at is None
+    assert record.sha256 is None
+
+    code, listed = cli_on("list")
+    assert code == 0, listed
+    assert _row(listed, "r.bin")[1:3] == ["completed", "?"]
+    code, info = cli_on("info", "1")
+    assert code == 0, info
+    assert info[-1] == "Verification: Not performed"
+    assert not [line for line in info if "FAILED" in line or "VERIFIED" in line]
+
+    code, again = cli_on("verify", "1")
+    assert code == 0, again
+    assert again[1] == f"  SHA-256: {_sha(RETRIED)}"
+
+
+class _Idle:
+    """Stands in for the downloader: a download runs until it is cancelled."""
+
+    async def download(
+        self, download, config, site=None, owns_partial_file=False
+    ) -> None:
+        await asyncio.Event().wait()
+
+
+@pytest.mark.parametrize(
+    ("method", "params"),
+    [("retry_download", {"download_id": 1}), ("bulk_retry_downloads", {})],
+    ids=["retry", "retry-all"],
+)
+async def test_retry_and_retry_all_drop_the_verify_s_result(svc, method, params):
+    """#69: retry and retry --all clear a failed verify's error and the
+    time and SHA-256 a passing verify recorded; the expected SHA-256 given to
+    verify stays."""
+    payload = b"v" * 100
+    _make_download(svc, "v.bin", payload, status=DownloadStatus.COMPLETED)
+    assert svc.verify_download({"download_id": 1})["verified"] is True
+    wanted = _sha(b"x" * 100)
+    failed = svc.verify_download({"download_id": 1, "expected_sha256": wanted})
+    assert failed["verified"] is False
+    (svc.database.db_path.parent / "v.bin").unlink()
+    svc.download_manager = _Idle()
+
+    getattr(svc, method)(params)
+    task = svc.download_tasks[1]
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+    record = svc.database.get_download(1)
+    assert record.verification_error is None
+    assert record.verified_at is None
+    assert record.sha256 is None
+    assert record.actual_size is None
+    assert record.expected_sha256 == wanted
+
+
+async def test_verify_after_a_retry_of_a_changed_file_checks_the_new_file(
+    downloading, cli_on, tmp_path
+):
+    """#69: verify, damage, verify, change the served file, retry, verify. The
+    retry downloaded the new file, but verify compared it with the old pass's
+    SHA-256 and failed it ('SHA-256 changed since the last verify'). It now
+    passes, and records the new file's SHA-256."""
+    from .browser_server import FileServer
+
+    changed = bytes(i % 241 for i in range(80 * 1024))
+    server = FileServer({"/c.bin": RETRIED}).start()
+    target = tmp_path / "c.bin"
+    try:
+        code, added = cli_on("download", server.url("/c.bin"), "-o", str(target))
+        assert code == 0, added
+        assert (await _finished(downloading, 1)).status == DownloadStatus.COMPLETED
+        code, passed = cli_on("verify", "1")
+        assert code == 0, passed
+        target.write_bytes(b"d" * len(RETRIED))
+        code, failed = cli_on("verify", "1")
+        assert code == 1, failed
+        assert failed[0].endswith("SHA-256 changed since the last verify")
+
+        server.files["/c.bin"] = changed
+        code, retried = cli_on("retry", "1")
+        assert code == 0, retried
+        record = await _finished(downloading, 1)
+    finally:
+        server.stop()
+    assert record.status == DownloadStatus.COMPLETED, record.error
+    assert target.read_bytes() == changed
+
+    code, again = cli_on("verify", "1")
+    assert code == 0, again
+    assert again[1:3] == [f"  SHA-256: {_sha(changed)}", f"  Size: {len(changed):,} bytes"]
+    assert downloading.database.get_download(1).sha256 == _sha(changed)
+
+
+class _Writes:
+    """Stands in for the downloader: writes ``payload`` as the download's file
+    and records it completed, its size not known, as a download recorded
+    before #40 kept it."""
+
+    def __init__(self, database: DownloadDatabase, payload: bytes) -> None:
+        self.database = database
+        self.payload = payload
+
+    async def download(
+        self, download, config, site=None, owns_partial_file=False
+    ) -> None:
+        download.output_path.write_bytes(self.payload)
+        download.downloaded_bytes = len(self.payload)
+        download.status = DownloadStatus.COMPLETED
+        self.database.update_download(download)
+
+
+async def test_with_no_known_total_a_retry_drops_the_verified_size(svc):
+    """#69: with no known total, verify compares the file's size with the one
+    its last passing verify recorded. After a retry downloaded a file the
+    server changed, verify failed it ('Size mismatch: expected 10240 bytes,
+    the file has 20000') even with the new file's -e, so only flush and a new
+    download cleared it. It now passes, with -e and without."""
+    _make_download(
+        svc, "n.bin", b"o" * 10240, status=DownloadStatus.COMPLETED, total_bytes=None
+    )
+    assert svc.verify_download({"download_id": 1})["actual_size"] == 10240
+    (svc.database.db_path.parent / "n.bin").write_bytes(b"d" * 10240)
+    assert svc.verify_download({"download_id": 1})["verified"] is False
+    # The server's validator, which lets the retry go on from the file there.
+    record = svc.database.get_download(1)
+    record.etag = '"v1"'
+    svc.database.update_download(record)
+
+    changed = b"n" * 20000
+    svc.download_manager = _Writes(svc.database, changed)
+    assert svc.retry_download({"download_id": 1}) == {"status": "scheduled"}
+    record = await _finished(svc, 1)
+    assert (record.status, record.total_bytes) == (DownloadStatus.COMPLETED, None)
+
+    with_e = svc.verify_download({"download_id": 1, "expected_sha256": _sha(changed)})
+    assert with_e["verified"] is True, with_e
+    assert with_e["actual_size"] == 20000
+    assert svc.verify_download({"download_id": 1})["verified"] is True
+
+
+# ---------------------------------------------------------------------------
+# 21. A paused download is not verified (#69).
+# ---------------------------------------------------------------------------
+PAUSED_REFUSAL = (
+    "Cannot verify download in paused state; verify the on-disk file once the "
+    "download is finished or failed"
+)
+
+
+def test_verify_refuses_a_paused_download(svc):
+    """#69: verify of a paused download failed it ('Destination file does not
+    exist': its bytes are in its chunk files), and resume then refused it. It
+    is refused, as a pending or downloading one, and left as it was."""
+    _make_download(svc, "p.bin", b"", status=DownloadStatus.PAUSED, create_file=False)
+    before = svc.database.get_download(1)
+
+    result = svc.verify_download({"download_id": 1})
+
+    assert result == {"error": {"code": 400, "message": PAUSED_REFUSAL}}
+    assert svc.database.get_download(1) == before
+    assert before.refusal("resume") is None
+
+
+async def test_cli_verify_of_a_paused_download_then_resume(
+    downloading, cli_on, tmp_path
+):
+    """#69, the line's steps: download a slow file, pause it, verify it,
+    resume it. verify exits 1 and changes nothing; resume goes on from the
+    kept bytes and completes the file."""
+    from .browser_server import FileServer
+
+    payload = bytes(i % 239 for i in range(256 * 1024))
+    server = FileServer({"/slow.bin": payload}, rate=64 * 1024).start()
+    target = tmp_path / "slow.bin"
+    try:
+        code, added = cli_on("download", server.url("/slow.bin"), "-o", str(target))
+        assert code == 0, added
+        for _ in range(500):
+            if any(
+                r.method == "GET" and r.headers.get("Range") != "bytes=0-0"
+                for r in server.requests_for("/slow.bin")
+            ):
+                break
+            await asyncio.sleep(0.02)
+        task = downloading.download_tasks[1]
+        code, paused = cli_on("pause", "1")
+        assert code == 0, paused
+        await asyncio.gather(task, return_exceptions=True)
+
+        code, verified = cli_on("verify", "1")
+        assert code == 1, verified
+        assert verified == [f"Verification Error: {PAUSED_REFUSAL}"]
+        record = downloading.database.get_download(1)
+        assert record.status == DownloadStatus.PAUSED
+        assert record.verification_error is None
+
+        code, resumed = cli_on("resume", "1")
+        assert code == 0, resumed
+        record = await _finished(downloading, 1)
+    finally:
+        server.stop()
+    assert record.status == DownloadStatus.COMPLETED, record.error
+    assert target.read_bytes() == payload
