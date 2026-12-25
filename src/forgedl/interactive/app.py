@@ -529,8 +529,9 @@ class InteractiveDashboard:
             feedback_text = getattr(result, "plain", getattr(result, "text", "")) or ""
             if feedback_text.strip():
                 self._emit_feedback(result)
-        # Check exit after a successful submit (buffer was cleared by submit).
-        if text.strip() in ("exit", "quit"):
+        # The parsed command, as for its answer: q, quit and exit in any case
+        # leave, as they say they do (#80).
+        if command == "exit":
             self._request_exit(None)
 
     # -- layout ----------------------------------------------------------

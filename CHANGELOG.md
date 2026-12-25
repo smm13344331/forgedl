@@ -198,5 +198,8 @@ is made.
   `Actual size: 4,096 bytes`, the folder's own size, where `verify --all` says
   `its destination is not a file`. `verify --all` names a completed download whose
   destination became a folder the same way (#77).
+- The interactive app's `q`, and `exit` or `quit` in any case, such as `EXIT` or
+  `Quit`, leave the app: they printed `Exiting dashboard...` and the app stayed open,
+  as only a lower-case `exit` or `quit` left (#80).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

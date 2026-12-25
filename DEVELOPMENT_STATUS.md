@@ -114,6 +114,7 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
   CLI (#58).
 - Its `list` gives a total it does not know as `Unknown` (#58).
 - Its `clear` empties the output area, as Ctrl+L does (#66).
+- Its `exit`, `quit` and `q`, in any case, leave it (#80).
 - Its `verify` of a file that fails says why, and its `info` shows the download's
   verification, as the CLI's do (#66).
 

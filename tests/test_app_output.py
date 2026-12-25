@@ -171,6 +171,34 @@ class TestClear:
         assert dashboard.command.peek_feedback() == []
 
 
+class TestExit:
+    """``exit``, ``quit`` and ``q``, in any case, leave the app, as their answer
+    says; ``q``, ``EXIT`` and ``Quit`` said so and stayed (#80)."""
+
+    @staticmethod
+    def enter(typed: str) -> InteractiveDashboard:
+        dashboard = InteractiveDashboard(
+            app_state=AppState(), executor=CommandExecutor(None)
+        )
+        dashboard.command.set_text(typed)
+        dashboard._on_enter(None)
+        return dashboard
+
+    @pytest.mark.parametrize("typed", ["exit", "quit", "q", "Q", "EXIT", "Quit", " q "])
+    def test_leaves(self, typed: str) -> None:
+        dashboard = self.enter(typed)
+
+        assert dashboard._should_exit
+        assert TestClear.screen(dashboard).splitlines()[-1] == "Exiting dashboard..."
+
+    @pytest.mark.parametrize("typed", ["exits", "qq", "help q", "list"])
+    def test_another_command_stays(self, typed: str) -> None:
+        dashboard = self.enter(typed)
+
+        assert not dashboard._should_exit
+        assert "Exiting dashboard..." not in TestClear.screen(dashboard)
+
+
 class TestNoNone:
     """An answer with no reason or no outcome says so, never ``None`` (#66)."""
 
