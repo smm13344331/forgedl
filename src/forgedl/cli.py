@@ -312,6 +312,18 @@ class ServiceSpeedColumn(TransferSpeedColumn):
         )
 
 
+class WatchPercentageColumn(TaskProgressColumn):
+    """A watched download's percentage. Rich's gives 0% for a total of 0
+    while its bar is full, so a download of 0 bytes ended at ``0/0 bytes``
+    and 0% though it completed; all of its 0 bytes are there, so it shows
+    100%, as its bar does."""
+
+    def render(self, task) -> Text:
+        if task.total == 0:
+            return Text("100%", style="progress.percentage", justify=self.justify)
+        return super().render(task)
+
+
 class WatchProgressHandler:
     """Handles live progress display for watched downloads.
 
@@ -345,7 +357,7 @@ class WatchProgressHandler:
             BarColumn(),
             DownloadColumn(),
             ServiceSpeedColumn(),
-            TaskProgressColumn(),
+            WatchPercentageColumn(),
             console=console,
             disable=False,
         )

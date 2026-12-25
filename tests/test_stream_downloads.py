@@ -71,7 +71,8 @@ class OneStreamServer:
       bytes and holds its connection open, sending nothing, until
       :attr:`released` is set;
     - ``bursts``: as ``norange``, but each transfer sends :data:`BURST` bytes
-      :data:`BURSTS` times, :data:`BURST_GAP` apart, before the rest.
+      :data:`BURSTS` times, :data:`BURST_GAP` apart, before the rest;
+    - ``empty``: as ``plain``, a file of 0 bytes.
 
     A kind in :attr:`gone` answers 404, as a link that no longer serves.
     """
@@ -109,7 +110,7 @@ class OneStreamServer:
         kind = request.match_info["kind"]
         if kind in self.gone:
             return web.Response(status=404)
-        body = COMPRESSED if kind == "gzip" else PAYLOAD
+        body = {"gzip": COMPRESSED, "empty": b""}.get(kind, PAYLOAD)
         headers = {"Content-Type": "application/octet-stream"}
         if kind != "chunked":
             headers["Content-Length"] = str(len(body))
@@ -400,6 +401,25 @@ async def test_the_watch_bar_keeps_the_speed_of_bytes_in_bursts(
     assert len(between) >= 2 * (BURSTS - 1), seen
     assert all(speed not in ("?", "0 bytes/s") for *_, speed in between), between
     assert (tmp_path / "bursts.bin").read_bytes() == PAYLOAD
+
+
+async def test_the_watch_bar_of_an_empty_file_ends_at_100_percent(
+    service, server, tmp_path
+):
+    """#90: ``download --watch`` of a file of 0 bytes, a 200 with no byte
+    ranges, ended at ``0/0 bytes ? 0%`` though it completed, where a 1 kB
+    file ends at 100%: Rich gives 0% for a total of 0. It ends at 100%."""
+    dl_id = await _add_download(service, server.url("empty"), tmp_path, "empty.bin")
+    handler, _, watch = _speed_watch(service, dl_id)
+    await asyncio.to_thread(watch)
+
+    assert dl_id in handler.completed_downloads
+    shown = Console(width=120, color_system=None, record=True, file=io.StringIO())
+    shown.print(handler.progress.make_tasks_table(handler.progress.tasks))
+    [line] = shown.export_text().splitlines()
+    assert line.startswith(f"ID {dl_id}: empty.bin"), line
+    assert " 0/0 bytes " in line and line.endswith(" 100%"), line
+    assert (tmp_path / "empty.bin").read_bytes() == b""
 
 
 @pytest.mark.parametrize("kind", ["cut", "cut-plain"])

@@ -748,7 +748,9 @@ the snapshot and then each `added`, `progress` and record event. Its speed colum
 own estimate, which needs two updates of the bar and holds its last value while no
 byte arrives, stands in only for a completed download, as its average (#42). A
 download with bytes and no speed shows `0 bytes/s`, as a stalled one does a second
-after its last bytes (#90). A download's bar ends
+after its last bytes (#90). Its percentage column (`cli.WatchPercentageColumn`)
+shows 100% for a total of 0, as Rich's full bar does there, where Rich's own gives 0%,
+so a completed download of 0 bytes ends at 100% (#90). A download's bar ends
 when it completes, fails, is cancelled or is removed: a failed or removed one as
 `FAILED` and the reason, in red, and a cancelled one as `CANCELLED`, in the grey of a
 cancelled download, since a cancel is no failure. The watch ends when every one has,

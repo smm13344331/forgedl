@@ -408,5 +408,8 @@ is made.
   a verify failed after its transfer completed is checked again: they said a failed
   or cancelled one with no file is skipped, though a verified download whose file
   was deleted is listed as a missing file on every `verify --all` (#90).
+- `download --watch` of a file of 0 bytes ends at `0/0 bytes` and 100%, as a 1 kB
+  file ends at 100%: it ended at `0/0 bytes ? 0%` though it completed, since Rich
+  gives a total of 0 a percentage of 0 (#90).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

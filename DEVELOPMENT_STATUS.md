@@ -36,7 +36,8 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
   answer) shows its bytes growing in `--watch`, the app and `list` while it runs, and
   records the file's size as its downloaded bytes and its total once complete; one cut
   part-way starts over from byte 0, with a validator or without (#40). `list` and
-  `info` show it `downloading` while it runs (#89).
+  `info` show it `downloading` while it runs (#89). `--watch` ends a completed file of
+  0 bytes at 100%, as any other (#90).
 - A download in chunks shows its bytes, percentage and speed moving as its chunks
   write, in `--watch`, the app, `list` and `info`, not only when a chunk ends; its
   bytes are the sum of the bytes its chunks have written, and its speed is measured

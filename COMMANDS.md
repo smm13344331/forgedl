@@ -130,7 +130,8 @@ bursts seconds apart keeps their speed between them, until twice the longest wai
 between them has passed with none. A download in one
 stream (a server without byte ranges, a compressed or a chunked answer) moves the bar
 as it arrives too, with no total until it completes when the server gave no size; a
-completed download's bar ends on its file's size. A download that fails, or whose
+completed download's bar ends on its file's size at 100%, a file of 0 bytes at
+`0/0 bytes` and 100% (#90). A download that fails, or whose
 record is removed, ends as `ID 1: FAILED:` and the reason, in red. One cancelled, from
 this terminal or another (`forgedl cancel 1`), ends as `ID 1: CANCELLED`, in grey, as a
 cancel is no failure. The watch stops once every download's bar has ended, and exits
