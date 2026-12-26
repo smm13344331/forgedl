@@ -361,11 +361,17 @@ async def test_a_resume_counts_the_bytes_its_chunks_kept_from_its_start(
     no speed."""
     svc, lifecycle = service
     dl_id = await _add_download(lifecycle, server.url, tmp_path, "held.bin")
+    held = CHUNKS * FIRST_HOLD
     await server.allow(FIRST_HOLD)
     await _until(lambda: server.holding_at(FIRST_HOLD), "the hold")
+    # The server has sent each chunk's bytes, but a chunk may not have read and
+    # written its last slice yet: a pause now would keep less than the hold.
+    await _until_shown(lifecycle, dl_id, held)
     reply = await _request(lifecycle, "p", "PAUSE_DOWNLOAD", {"download_id": dl_id})
     assert reply["result"]["status"] == "paused"
     await _until(lambda: dl_id not in svc.download_tasks, "the paused task's end")
+    stored = svc.database.get_download(dl_id)
+    assert sum(c.downloaded_bytes for c in stored.chunks) == held
 
     await server.allow(0)  # the resumed transfers send nothing until let go
     svc.config = DownloadConfig(max_concurrent_chunks_per_file=2)
@@ -380,7 +386,6 @@ async def test_a_resume_counts_the_bytes_its_chunks_kept_from_its_start(
     )
 
     assert telemetry.get(dl_id).speed_bytes_per_sec == 0
-    held = CHUNKS * FIRST_HOLD
     listed, record = await _until_shown(lifecycle, dl_id, held)
     assert listed["status"] == record["status"] == "downloading"
 
