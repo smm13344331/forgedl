@@ -467,5 +467,8 @@ is made.
   `Error: The current folder no longer exists: ...` once and adds nothing, as the
   CLI's `download` does: `download -i FILE` of 7 URLs printed the line once per URL,
   up to 5 times, under `Added 0 download(s) from FILE.` (#104).
+- Up and Down in the interactive app recall a command with the cursor at its end, so
+  what is typed next follows it: `info 1`, Enter, Up, `X` gave `Xinfo 1`, the cursor
+  left at the start of the empty line (#117).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

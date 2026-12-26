@@ -881,7 +881,8 @@ loop, prompt_toolkit's, and starts no thread beside it:
   stream task; its publish and subscribe drive the redraw.
 - `CommandInterface` (`command_interface.py`) holds the prompt's text, its history (100
   commands) and its completion, and parses a command; a bare `http://` or `https://`
-  URL is a `download`. It never writes to the terminal.
+  URL is a `download`. Up and Down put a command from the history in the prompt with
+  `set_text`, the cursor at its end (#117). It never writes to the terminal.
 - `InteractiveDashboard` (`app.py`) is the terminal's one owner: one full-screen
   prompt_toolkit `Application`, its keys (Tab, Up, Down, Ctrl+L, Ctrl+C), and its one
   renderer. Each row is a download's id, file name, status, a 20-cell bar, its
