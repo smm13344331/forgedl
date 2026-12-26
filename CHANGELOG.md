@@ -488,7 +488,10 @@ is made.
   cells, instead of always 30, so the rows still line up and `run.iso`'s row shows
   its bar, percentage and speed again; at 60 columns a completed `a.bin` row shows
   its whole bar and percentage, as before #117 (#121).
+- `forgedl browser install` fetches Firefox's signed extension from the releases of
+  the repository that publishes them, `Apog1366/forgedl`, named once in
+  `forgedl.browser.RELEASES_URL` (#123).
 - The wheel and the sdist ship the licence text they declare: upstream's `LICENSE`
   and `NOTICE`, listed in `license-files` (#124).
 
-[Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD
+[Unreleased]: https://github.com/Apog1366/forgedl/compare/93e4ca3...HEAD
