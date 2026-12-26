@@ -1005,8 +1005,9 @@ paused download's chunks, a database) is kept, and nothing above it is touched (
 `ConfigManager` reads `config.toml` in `$XDG_CONFIG_HOME/forgedl` (by default
 `~/.config/forgedl`) with `tomllib` (`tomli` before Python 3.11) and writes it with
 `tomli-w`. Keys it does not know are ignored; the old `max_concurrent` is read as
-`max_concurrent_files`. A file it cannot read, or a value `DownloadConfig` refuses, is
-logged as an error and every default applies. The service reads it once, at its
+`max_concurrent_files`. A file it cannot read, or a value `DownloadConfig` refuses (one
+out of its range, or TOML's `nan` or `inf`, which no comparison refuses), is logged as
+an error and every default applies. The service reads it once, at its
 start. `SET_CONFIG` writes it, leaving out `bandwidth_limit` when there is none (TOML
 has no null), and keeping `download_dir`, ForgeDL's folder (its `output-dir`
 setting), which the browser extension's helper reads (`load_download_dir`).
