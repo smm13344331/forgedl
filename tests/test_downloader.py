@@ -17,6 +17,7 @@ from forgedl.database import DownloadDatabase
 from forgedl.downloader import (
     DownloadError,
     DownloadManager,
+    attempts_text,
     if_range_validator,
 )
 from forgedl.models import (
@@ -1665,9 +1666,35 @@ async def test_a_refused_connection_names_no_tls_setting(
 
     assert download.status == DownloadStatus.FAILED
     assert download.error == (
-        "Download failed after 1 attempts: "
+        "Download failed after 1 attempt: "
         f"Cannot connect to host 127.0.0.1:{port}: Connection refused"
     )
+
+
+@pytest.mark.asyncio
+async def test_a_failure_after_retries_counts_its_attempts(tmp_path: Path) -> None:
+    """A download that was retried counts its attempts in the plural; one
+    tried once says ``1 attempt`` (the tests above)."""
+
+    port = _closed_port()
+    download = make_download(f"http://127.0.0.1:{port}/x.bin", tmp_path / "x.bin")
+
+    await DownloadManager().download(
+        download, DownloadConfig(retry_attempts=1, retry_backoff_max=0.01)
+    )
+
+    assert download.status == DownloadStatus.FAILED
+    assert download.error == (
+        "Download failed after 2 attempts: "
+        f"Cannot connect to host 127.0.0.1:{port}: Connection refused"
+    )
+
+
+@pytest.mark.parametrize(
+    ("count", "text"), [(1, "1 attempt"), (2, "2 attempts"), (4, "4 attempts")]
+)
+def test_attempts_text(count: int, text: str) -> None:
+    assert attempts_text(count) == text
 
 
 @pytest.mark.asyncio
@@ -1682,7 +1709,7 @@ async def test_a_host_that_does_not_resolve_names_no_tls_setting(
 
     assert download.status == DownloadStatus.FAILED
     assert download.error.startswith(
-        "Download failed after 1 attempts: "
+        "Download failed after 1 attempt: "
         "Cannot connect to host no-such-host.invalid:80: "
     )
     assert "ssl" not in download.error
@@ -1744,7 +1771,7 @@ async def test_a_certificate_that_fails_verification_is_not_retried(
 
     assert time.monotonic() - started < 1.0
     assert download.status == DownloadStatus.FAILED
-    assert download.error.startswith("Download failed after 1 attempts: ")
+    assert download.error.startswith("Download failed after 1 attempt: ")
     assert "CERTIFICATE_VERIFY_FAILED" in download.error
 
 
@@ -1780,7 +1807,7 @@ async def test_a_chunk_whose_certificate_fails_verification_is_not_retried(
 
     assert attempts == 1
     assert not error.value.retryable
-    assert str(error.value).startswith("Chunk download failed after 1 attempts: ")
+    assert str(error.value).startswith("Chunk download failed after 1 attempt: ")
 
 
 @pytest.fixture
@@ -1824,7 +1851,7 @@ async def test_an_https_url_to_a_plain_http_server_names_its_cause(
 
     assert download.status == DownloadStatus.FAILED
     assert download.error == (
-        "Download failed after 1 attempts: "
+        "Download failed after 1 attempt: "
         f"Cannot connect to host 127.0.0.1:{port}: "
         "Connection closed in the TLS handshake (is it an HTTPS server?)"
     )

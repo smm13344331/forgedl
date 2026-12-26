@@ -2555,7 +2555,7 @@ def test_a_failed_download_s_own_file_is_still_verified(svc, cli_on):
     failed after it wrote its file is verified by verify and by verify --all,
     as before. Only a ``File already exists and cannot be safely resumed``
     failure, which wrote no file, is refused."""
-    _make_download(svc, "one.bin", PASSED, error="Download failed after 1 attempts")
+    _make_download(svc, "one.bin", PASSED, error="Download failed after 1 attempt")
     _make_download(
         svc,
         "two.bin",

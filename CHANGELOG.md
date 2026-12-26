@@ -495,7 +495,7 @@ is made.
   and `NOTICE`, listed in `license-files` (#124).
 - A server certificate that fails verification (self-signed, expired, another host's,
   signed by an unknown CA) fails the download at its first attempt, as
-  `Download failed after 1 attempts: ... CERTIFICATE_VERIFY_FAILED ...`, instead of
+  `Download failed after 1 attempt: ... CERTIFICATE_VERIFY_FAILED ...`, instead of
   after 4 attempts and about 5 seconds of waits that could not pass it (#128).
 - An https URL to a server that closes the connection in its TLS handshake, as one
   that speaks only plain HTTP may, fails with
@@ -505,5 +505,8 @@ is made.
   longer fail with "Another instance is already running": the one whose service
   takes the lock starts it, and the others wait for it to answer and add their
   downloads (#125).
+- A download, or a chunk, that failed at its first attempt says `failed after 1
+  attempt`, not `1 attempts`: every certificate that fails verification, and every
+  failure with `retry_attempts = 0` (#131).
 
 [Unreleased]: https://github.com/Apog1366/forgedl/compare/93e4ca3...HEAD
