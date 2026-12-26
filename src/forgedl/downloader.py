@@ -107,6 +107,13 @@ def no_retry_passes(exc: BaseException) -> bool:
     return isinstance(exc, aiohttp.ClientConnectorCertificateError)
 
 
+def attempts_text(count: int) -> str:
+    """How many attempts a failure took, in words: ``1 attempt``, ``4 attempts``.
+    A failure no retry passes, or one with ``retry_attempts = 0``, took one."""
+
+    return f"{count} attempt" if count == 1 else f"{count} attempts"
+
+
 # The cause of a connection the server closed in the TLS handshake. asyncio
 # raises it as a ConnectionResetError with no errno and no text, as from a
 # server that speaks only plain HTTP and closes on a request it cannot read.
@@ -362,8 +369,9 @@ class DownloadManager:
                             or no_retry_passes(exc)
                         ):
                             raise DownloadError(
-                                f"Download failed after "
-                                f"{retry_count + 1} attempts: {describe_failure(exc)}"
+                                "Download failed after "
+                                f"{attempts_text(retry_count + 1)}: "
+                                f"{describe_failure(exc)}"
                             ) from exc
 
                         retry_count += 1
@@ -733,8 +741,9 @@ class DownloadManager:
                             or no_retry_passes(exc)
                         ):
                             raise DownloadError(
-                                f"Download failed after "
-                                f"{retry_count + 1} attempts: {describe_failure(exc)}"
+                                "Download failed after "
+                                f"{attempts_text(retry_count + 1)}: "
+                                f"{describe_failure(exc)}"
                             ) from exc
 
                         retry_count += 1
@@ -1586,7 +1595,7 @@ class DownloadManager:
 
                     raise DownloadError(
                         "Chunk download failed after "
-                        f"{retries + 1} attempts: {describe_failure(exc)}",
+                        f"{attempts_text(retries + 1)}: {describe_failure(exc)}",
                         retryable=not no_retry_passes(exc),
                     ) from exc
 

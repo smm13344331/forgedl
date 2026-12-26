@@ -526,7 +526,7 @@ async def test_a_refused_connection_names_no_tls_setting(
 
     assert dl["status"] == "failed"
     assert dl["error"] == (
-        "Download failed after 1 attempts: "
+        "Download failed after 1 attempt: "
         f"Cannot connect to host 127.0.0.1:{port}: Connection refused"
     )
 
