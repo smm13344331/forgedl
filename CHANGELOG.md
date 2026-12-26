@@ -491,5 +491,7 @@ is made.
 - `forgedl browser install` fetches Firefox's signed extension from the releases of
   the repository that publishes them, `Apog1366/forgedl`, named once in
   `forgedl.browser.RELEASES_URL` (#123).
+- The wheel and the sdist ship the licence text they declare: upstream's `LICENSE`
+  and `NOTICE`, listed in `license-files` (#124).
 
 [Unreleased]: https://github.com/Apog1366/forgedl/compare/93e4ca3...HEAD
