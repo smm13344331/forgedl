@@ -8,7 +8,7 @@ import socket
 from pathlib import Path
 
 import pytest
-from aiohttp import web
+from aiohttp import ClientSession, web
 
 from forgedl.database import DownloadDatabase
 from forgedl.downloader import (
@@ -5788,7 +5788,9 @@ async def compressing_server():
       proxy may;
     - ``ignore_range``: answer a range request with the whole file (200);
     - ``wrong_length_probe``: answer the one-byte probe with two bytes;
-    - ``head_allowed``: answer HEAD (else 405, so the size comes from a GET);
+    - ``head_allowed``: answer HEAD (else ``head_refusal``, so the size comes
+      from a GET);
+    - ``head_refusal``: the status of a refused HEAD (405);
     - ``weak_identity_etag``: give the identity answers a weak ETag too.
 
     An If-Range matches only the strong ETag or the Last-Modified date: a weak
@@ -5803,6 +5805,7 @@ async def compressing_server():
         ignore_range: bool = False,
         wrong_length_probe: bool = False,
         head_allowed: bool = True,
+        head_refusal: int = 405,
         weak_identity_etag: bool = False,
     ) -> tuple[str, RecordedRequests]:
         requests: RecordedRequests = []
@@ -5845,7 +5848,7 @@ async def compressing_server():
 
             if request.method == "HEAD":
                 if not head_allowed:
-                    return web.Response(status=405)
+                    return web.Response(status=head_refusal)
 
                 return web.Response(
                     headers={**headers, "Content-Length": str(len(body))},
@@ -6031,6 +6034,58 @@ async def test_metadata_get_fallback_asks_for_identity(
     assert get_ranges(requests)[:2] == ["bytes=0-0", "bytes=0-0"]
     assert download.total_bytes == len(COMPRESSIBLE_PAYLOAD)
     assert identity_asked(requests)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("head_refusal", [403, 404, 405, 501])
+async def test_download_takes_the_get_metadata_when_head_is_refused(
+    compressing_server,
+    chunk_home: Path,
+    tmp_path: Path,
+    head_refusal: int,
+) -> None:
+    """A server that refuses HEAD but serves GET gives its size by a GET.
+
+    An S3 presigned GET URL answers HEAD 403, and some servers answer it 404,
+    while the range probe's GET gets 206 with the size and the ETag.
+    """
+
+    url, requests = await compressing_server(
+        head_allowed=False,
+        head_refusal=head_refusal,
+    )
+    output_path = tmp_path / "README.md"
+    download = make_download(url, output_path)
+
+    await DownloadManager().download_parallel(download, chunked_config())
+
+    assert download.status == DownloadStatus.COMPLETED, download.error
+    assert download.error is None
+    assert sha256(output_path.read_bytes()) == sha256(COMPRESSIBLE_PAYLOAD)
+    assert [method for method, _ in requests].count("HEAD") == 1
+    assert get_ranges(requests)[:2] == ["bytes=0-0", "bytes=0-0"]
+    assert len(download.chunks) > 1
+    assert download.total_bytes == len(COMPRESSIBLE_PAYLOAD)
+    assert download.etag == STRONG_ETAG
+    assert download.last_modified == LAST_MODIFIED
+
+
+@pytest.mark.asyncio
+async def test_metadata_of_a_missing_file_fails_at_the_get(
+    local_server,
+) -> None:
+    """A file that HEAD and GET both answer 404 fails, and is not retried."""
+
+    base_url, _ = local_server
+    manager = DownloadManager()
+    manager._ensure_http_semaphore(DownloadConfig().max_http_requests)
+
+    async with ClientSession() as session:
+        with pytest.raises(DownloadError) as exc_info:
+            await manager._get_file_metadata(session, f"{base_url}/missing")
+
+    assert str(exc_info.value) == "GET metadata fallback failed: 404"
+    assert exc_info.value.retryable is False
 
 
 @pytest.mark.asyncio
