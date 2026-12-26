@@ -1,7 +1,8 @@
 """Domain models and configuration for Forge-DL."""
 
+import math
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from enum import Enum
 from pathlib import Path
 from typing import NamedTuple
@@ -517,6 +518,16 @@ class DownloadConfig:
 
     def validate(self) -> None:
         """Validate configuration values."""
+
+        # TOML has nan and inf, and no comparison below refuses them (nan <= 0
+        # is false): a timeout of nan ended the service at its first download.
+        # The command line refuses them too (settings.py).
+        for item in fields(self):
+            value = getattr(self, item.name)
+            if isinstance(value, float) and not math.isfinite(value):
+                raise ValueError(
+                    f"{item.name} must be a finite number, not {value!r}"
+                )
 
         positive_values = {
             "chunk_size": self.chunk_size,

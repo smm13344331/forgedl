@@ -345,6 +345,28 @@ def test_a_config_file_with_a_wrong_progress_interval_is_refused_with_a_message(
     assert message.endswith("; the defaults apply")
 
 
+@pytest.mark.parametrize("value", ["nan", "+nan", "-nan", "inf", "+inf", "-inf"])
+@pytest.mark.parametrize("key", ["timeout", "retry_backoff_base", "chunk_size"])
+def test_a_config_file_with_a_number_that_is_not_finite_is_refused_with_a_message(
+    key: str, value: str, tmp_path: Path, monkeypatch, caplog
+) -> None:
+    """TOML's nan and inf are wrong values, refused as 0 or a negative is: the
+    message in the service's log, and the defaults apply."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    manager = ConfigManager()
+    manager.config_dir.mkdir(parents=True)
+    manager.config_file.write_text(f"{key} = {value}\n", encoding="utf-8")
+
+    with caplog.at_level("ERROR", logger="forgedl.config"):
+        assert manager.load_config() == DownloadConfig()
+    [record] = caplog.records
+    assert record.levelname == "ERROR"
+    assert record.getMessage() == (
+        f"Error loading config {manager.config_file}: {key} must be a finite "
+        f"number, not {float(value)!r}; the defaults apply"
+    )
+
+
 def test_the_download_folder_is_read_from_download_dir(tmp_path: Path, monkeypatch) -> None:
     """``output-dir`` is ``download_dir`` in config.toml: the browser extension's
     downloads are saved there (#22)."""

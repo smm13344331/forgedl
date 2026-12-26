@@ -478,5 +478,10 @@ is made.
   with an ellipsis, so the status, the bar and the percentage start at the same
   column in every row; `app1.bin`, `[x] y.bin` and `i2.bin` each put them elsewhere
   (#117).
+- A number in `config.toml` that is not finite (TOML's `nan` or `inf`) is a wrong
+  value: the service logs why and starts with every default, as for 0 or a negative.
+  With `timeout = nan` it took the value (`nan <= 0` is false), and its first
+  download ended it with `ValueError: cannot convert float NaN to integer` from
+  aiohttp's timeout; with `timeout = inf` every download failed (#116).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

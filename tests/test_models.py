@@ -515,6 +515,32 @@ def test_download_config_invalid_max_redirects() -> None:
         DownloadConfig(max_redirects=-1)
 
 
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "chunk_size",
+        "min_file_size",
+        "min_chunk_size",
+        "max_concurrent_files",
+        "max_concurrent_chunks_per_file",
+        "max_http_requests",
+        "timeout",
+        "retry_attempts",
+        "retry_backoff_base",
+        "retry_backoff_max",
+        "max_redirects",
+        "bandwidth_limit",
+        "progress_interval_ms",
+    ],
+)
+def test_download_config_refuses_a_number_that_is_not_finite(name, value) -> None:
+    """TOML has nan and inf, which no other check refuses (nan <= 0 is false)."""
+    with pytest.raises(ValueError) as refused:
+        DownloadConfig(**{name: value})
+    assert str(refused.value) == f"{name} must be a finite number, not {value!r}"
+
+
 def test_download_status_values() -> None:
     """Test DownloadStatus enumeration values."""
     assert DownloadStatus.PENDING.value == "pending"

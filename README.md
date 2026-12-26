@@ -270,9 +270,10 @@ go to the desktop's Downloads folder (`XDG_DOWNLOAD_DIR`, else `~/Downloads`). T
 `download` command and the interactive app's save in the folder they run in, unless
 `-o` gives an absolute path.
 
-Each number must be positive (`retry_attempts` and `max_redirects` may be 0),
-`chunk_size` and `min_file_size` must not be less than
-`min_chunk_size`, and `progress_interval_ms` must be a whole number from 100 to 200.
+Each number must be positive (`retry_attempts` and `max_redirects` may be 0) and
+finite (TOML's `nan` and `inf` are wrong values), `chunk_size` and `min_file_size`
+must not be less than `min_chunk_size`, and `progress_interval_ms` must be a whole
+number from 100 to 200.
 When the file cannot be read or a value is wrong, the service writes why in its log
 (see [Logs](#logs)) and starts with every default. A key it does not know is ignored.
 
