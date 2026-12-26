@@ -758,7 +758,8 @@ destination, so with a folder of that name there the file was saved inside it (#
 A relative path from a folder deleted under the client names nothing (`os.getcwd`
 fails): `api.absolute_path` raises `FolderGone`, a `ServiceError` that says so, and
 `add` sends nothing; the CLI's `download` checks it before it starts the service
-(#90).
+(#90), and the app's `download` before it sends any of its URLs, so either says it
+once (#104).
 
 ### `download --watch`
 

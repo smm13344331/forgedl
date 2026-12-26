@@ -92,7 +92,8 @@ forgedl download https://example.com/file.zip --watch
   relative one, the command adds nothing and exits 1 with one line,
   `Error: The current folder no longer exists: run from a folder that exists, or give
   -o an absolute path.`, before it starts the service; an absolute `--output` still
-  works (#90).
+  works (#90). The interactive app's `download`, with URLs or `-i FILE`, says the
+  same line once and adds nothing (#104).
 - The command prints one line per URL: `Submitted ID 3: URL → PATH`, with the absolute
   path, or `Failed` with the reason. If any URL failed, it exits 1, and `--watch` does
   not start.
