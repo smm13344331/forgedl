@@ -779,7 +779,13 @@ class TestTheAppUsesTheAPI:
         """#90: the app run from a folder deleted under it showed
         ``Executor error: [Errno 2] No such file or directory`` for a download
         without -o or with a relative one; it says the folder is gone, sends
-        nothing, and an absolute -o still goes."""
+        nothing, and an absolute -o still goes.
+
+        #104: it says so once, as the CLI's download does: ``download -i FILE``
+        of 7 URLs printed the line once per URL, up to 5 times, under
+        ``Added 0 download(s) from FILE.``."""
+        urls = tmp_path / "urls.txt"
+        urls.write_text("".join(f"https://example.com/{n}.bin\n" for n in range(7)))
         gone = tmp_path / "x"
         gone.mkdir()
         monkeypatch.chdir(gone)
@@ -788,12 +794,12 @@ class TestTheAppUsesTheAPI:
         for text in (
             "download https://example.com/b.bin",
             "download https://example.com/b.bin -o rel.bin",
+            "download https://example.com/b.bin https://example.com/c.bin",
+            f"download -i {urls}",
+            f"download -i {urls} -o rel",
         ):
             shown = (await self._run(wire, text)).plain  # the markup the app prints
-            assert shown.splitlines() == [
-                "[green]Added 0 download(s).[/]",
-                f"[red]Error:[/] {api.FOLDER_GONE}",
-            ]
+            assert shown.splitlines() == [f"[red]Error:[/] {api.FOLDER_GONE}"]
         assert wire.sent == []
         shown = await self._run(wire, f"download https://example.com/b.bin -o {tmp_path}/b")
         assert "Added 1 download(s)." in shown.plain

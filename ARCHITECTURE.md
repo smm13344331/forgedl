@@ -334,7 +334,9 @@ service does not use it.
    later one can bring it closer, never put it off, so a `service stop -t 0` sent
    while a `service stop -t 30` waits stops the service at once. While it waits it
    still answers: `HEALTH` says `running: false`, `stopping: true` and `stop_in`, the
-   seconds left until it pauses the rest, and `service status` says `STOPPING`. It
+   seconds left until it pauses the rest, and `service status` says `STOPPING`; the
+   event stream sends `stopping` when the wait begins, and a snapshot in it says
+   `stopping: true`, so the app's header says `STOPPING` too (#104). It
    starts no download then: the wait is for the downloads running when it began, so
    `ADD_DOWNLOAD`, `RESUME_DOWNLOAD`, `RETRY_DOWNLOAD`, `BULK_RESUME_DOWNLOADS` and
    `BULK_RETRY_DOWNLOADS` are refused (503, `DownloadService._stopping`). One started
@@ -571,7 +573,7 @@ and every client's decoder. Each event is one EVENT frame:
 
 | Type | Sent when | Its `data` |
 |------|-----------|------------|
-| `snapshot` | First, on every `SUBSCRIBE` | Every download, each with its chunks (`Snapshot`) |
+| `snapshot` | First, on every `SUBSCRIBE` | Every download, each with its chunks, and `stopping`, whether a stop waits (`Snapshot`) |
 | `added` | A download is added | The download's whole record after the change (`DownloadChanged`) |
 | `paused` | A download is paused | The same |
 | `resumed` | A download is resumed or retried | The same |
@@ -581,6 +583,7 @@ and every client's decoder. Each event is one EVENT frame:
 | `verified` | A verification passes | The same |
 | `progress` | A running download changed, at most once an interval | Its bytes, `progress` (a percentage), speed and status; `chunks`, each chunk that changed since its last update, whole (id, byte range, bytes done, status, retries, error); and `sampled_at`, when the service took these numbers, in seconds on its monotonic clock (`Progress`) |
 | `removed` | Records are deleted (`flush`) | The ids of the deleted downloads (`Removed`) |
+| `stopping` | A stop begins: the service waits for its running downloads and starts no download (section 6.1) | Nothing (`Stopping`) |
 
 A download's record (`DownloadState`) is its id, URL, destination, status, bytes,
 total, percentage, speed, error, times and chunks. A client derives a chunk's speed
@@ -755,7 +758,8 @@ destination, so with a folder of that name there the file was saved inside it (#
 A relative path from a folder deleted under the client names nothing (`os.getcwd`
 fails): `api.absolute_path` raises `FolderGone`, a `ServiceError` that says so, and
 `add` sends nothing; the CLI's `download` checks it before it starts the service
-(#90).
+(#90), and the app's `download` before it sends any of its URLs, so either says it
+once (#104).
 
 ### `download --watch`
 

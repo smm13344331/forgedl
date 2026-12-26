@@ -80,10 +80,12 @@ class ChunkView:
 
 @dataclass(frozen=True)
 class ConnectionStatus:
-    """Whether the app holds a live stream from the service, and why not."""
+    """Whether the app holds a live stream from the service, and why not;
+    ``service_stopping`` when the stream says a stop waits."""
 
     service_connected: bool = False
     last_error: str | None = None
+    service_stopping: bool = False
 
 
 @dataclass(frozen=True)

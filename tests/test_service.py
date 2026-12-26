@@ -531,12 +531,13 @@ class TestStreamSubscription:
     """A connection gets the event stream once it subscribes, never before."""
 
     def test_subscribe_gets_a_snapshot(self, service_socket: Path) -> None:
-        """A client that subscribes gets a snapshot of every download first."""
+        """A client that subscribes gets a snapshot of every download first,
+        and whether a stop waits (#104)."""
         sock, snapshot = _subscribe(service_socket)
         sock.close()
         assert snapshot["v"] == 1
         assert snapshot["type"] == "snapshot"
-        assert snapshot["data"] == {"downloads": []}
+        assert snapshot["data"] == {"downloads": [], "stopping": False}
 
     def test_events_reach_each_subscriber_and_no_one_else(
         self, service_socket: Path, tmp_path: Path

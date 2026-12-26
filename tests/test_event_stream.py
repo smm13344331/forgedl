@@ -44,6 +44,7 @@ from forgedl.service.events import (
     Progress,
     Removed,
     Snapshot,
+    Stopping,
     StreamEvent,
     StreamState,
 )
@@ -99,6 +100,8 @@ class TestEventTypes:
             (EventType.CANCELLED, DownloadChanged(replace(DOWNLOAD, status="cancelled"))),
             (EventType.VERIFIED, DownloadChanged(replace(DOWNLOAD, status="verified"))),
             (EventType.REMOVED, Removed((1, 2))),
+            (EventType.STOPPING, Stopping()),
+            (EventType.SNAPSHOT, Snapshot((DOWNLOAD,), stopping=True)),
             (
                 EventType.PROGRESS,
                 Progress(1, 40, 200, 20.0, 5.0, "downloading", (CHUNK,), 812.5),
@@ -257,6 +260,21 @@ class TestStreamState:
 
         state.receive(wire(EventType.REMOVED, Removed((1, 2)), 7))
         assert state.downloads == {}
+
+    def test_it_says_whether_a_stop_waits(self) -> None:
+        """#104: from the snapshot, then from a ``stopping`` event; a snapshot
+        from a service that does not say is one that runs."""
+        state = StreamState()
+        old = wire(EventType.SNAPSHOT, Snapshot((DOWNLOAD,)), 1)
+        del old["data"]["stopping"]
+        state.receive(old)
+        assert not state.stopping
+        assert state.receive(wire(EventType.STOPPING, Stopping(), 2)) is Outcome.APPLIED
+        assert state.stopping and state.downloads[1] == DOWNLOAD
+        state.receive(wire(EventType.SNAPSHOT, Snapshot((), stopping=False), 3))
+        assert not state.stopping
+        state.receive(wire(EventType.SNAPSHOT, Snapshot((), stopping=True), 4))
+        assert state.stopping
 
     def test_a_gap_stops_the_events_until_a_snapshot(self) -> None:
         state = StreamState()
@@ -689,6 +707,43 @@ class TestProducer:
         assert state.snapshot.downloads == ()
         dashboard = InteractiveDashboard(app_state=state)
         assert "No downloads" in dashboard._render(state.snapshot).plain
+
+    async def test_the_header_says_stopping_while_a_stop_waits(self, scripted) -> None:
+        """#104: the header said RUNNING while a stop waited and the service
+        refused every download (service status said STOPPING). It says
+        STOPPING from the ``stopping`` event; the next service's snapshot
+        brings RUNNING back."""
+        client, state, producer = scripted
+        client.on_subscribe = lambda n: client.events.put_nowait(
+            wire(EventType.SNAPSHOT, Snapshot((DOWNLOAD,)), 1)
+        )
+        assert await producer.connect()
+        producer.start()
+        dashboard = InteractiveDashboard(app_state=state)
+
+        def header() -> str:
+            return dashboard._render(state.snapshot).plain.splitlines()[1]
+
+        assert header() == "Service: RUNNING"
+        client.events.put_nowait(wire(EventType.STOPPING, Stopping(), 2))
+        await _until(lambda: state.snapshot.connection.service_stopping)
+        assert header() == "Service: STOPPING"
+        assert state.snapshot.download(1) is not None
+
+        # The service exits; the app reconnects to a new one.
+        client.went()
+        await _until(lambda: "DISCONNECTED" in header())
+        await _until(lambda: header() == "Service: RUNNING")
+
+    async def test_an_app_that_connects_in_a_stop_says_stopping(self, scripted) -> None:
+        """#104: the snapshot of a service whose stop waits says so."""
+        client, state, producer = scripted
+        client.on_subscribe = lambda n: client.events.put_nowait(
+            wire(EventType.SNAPSHOT, Snapshot((DOWNLOAD,), stopping=True), 1)
+        )
+        assert await producer.connect()
+        dashboard = InteractiveDashboard(app_state=state)
+        assert "Service: STOPPING" in dashboard._render(state.snapshot).plain
 
     async def test_an_empty_snapshot_empties_the_list(self, scripted) -> None:
         client, state, producer = scripted

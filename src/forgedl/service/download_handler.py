@@ -58,6 +58,7 @@ from .events import (
     Progress,
     Removed,
     Snapshot,
+    Stopping,
 )
 from .lifecycle import SHUTDOWN_TIMEOUT, ServiceLifecycle
 from .stream import EventStream
@@ -274,11 +275,15 @@ class DownloadService:
     # -- the event stream ----------------------------------------------------
     def stream_snapshot(self) -> Snapshot:
         """The ``snapshot`` a subscriber gets first: every download with its
-        chunks, a running one's with its live numbers."""
+        chunks, a running one's with its live numbers, and whether a stop
+        waits."""
+        stopping = not self.running
         if self.database is None:
-            return Snapshot()
+            return Snapshot(stopping=stopping)
         downloads = self.database.list_downloads()
-        return Snapshot(tuple(self._download_state(d) for d in downloads))
+        return Snapshot(
+            tuple(self._download_state(d) for d in downloads), stopping=stopping
+        )
 
     def _running(self, download: Download) -> bool:
         """Whether the download runs in a task of the service now."""
@@ -1221,6 +1226,9 @@ class DownloadService:
 
         self.stop_deadline = deadline
         self.running = False
+        # The app's header says STOPPING, as service status does, while the
+        # service refuses to start a download.
+        self.stream.publish(EventType.STOPPING, Stopping())
 
         # Wait for active downloads.
         #

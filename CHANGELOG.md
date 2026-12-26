@@ -458,5 +458,14 @@ is made.
   pauses only once `list` and `info` show every chunk's held bytes written: it paused
   once the server had sent them, so a chunk could still be reading its last slice,
   keep less, and fail the test on a busy machine (1 run in 9 with 24 at once) (#107).
+- The interactive app's header says `Service: STOPPING` while a `service stop` or
+  `service restart` waits for the running downloads, as `service status` does: it
+  said `Service: RUNNING` while the service refused every download with `The service
+  is stopping and starts no download`. The event stream says when a stop begins (a
+  `stopping` event), and its snapshot says whether one waits (#104).
+- The interactive app's `download`, run in a folder deleted under it, says
+  `Error: The current folder no longer exists: ...` once and adds nothing, as the
+  CLI's `download` does: `download -i FILE` of 7 URLs printed the line once per URL,
+  up to 5 times, under `Added 0 download(s) from FILE.` (#104).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

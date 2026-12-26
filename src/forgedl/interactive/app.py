@@ -52,10 +52,12 @@ from ..api import (
     AsyncEventStream,
     DownloadInfo,
     DownloadNotFound,
+    FolderGone,
     ServiceError,
     ServiceRefused,
     UnexpectedReply,
     Verification,
+    absolute_path,
     get_lifecycle,
 )
 from ..markup import escape
@@ -231,34 +233,31 @@ class CommandExecutor(CommandExecutorProtocol):
                 )
             if not urls:
                 return _text_rich(f"[red]No valid URLs in:[/] {escape(input_file)}", "red")
-            added = 0
-            errors: list[str] = []
-            notes: list[str] = []
-            for u in urls:
-                fb = await self._submit_one(u, output, notes)
-                if fb is None:
-                    added += 1
-                else:
-                    errors.append(fb.plain if hasattr(fb, "plain") else str(fb))
-            msg = f"[green]Added {added} download(s) from {escape(input_file)}.[/]"
-            if notes:
-                msg += "\n" + "\n".join(notes)
-            if errors:
-                msg += "\n" + "\n".join(errors[:5])
-            return _text_rich(msg)
-
-        if not positional:
+            source = f" from {escape(input_file)}"
+        elif positional:
+            urls = positional
+            source = ""
+        else:
             return _text_rich("[red]No URL provided.[/]", "red")
+
+        # Unless -o names an absolute path, each file is saved in the folder the
+        # app runs in: one deleted under it names none, which is said once and
+        # sends nothing, as the CLI's download does.
+        try:
+            absolute_path(Path(output) if output else Path("."))
+        except FolderGone as exc:
+            return _text_rich(f"[red]Error:[/] {escape(str(exc))}", "red")
+
         added = 0
         errors: list[str] = []
         notes: list[str] = []
-        for u in positional:
+        for u in urls:
             fb = await self._submit_one(u, output, notes)
             if fb is None:
                 added += 1
             else:
                 errors.append(fb.plain if hasattr(fb, "plain") else str(fb))
-        msg = f"[green]Added {added} download(s).[/]"
+        msg = f"[green]Added {added} download(s){source}.[/]"
         if notes:
             msg += "\n" + "\n".join(notes)
         if errors:
@@ -686,7 +685,11 @@ class InteractiveDashboard:
         parts: list[str] = ["[bold cyan]Forge-DL - CLI Dashboard[/]"]
 
         conn = snapshot.connection
-        if conn.service_connected:
+        if conn.service_connected and conn.service_stopping:
+            # A stop waits for the running downloads and the service starts no
+            # download, as service status says.
+            parts.append("Service: [yellow]STOPPING[/]")
+        elif conn.service_connected:
             parts.append("Service: [green]RUNNING[/]")
         elif conn.last_error:
             parts.append(

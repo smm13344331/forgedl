@@ -8,12 +8,14 @@ clients decode them with the same classes: the interactive app
 A client subscribes with the ``SUBSCRIBE`` request on the IPC socket. The
 service then sends, on that connection:
 
-1. a ``snapshot`` of every download with its chunks;
+1. a ``snapshot`` of every download with its chunks, and whether a stop waits
+   (``stopping``);
 2. after it, one event per change: ``added``, ``paused``, ``resumed``,
    ``completed``, ``error``, ``cancelled``, ``verified`` and ``removed``;
-   and for a running download, ``progress``: at most one an interval (100 ms
+   for a running download, ``progress``: at most one an interval (100 ms
    by default), with the download's numbers and the chunks that changed in it
-   (:mod:`forgedl.service.coalescer`).
+   (:mod:`forgedl.service.coalescer`); and ``stopping`` when a stop begins:
+   the service waits for its running downloads and starts no download.
 
 Each is one IPC frame of type ``IPC_TYPE_EVENT`` whose JSON payload is::
 
@@ -66,6 +68,7 @@ class EventType(str, enum.Enum):
     CANCELLED = "cancelled"
     VERIFIED = "verified"
     REMOVED = "removed"
+    STOPPING = "stopping"
 
 
 # The events that carry a download's whole record after its status changed.
@@ -193,16 +196,24 @@ class DownloadState:
 # ---------------------------------------------------------------------------
 @dataclass(frozen=True)
 class Snapshot:
-    """``snapshot``: every download with its chunks."""
+    """``snapshot``: every download with its chunks, and ``stopping``: whether
+    a stop waits (False from a service that does not say)."""
 
     downloads: tuple[DownloadState, ...] = ()
+    stopping: bool = False
 
     def to_wire(self) -> dict:
-        return {"downloads": [d.to_wire() for d in self.downloads]}
+        return {
+            "downloads": [d.to_wire() for d in self.downloads],
+            "stopping": self.stopping,
+        }
 
     @classmethod
     def from_wire(cls, data: dict) -> Snapshot:
-        return cls(tuple(DownloadState.from_wire(d) for d in data["downloads"]))
+        return cls(
+            tuple(DownloadState.from_wire(d) for d in data["downloads"]),
+            stopping=bool(data.get("stopping", False)),
+        )
 
 
 @dataclass(frozen=True)
@@ -283,13 +294,28 @@ class Removed:
         return cls(tuple(int(i) for i in data["download_ids"]))
 
 
-EventBody = Snapshot | DownloadChanged | Progress | Removed
+@dataclass(frozen=True)
+class Stopping:
+    """``stopping``: a stop began. The service waits for its running
+    downloads, then pauses the rest and exits; it starts no download until
+    then. The body is empty."""
+
+    def to_wire(self) -> dict:
+        return {}
+
+    @classmethod
+    def from_wire(cls, data: dict) -> Stopping:
+        return cls()
+
+
+EventBody = Snapshot | DownloadChanged | Progress | Removed | Stopping
 
 # The body class of each event type: the encoder and the decoder both use it.
 BODY_TYPES: dict[EventType, type] = {
     EventType.SNAPSHOT: Snapshot,
     EventType.PROGRESS: Progress,
     EventType.REMOVED: Removed,
+    EventType.STOPPING: Stopping,
     **{event_type: DownloadChanged for event_type in DOWNLOAD_EVENTS},
 }
 
@@ -429,11 +455,15 @@ class StreamState:
     (A type this client does not know is skipped and takes its number, as the
     stream allows: it is not a gap. The events that come before a snapshot
     are not applied, since the snapshot holds them.)
+
+    :attr:`stopping` says whether a stop waits: from the snapshot, then True
+    from a ``stopping`` event.
     """
 
     def __init__(self, decoder: EventDecoder | None = None) -> None:
         self.decoder = decoder or EventDecoder()
         self.downloads: dict[int, DownloadState] = {}
+        self.stopping = False
         self._next_seq: int | None = None
         # How many events were lost, at every gap since the start.
         self.lost = 0
@@ -473,6 +503,7 @@ class StreamState:
         """Apply a decoded event."""
         if event.type is EventType.SNAPSHOT:
             self.downloads = {d.id: d for d in event.body.downloads}
+            self.stopping = event.body.stopping
             self._next_seq = event.seq + 1
             return Outcome.APPLIED
         if self._next_seq is None:
@@ -517,6 +548,8 @@ class StreamState:
         elif event.type is EventType.REMOVED:
             for download_id in body.download_ids:
                 self.downloads.pop(download_id, None)
+        elif event.type is EventType.STOPPING:
+            self.stopping = True
 
     def ordered(self) -> list[DownloadState]:
         """The downloads in id order."""
@@ -553,6 +586,7 @@ __all__ = [
     "SKIP_TYPE",
     "SKIP_VERSION",
     "Snapshot",
+    "Stopping",
     "StreamEvent",
     "StreamState",
     "encode_event",

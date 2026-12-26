@@ -89,7 +89,7 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
   them finish for the command's `--timeout` (5 s for `stop`, 10 s for `restart`),
   pauses the rest and exits, and the command waits for it; `resume` goes on with a
   paused one (#39). Meanwhile `service status` says `STOPPING` and how long the wait
-  has left (#69). The command gives the pause up to 30 s, which on a busy machine
+  has left (#69), and the interactive app's header says `STOPPING` (#104). The command gives the pause up to 30 s, which on a busy machine
   takes seconds (#69), and waits for the service to let its lock go, so a service
   that answers nothing meanwhile is not taken for gone (#103). While it waits the service starts no download: `download`,
   `resume` and `retry` are refused (#69).
