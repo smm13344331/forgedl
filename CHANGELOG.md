@@ -491,6 +491,8 @@ is made.
 - `forgedl browser install` fetches Firefox's signed extension from the releases of
   the repository that publishes them, `Apog1366/forgedl`, named once in
   `forgedl.browser.RELEASES_URL` (#123).
+- The wheel and the sdist ship the licence text they declare: upstream's `LICENSE`
+  and `NOTICE`, listed in `license-files` (#124).
 - A server certificate that fails verification (self-signed, expired, another host's,
   signed by an unknown CA) fails the download at its first attempt, as
   `Download failed after 1 attempts: ... CERTIFICATE_VERIFY_FAILED ...`, instead of

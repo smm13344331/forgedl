@@ -413,6 +413,8 @@ Unreleased. While the version is 0.x, a minor release may break things.
 ## License
 
 Forge-DL is open-source software licensed under the Apache License, Version 2.0.
+The licence's full text is in [LICENSE](LICENSE), and the project's notice in
+[NOTICE](NOTICE); every wheel and source package carries both.
 
 Copyright 2026 APO G.
 

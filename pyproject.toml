@@ -12,6 +12,9 @@ description = "A simple and reliable command-line download manager for Linux"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
+# The licence text and upstream's notice go into every wheel and sdist (#124);
+# tests/test_packaging.py fails if either is dropped.
+license-files = ["LICENSE", "NOTICE"]
 
 # Ranges with no upper cap (#18): uv.lock pins the versions that run, and CI's
 # lowest job runs the suite on each lower bound here and in the dev extra. A
