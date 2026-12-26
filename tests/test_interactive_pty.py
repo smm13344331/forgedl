@@ -411,6 +411,29 @@ class TestCommandInterfaceParsing:
         assert ci.text == "download https://example.com/a"
         assert ci.history_next() is False  # at end
 
+    def test_history_puts_the_cursor_at_the_commands_end(self):
+        """Up and Down leave the cursor after the command they recall, so what
+        is typed next follows it: 'info 1', Enter, Up, 'X' is 'info 1X' (#117)."""
+        from forgedl.interactive.command_interface import CommandInterface
+
+        ci = CommandInterface()
+        for command in ("list", "download https://example.com/a", "info 1"):
+            ci.set_text(command)
+            ci.submit()
+        assert ci.buffer.cursor_position == 0  # the empty line Enter leaves
+
+        assert ci.history_prev() is True
+        assert ci.buffer.cursor_position == len("info 1")
+        ci.buffer.insert_text("X")
+        assert ci.text == "info 1X"
+
+        assert ci.history_prev() is True  # a longer command
+        assert ci.buffer.cursor_position == len("download https://example.com/a")
+        assert ci.history_prev() is True  # a shorter one
+        assert ci.buffer.cursor_position == len("list")
+        assert ci.history_next() is True  # a longer one again
+        assert ci.buffer.cursor_position == len("download https://example.com/a")
+
     def test_tab_completes_command(self):
         from forgedl.interactive.command_interface import CommandInterface
 
