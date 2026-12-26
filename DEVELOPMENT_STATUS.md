@@ -158,8 +158,8 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
 ### The interactive app
 
 - A live list of every download, with its bar and percentage, and its speed while it
-  downloads (#16), redrawn only when something changes. Its columns line up: each
-  file name takes 30 cells (#117).
+  downloads (#16), redrawn only when something changes. Its columns line up: the
+  file names take as many cells as the longest one shown, at most 30 (#117, #121).
 - Its service I/O on one asyncio loop: a slow command blocks neither typing nor the
   list, and commands run side by side (#7).
 - It shows when the service is gone and reconnects by itself.

@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Iterable
 from pathlib import Path
 
 from prompt_toolkit.application import Application
@@ -77,8 +78,10 @@ logger = logging.getLogger(__name__)
 
 # The cells of a download row's progress bar, filled and blank together.
 PROGRESS_BAR_WIDTH = 20
-# The cells of a download row's file name: a shorter one is padded, so every
-# row's status, bar and percentage start at the same column.
+# The most cells a download row's file name takes; a longer one is cut. The
+# name column is as wide as the longest name shown, up to this, and a shorter
+# name is padded to it, so every row's status, bar and percentage start at the
+# same column (#117) and short names leave room for the speed (#121).
 FILENAME_WIDTH = 30
 
 # ---------------------------------------------------------------------------
@@ -708,8 +711,9 @@ class InteractiveDashboard:
         if not downloads:
             parts.append("[black]No downloads. Type 'help' for commands.[/]")
         else:
+            name_width = _name_column(dl.filename for dl in downloads)
             for dl in downloads:
-                parts.append(self._render_download_row(dl))
+                parts.append(self._render_download_row(dl, name_width))
         parts.append(f"[black]Downloads: {len(downloads)}[/]")
 
         # Append command feedback lines below the download list.
@@ -722,14 +726,21 @@ class InteractiveDashboard:
             content.append(line)
         return content
 
-    def _render_download_row(self, dl: DownloadView) -> str:
+    def _render_download_row(
+        self, dl: DownloadView, name_width: int | None = None
+    ) -> str:
+        """One download's row, its file name in ``name_width`` cells: the name
+        column of the rows shown (:func:`_name_column`). By default the column
+        is this row's own name's."""
+        if name_width is None:
+            name_width = _name_column([dl.filename])
         # The bar is drawn from the percentage as shown, so "100.0%" is a
         # full bar.
         pct = round(self._progress_pct(dl), 1)
         filled, blank = self._progress_bar(pct)
         line = (
             f"  [bold]#{dl.id:<4}[/] "
-            f"{_styled(_fit(dl.filename, FILENAME_WIDTH), 'white')} "
+            f"{_styled(_fit(dl.filename, name_width), 'white')} "
             f"{_styled(f'{dl.status:<11}', 'black')} "
             f"[green]{filled}[/][black]{blank}[/] "
             f"[yellow]{pct:5.1f}%[/]"
@@ -910,6 +921,17 @@ class _FeedbackLogHandler(logging.Handler):
             # its error and traceback through handleError, as logging's own
             # handlers do: logging it again could fail the same way.
             self.handleError(record)
+
+
+def _name_column(names: Iterable[str]) -> int:
+    """The cells of the download rows' name column: the longest of ``names``
+    (the names shown), at most :data:`FILENAME_WIDTH`.
+
+    A column as wide as the longest name lines the rows up (#117) without
+    padding short names to the cap, which cut a running download's speed in an
+    80-column terminal (#121). A wide character takes two cells.
+    """
+    return min(FILENAME_WIDTH, max(map(cell_len, names), default=0))
 
 
 def _fit(text: str, width: int) -> str:

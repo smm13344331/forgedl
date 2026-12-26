@@ -483,5 +483,10 @@ is made.
   With `timeout = nan` it took the value (`nan <= 0` is false), and its first
   download ended it with `ValueError: cannot convert float NaN to integer` from
   aiohttp's timeout; with `timeout = inf` every download failed (#116).
+- The row fix of #117 no longer cuts a short-named row's speed in an 80-column
+  terminal: the name column is as wide as the longest file name shown, at most 30
+  cells, instead of always 30, so the rows still line up and `run.iso`'s row shows
+  its bar, percentage and speed again; at 60 columns a completed `a.bin` row shows
+  its whole bar and percentage, as before #117 (#121).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD
