@@ -2,7 +2,9 @@
 
 The row is Rich markup; these tests read its plain text, as the screen shows
 it. The bar is 20 cells in all (filled ``#``, blank ``-``) at every
-percentage, and only a running download shows a speed.
+percentage, and only a running download shows a speed. The rows' file names
+take one column, as wide as the longest name shown, at most 30 cells (#117,
+#121).
 """
 
 from __future__ import annotations
@@ -10,7 +12,10 @@ from __future__ import annotations
 import re
 
 import pytest
+from prompt_toolkit.layout.mouse_handlers import MouseHandlers
+from prompt_toolkit.layout.screen import Screen, WritePosition
 from rich.cells import cell_len
+from rich.console import Console
 from rich.text import Text
 
 from forgedl.interactive.app import (
@@ -18,7 +23,7 @@ from forgedl.interactive.app import (
     PROGRESS_BAR_WIDTH,
     InteractiveDashboard,
 )
-from forgedl.interactive.app_state import AppState, DownloadView
+from forgedl.interactive.app_state import AppSnapshot, AppState, DownloadView
 from forgedl.models import DownloadStatus
 
 # The bar, then the percentage: "##########---------- 50.0%".
@@ -31,9 +36,10 @@ def _view(
     total: int | None = 200,
     speed: float = 0.0,
     name: str = "a.bin",
+    download_id: int = 1,
 ) -> DownloadView:
     return DownloadView(
-        id=1,
+        id=download_id,
         url="http://127.0.0.1:9/a.bin",
         output_path=f"/downloads/{name}",
         status=status,
@@ -60,6 +66,23 @@ def _bar(text: str) -> tuple[int, int]:
     match = BAR.search(text)
     assert match, text
     return len(match.group(1)), len(match.group(2))
+
+
+def _dashboard(*views: DownloadView) -> InteractiveDashboard:
+    state = AppState()
+    state.publish(AppSnapshot(downloads=views))
+    return InteractiveDashboard(app_state=state)
+
+
+def _rows(*views: DownloadView) -> list[str]:
+    """The download rows the app shows for ``views``, in order."""
+    dashboard = _dashboard(*views)
+    drawn = dashboard._render(dashboard.state.snapshot).plain.splitlines()
+    return [line for line in drawn if line.startswith("  #")]
+
+
+def _completed(name: str, download_id: int = 1) -> DownloadView:
+    return _view(status="completed", downloaded=200, name=name, download_id=download_id)
 
 
 class TestBar:
@@ -131,9 +154,12 @@ class TestSpeed:
 
 
 class TestColumns:
-    """The file name takes 30 cells in every row, so the status, the bar and
-    the percentage start at the same columns whatever the name's length (#117).
-    Before, 'app1.bin', '[x] y.bin' and 'i2.bin' each put them elsewhere."""
+    """The file names take one column, as wide as the longest name shown and at
+    most 30 cells, so the status, the bar and the percentage start at the same
+    columns in every row whatever each name's length (#117). Before #117,
+    'app1.bin', '[x] y.bin' and 'i2.bin' each put them elsewhere; with #117 the
+    column was always 30 cells, which cut a running download's speed in an
+    80-column terminal (#121)."""
 
     NAMES = [
         "app1.bin",
@@ -144,6 +170,8 @@ class TestColumns:
         "日本語のファイル.bin",  # wide characters: two cells each
         "日本語のファイル名がとても長いです.bin",  # cut in the middle of one
     ]
+    # A name of 30 cells: shown with it, the column is as wide as it may be.
+    WIDEST = "n" * 26 + ".bin"
 
     @staticmethod
     def _columns(text: str) -> tuple[int, int, int]:
@@ -154,17 +182,38 @@ class TestColumns:
         percent = text.index("100.0%")
         return tuple(cell_len(text[:at]) for at in (status, bar.start(), percent))
 
-    def test_the_status_bar_and_percentage_start_at_the_same_columns(
-        self, row
-    ) -> None:
-        rows = [
-            row(_view(status="completed", downloaded=200, name=name))
-            for name in self.NAMES
-        ]
+    def test_the_status_bar_and_percentage_start_at_the_same_columns(self) -> None:
+        rows = _rows(*(_completed(name, i) for i, name in enumerate(self.NAMES, 1)))
         # "  #1    " (8 cells), the name (30), a space: the status at 39; its 11
         # cells and a space: the bar at 51; its 20 and a space: the percentage.
+        assert len(rows) == len(self.NAMES)
         assert {self._columns(text) for text in rows} == {(39, 51, 72)}
         assert FILENAME_WIDTH == 30
+
+    def test_short_names_line_up_in_a_column_as_wide_as_the_longest(self) -> None:
+        rows = _rows(*(_completed(name, i) for i, name in enumerate(self.NAMES[:3], 1)))
+        # The name column is '[x] y.bin''s 9 cells: the status at 18, the bar at
+        # 30 and the percentage at 51.
+        assert {self._columns(text) for text in rows} == {(18, 30, 51)}
+
+    @pytest.mark.parametrize(
+        ("names", "width"),
+        [
+            (["a.bin", "run.iso"], 7),  # short names only
+            (["app1.bin", "[x] y.bin", "i2.bin"], 9),
+            (["a.bin"], 5),  # one row: its own name
+            (["a.bin", "n" * 26 + ".bin"], 30),
+            (["a.bin", "a-name-longer-than-thirty-cells.bin"], 30),  # at most 30
+            (["a.bin", "日本語のファイル.bin"], 20),  # 8 wide characters and .bin
+            (["日本語のファイル名がとても長いです.bin", "a.bin"], 30),
+        ],
+    )
+    def test_the_name_column_is_the_longest_names_width_at_most_30(
+        self, names: list[str], width: int
+    ) -> None:
+        rows = _rows(*(_completed(name, i) for i, name in enumerate(names, 1)))
+        # "  #1    " (8 cells), the name column, a space: the status.
+        assert {self._columns(text)[0] for text in rows} == {8 + width + 1}
 
     @pytest.mark.parametrize(
         ("name", "shown"),
@@ -178,9 +227,80 @@ class TestColumns:
             ("日本語のファイル名がとても長いです.bin", "日本語のファイル名がとても長… "),
         ],
     )
-    def test_the_name_is_padded_or_cut_to_30_cells(
-        self, row, name: str, shown: str
+    def test_the_name_is_padded_or_cut_to_a_30_cell_column(
+        self, name: str, shown: str
     ) -> None:
-        text = row(_view(status="completed", downloaded=200, name=name))
-        assert text.startswith(f"  #1    {shown} completed ")
+        rows = _rows(_completed(name), _completed(self.WIDEST, 2))
+        assert rows[0].startswith(f"  #1    {shown} completed ")
         assert cell_len(shown) == FILENAME_WIDTH
+
+    @pytest.mark.parametrize(
+        ("names", "shown"),
+        [
+            (["a.bin", "run.iso"], ["a.bin  ", "run.iso"]),
+            (
+                ["a.bin", "日本語のファイル.bin"],
+                ["a.bin" + " " * 15, "日本語のファイル.bin"],
+            ),
+        ],
+    )
+    def test_a_shorter_name_is_padded_to_the_longest(
+        self, names: list[str], shown: list[str]
+    ) -> None:
+        rows = _rows(*(_completed(name, i) for i, name in enumerate(names, 1)))
+        assert [row[: row.index(" completed ")] for row in rows] == [
+            f"  #{i:<4} {name}" for i, name in enumerate(shown, 1)
+        ]
+
+
+class TestTerminalWidth:
+    """A row whose name is short fits a narrow terminal (#121). With every name
+    padded to 30 cells (#117), a row was 78 cells before its speed: an
+    80-column terminal cut a running download's speed, and a 60-column one the
+    percentage and half the bar of every row.
+
+    The screen is drawn as the app draws it: Rich lays the text out at its
+    console's width, and the app's window, ``columns`` cells wide, cuts a
+    longer line. The console is as wide as the terminal, or wider, as when the
+    terminal was narrowed after the app started."""
+
+    COMPLETED = _completed("a.bin")
+    RUNNING = _view(
+        downloaded=132,
+        total=1000,
+        speed=4.6 * 1024 * 1024,
+        name="run.iso",
+        download_id=16,
+    )
+
+    def _screen(self, columns: int, console: int) -> list[str]:
+        dashboard = _dashboard(self.COMPLETED, self.RUNNING)
+        dashboard._console = Console(width=console)
+        screen = Screen()
+        dashboard._render_output().write_to_screen(
+            screen,
+            MouseHandlers(),
+            WritePosition(xpos=0, ypos=0, width=columns, height=24),
+            parent_style="",
+            erase_bg=False,
+            z_index=None,
+        )
+        return [
+            "".join(screen.data_buffer[y][x].char for x in range(columns)).rstrip()
+            for y in range(24)
+        ]
+
+    @pytest.mark.parametrize("console", [80, 200])
+    def test_a_running_row_shows_its_speed_at_80_columns(self, console: int) -> None:
+        lines = self._screen(80, console)
+        assert (
+            "  #16   run.iso downloading ##------------------  13.2% 4.6 MB/s" in lines
+        )
+        assert "  #1    a.bin   completed   #################### 100.0%" in lines
+
+    @pytest.mark.parametrize("console", [60, 200])
+    def test_a_completed_row_shows_its_bar_and_percentage_at_60_columns(
+        self, console: int
+    ) -> None:
+        lines = self._screen(60, console)
+        assert "  #1    a.bin   completed   #################### 100.0%" in lines
