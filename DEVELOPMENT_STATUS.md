@@ -43,11 +43,13 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
   bytes are the sum of the bytes its chunks have written, and its speed is measured
   over the last second (#42). A download whose bytes stop, in chunks or in one
   stream, has no speed a second after its last bytes (#90); one whose bytes come in
-  bursts seconds apart keeps their speed between them, while one that stalls again
-  after a stall has none a second after its last bytes, and the speed after a stall
-  leaves the stall out (#103). Paused or failed,
+  bursts seconds apart keeps their speed between them (bursts in several blocks
+  each from their third), while one that stalls again after a stall has none a
+  second after its last bytes, and the speed after a stall leaves the stall out
+  (#103). Paused or failed,
   `list` and `info` show the bytes its chunk files hold, as the app does (#69), also
-  after a crash (`kill -9`) of the service (#103).
+  after a crash (`kill -9`) of the service (#103), and one in one stream its total
+  as the server gave it (#103).
 - Pause and resume: a resumed download keeps its completed chunks, and an unfinished
   chunk goes on after the bytes it kept, when the server's file is unchanged (ETag or
   Last-Modified); otherwise it starts over (#43). Those bytes count from the resume's

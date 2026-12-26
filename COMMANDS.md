@@ -127,7 +127,9 @@ measures over the last second, shown from the first bytes (#42). A download whos
 bytes stop, as when its server holds the connection and sends nothing, shows
 `0 bytes/s` about a second after its last bytes (#90); one whose bytes come in
 bursts seconds apart keeps their speed between them, until twice the longest wait
-between them has passed with none. A stall is no such wait: bytes that stop again
+between them has passed with none. Bursts that each arrive in several blocks, as
+128 KiB at 1 MiB/s every 2 s, keep it from their third burst on, as the wait after
+the first could be a stall (#103). A stall is no such wait: bytes that stop again
 within a second of a stall's end show `0 bytes/s` a second after them, and the speed
 of the bytes after a stall leaves the stall out, as a download's first bytes do
 (#103). A download in one

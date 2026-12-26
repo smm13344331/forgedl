@@ -182,7 +182,10 @@ is reported before a temporary one. The chunk files are kept when a download fai
 is paused, so it can go on from them, until its record is deleted (section 10.2).
 
 The one stream (`_download_with_session`) writes straight to the destination, 64 KiB
-at a time. It checks the length against the expected size at the end, and applies
+at a time. Before its first byte it writes the record with the size and validators
+the answer gave, as a pause writes them, since its bytes are written only when it
+stops: a crash left it with no total, which `list` showed as its bytes, as if
+complete (#103). It checks the length against the expected size at the end, and applies
 `bandwidth_limit` when it is set; a download in chunks is not limited. Once complete,
 its downloaded bytes are the file's size, and so is its total when the server gave
 none (a compressed or a chunked answer); it writes them to the database, as the
@@ -628,6 +631,12 @@ is not a gap.
     again within a second of a stall ending has no speed a second after its last
     bytes, where it kept a speed for twice the first stall (#103). A wait after a
     single report, as after a server's first burst, is still a wait between bursts.
+    So is a wait that comes again (`TelemetryCollector._bursts`): a burst shorter
+    than `SPEED_WINDOW` that a wait came before, followed by a wait at most
+    `SPEED_STALL_FACTOR` times that long, is one of bursts, so bytes that come
+    128 KiB every 2 s, read in two reports, keep their speed between bursts from
+    the third, where each lost it a second on (#103). The first wait could be a
+    stall, and a stream of a second or more before a wait is no burst.
 - **`coalescer.py`** - `ProgressCoalescer`: a running download reports every 64 KiB a
   chunk writes, far more often than a client can use. The progress callbacks mark
   which downloads and which of their chunks changed; once an interval the coalescer
@@ -955,7 +964,9 @@ CREATE TABLE chunks (
   in one stream is given its file's size, unless the file is bigger than its total:
   a resume takes a partial file it cannot resume (no ranges, no ETag or
   Last-Modified) for its own only when its record holds that size, and refused it
-  after a crash as `File already exists and cannot be safely resumed` (#103).
+  after a crash as `File already exists and cannot be safely resumed` (#103). Its
+  total is the one the server gave, which its record holds from its first byte
+  (section 5.1).
 - `held_destinations` gives the id, destination and status of every download that
   may still write its file (`HOLDING_STATUSES`), for the service's check that no two
   save to one (section 6.3, #41).

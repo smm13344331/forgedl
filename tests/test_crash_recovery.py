@@ -118,7 +118,9 @@ def test_a_resume_after_a_crash_starts_its_own_file_in_one_stream_over(
     1`` failed it with 'File already exists and cannot be safely resumed'
     over its own partial file, as its record said 0 bytes; ``retry`` refused
     it until the file was deleted, and ``verify`` said it 'failed before
-    writing a file of its own'."""
+    writing a file of its own'. ``list`` showed its Total as its bytes, as if
+    complete, and ``info`` 'Total: Unknown', though the server gave its size:
+    the record got the size only when the stream stopped."""
     destination = tmp_path / "one.bin"
     api.start_service(timeout=15)
     added = api.ServiceAPI().add(plain_server.url("/one.bin"), destination)
@@ -132,11 +134,14 @@ def test_a_resume_after_a_crash_starts_its_own_file_in_one_stream_over(
     api.start_service(timeout=15)
     service = api.ServiceAPI()
     paused = service.info(added.download_id)
+    listed = _run("list")
     plain_server.rate = None  # the rest at full speed
     resumed = _run("resume", str(added.download_id))
 
     assert paused.status == "paused"
     assert paused.downloaded_bytes == held
+    assert paused.total_bytes == len(ONE_STREAM)
+    assert f"{len(ONE_STREAM):,}" in listed.output, listed.output
     assert resumed.exit_code == 0, resumed.output
     _until(
         lambda: service.info(added.download_id).status in ("completed", "failed"),
