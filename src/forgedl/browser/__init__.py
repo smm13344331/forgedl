@@ -26,8 +26,10 @@ GECKO_ID = "{2079d5da-7734-4912-a8d1-09d4ae4a5159}"
 # ("key"), so the folder loaded unpacked has the same id on every machine.
 CHROME_ID = "fablghboopapkljldfjkcfimbiahpdep"
 
-# The signed Firefox file of a release: an asset of the release's tag.
-RELEASES_URL = "https://github.com/smm13344331/forgedl/releases/download"
+# The signed Firefox file of a release: an asset of the release's tag, on the
+# repository that publishes the releases. The one place to change when another
+# repository publishes them (RELEASING.md).
+RELEASES_URL = "https://github.com/Apog1366/forgedl/releases/download"
 
 
 def xpi_name(version: str) -> str:

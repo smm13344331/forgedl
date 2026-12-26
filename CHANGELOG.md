@@ -483,5 +483,8 @@ is made.
   With `timeout = nan` it took the value (`nan <= 0` is false), and its first
   download ended it with `ValueError: cannot convert float NaN to integer` from
   aiohttp's timeout; with `timeout = inf` every download failed (#116).
+- `forgedl browser install` fetches Firefox's signed extension from the releases of
+  the repository that publishes them, `Apog1366/forgedl`, named once in
+  `forgedl.browser.RELEASES_URL` (#123).
 
-[Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD
+[Unreleased]: https://github.com/Apog1366/forgedl/compare/93e4ca3...HEAD

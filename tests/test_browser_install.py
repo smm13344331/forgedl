@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from forgedl import browser
+from forgedl import api, browser
 from forgedl.browser import install as setup
 from forgedl.browser.host import encode_message, read_message
 from forgedl.cli import app
@@ -223,6 +223,29 @@ def test_install_says_how_to_try_a_version_with_no_signed_file(places, tmp_path,
     assert "about:debugging" in text and "Load Temporary Add-on" in text
 
 
+def test_install_fetches_the_signed_file_from_the_publishing_repository(
+    places, tmp_path, monkeypatch
+):
+    _program(tmp_path, "firefox")
+    fetched = []
+
+    def offline(url):
+        fetched.append(url)
+        raise OSError("offline")
+
+    monkeypatch.setattr(setup, "_fetch", offline)
+    monkeypatch.setattr(setup, "launch", lambda argv: pytest.fail("opened a browser"))
+    result = runner.invoke(app, ["browser", "install", "-b", "firefox"])
+    assert result.exit_code == 0, result.output
+    version = api.client_version()
+    url = (
+        "https://github.com/Apog1366/forgedl/releases/download"
+        f"/v{version}/forgedl-{version}.xpi"
+    )
+    assert fetched == [url]
+    assert f"{url} could not be downloaded" in result.output
+
+
 def test_uninstall_command(places):
     setup.register(places, setup.by_keys(["vivaldi"]))
     result = runner.invoke(app, ["browser", "uninstall"])
@@ -251,7 +274,7 @@ def test_the_signed_file_is_fetched_from_the_release_once(places, tmp_path):
     assert first == again == places.data_dir / "browser" / "forgedl-1.2.3.xpi"
     assert first.read_bytes() == b"PK\x03\x04signed"
     assert fetched == [
-        "https://github.com/smm13344331/forgedl/releases/download/v1.2.3/forgedl-1.2.3.xpi"
+        "https://github.com/Apog1366/forgedl/releases/download/v1.2.3/forgedl-1.2.3.xpi"
     ]
 
 
