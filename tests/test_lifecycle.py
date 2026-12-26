@@ -10,9 +10,28 @@ import struct
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from forgedl.service.lifecycle import ServiceLifecycle
+from forgedl import api
+from forgedl.service.lifecycle import ALREADY_RUNNING_EXIT_CODE, ServiceLifecycle
+
+from .browser_server import FileServer
+from .conftest import marked_services
+
+# How long a start in these tests may wait for its service.
+START_WAIT = 10.0
+ALREADY_RUNNING = "[Service] Warning: Another instance is already running, exiting"
+
+
+def wait_for(condition, timeout: float = START_WAIT) -> bool:
+    """Poll condition until it is true or timeout seconds pass."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if condition():
+            return True
+        time.sleep(0.05)
+    return condition()
 
 
 class TestAutomaticServiceStartup:
@@ -153,6 +172,129 @@ class TestAutomaticServiceStartup:
 
         # Clean up
         lifecycle.send_shutdown()
+
+
+class TestStartsTogether:
+    """Starts at once on a stopped service: each starts a service, one of them
+    takes the lock, and the others' starts wait for it to answer (#125)."""
+
+    def test_downloads_started_together_are_all_added(
+        self, tmp_path: Path, stop_test_services: str
+    ) -> None:
+        # for i in 1 2 3 4; do forgedl download URL$i & done; wait
+        names = [f"f{i}.bin" for i in range(1, 5)]
+        server = FileServer({f"/{name}": b"forgedl" * 1000 for name in names}).start()
+        runtime = Path(os.environ["XDG_RUNTIME_DIR"])
+        log = runtime / "service.log"
+        # The service that takes the lock waits in its set-up for the database's
+        # lock, held here, so each command starts a service of its own before
+        # any answers, as on a busy machine.
+        setup = ServiceLifecycle(str(runtime))
+        assert setup.acquire_database_shared_lock()
+        try:
+            commands = [
+                subprocess.Popen(
+                    [sys.executable, "-m", "forgedl", "download", server.url(f"/{name}")],
+                    cwd=tmp_path,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                )
+                for name in names
+            ]
+            # Three found the lock held and have exited; their commands' starts
+            # have seen it before the fourth answers.
+            assert wait_for(
+                lambda: log.exists() and log.read_text().count(ALREADY_RUNNING) == 3
+            )
+            assert wait_for(lambda: len(marked_services(stop_test_services)) == 1)
+            time.sleep(0.5)
+            setup.release_database_lock()
+            results = []
+            for command in commands:
+                output, _ = command.communicate(timeout=60)
+                results.append((command.returncode, output.decode()))
+        finally:
+            setup.release_database_lock()
+            server.stop()
+
+        for code, output in results:
+            assert code == 0, output
+            assert "Submitted" in output, output
+        downloads = api.ServiceAPI().list_downloads()
+        assert sorted(Path(d.output_path).name for d in downloads) == names
+        # The services that found the lock held have exited.
+        assert wait_for(lambda: len(marked_services(stop_test_services)) == 1)
+
+    def test_a_start_that_finds_the_lock_held_waits_for_that_service(
+        self, tmp_path: Path, stop_test_services: str
+    ) -> None:
+        runtime = tmp_path / "rt"
+        rival = ServiceLifecycle(str(runtime))  # a service still setting up
+        assert rival.acquire_singleton_lock()
+        log = runtime / "service.log"
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            with ThreadPoolExecutor(1) as pool:
+                start = pool.submit(
+                    ServiceLifecycle(str(runtime)).start_detached_service,
+                    socket_timeout=START_WAIT,
+                )
+                # The service this start began found the lock held and exited.
+                assert wait_for(
+                    lambda: log.exists() and ALREADY_RUNNING in log.read_text()
+                )
+                assert wait_for(lambda: not marked_services(stop_test_services))
+                time.sleep(0.5)
+                assert not start.done(), start.result()
+
+                # The service holding the lock answers.
+                listener.bind(str(rival.get_socket_path()))
+                listener.listen()
+                assert start.result(timeout=START_WAIT) == (True, None)
+        finally:
+            listener.close()
+            rival.release_singleton_lock()
+
+    def test_a_start_whose_lock_holder_does_not_answer_fails_with_its_own_error(
+        self, tmp_path: Path
+    ) -> None:
+        runtime = tmp_path / "rt"
+        rival = ServiceLifecycle(str(runtime))
+        assert rival.acquire_singleton_lock()
+        timeout = 4.0
+        try:
+            began = time.monotonic()
+            success, error = ServiceLifecycle(str(runtime)).start_detached_service(
+                socket_timeout=timeout
+            )
+            waited = time.monotonic() - began
+        finally:
+            rival.release_singleton_lock()
+
+        assert not success
+        assert error == (
+            f"Service exited with code {ALREADY_RUNNING_EXIT_CODE}: "
+            f"{ALREADY_RUNNING} (log: {runtime / 'service.log'})"
+        )
+        assert waited >= timeout
+
+    def test_a_service_that_exits_for_another_reason_fails_at_once(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        # Its data folder cannot be made: it takes the lock, fails and exits 1.
+        blocker = tmp_path / "data-is-a-file"
+        blocker.write_text("")
+        monkeypatch.setenv("XDG_DATA_HOME", str(blocker))
+        began = time.monotonic()
+        success, error = ServiceLifecycle(str(tmp_path / "rt")).start_detached_service(
+            socket_timeout=30.0
+        )
+
+        assert not success
+        assert error.startswith("Service exited with code 1: "), error
+        assert f"Not a directory: '{blocker}/forgedl'" in error
+        assert time.monotonic() - began < 15.0
 
 
 class TestDashboardExitDoesNotStopService:

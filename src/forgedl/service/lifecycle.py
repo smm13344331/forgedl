@@ -46,6 +46,12 @@ SERVICE_ERROR_PREFIX = "[Service] Error:"
 # How much of the service's log a failed start reads back.
 _START_LOG_READ_LIMIT = 64 * 1024
 
+# The service's exit code when another service holds the singleton lock. The
+# launcher that started it then waits for that service to answer (#125):
+# commands started together while no service runs each start one, and only
+# one of those can take the lock.
+ALREADY_RUNNING_EXIT_CODE = 3
+
 # How long a stop gives the running downloads to finish before the service
 # pauses the rest and exits: ``service stop``'s default ``--timeout``.
 SHUTDOWN_TIMEOUT = 5.0
@@ -658,14 +664,20 @@ class ServiceLifecycle:
         runtime files. Only the service process (with lock ownership)
         can clean up stale sockets.
 
+        A service that exits because another one holds the singleton lock
+        (:data:`ALREADY_RUNNING_EXIT_CODE`) is not a failure: another command
+        started that one at the same time, and the launcher waits, within
+        ``socket_timeout``, for it to answer.
+
         Args:
             socket_timeout: Max seconds to wait for socket readiness.
             log_level: The service's ``--log-level`` (``debug``, ``info``,
                 ``warning`` or ``error``); None for its default, ``info``.
 
         Returns:
-            Tuple of (success, error_message). When the service exits or
-            times out, error_message carries the service's own start error
+            Tuple of (success, error_message). When the service exits, or
+            neither it nor the one holding the lock answers in time,
+            error_message carries the service's own start error
             from its standard error (``service.log`` in the runtime folder;
             the service's own log is in the state folder, see
             :mod:`forgedl.logs`).
@@ -724,16 +736,19 @@ class ServiceLifecycle:
             if self.is_service_running():
                 return True, None
 
-            # Check if process died
-            if proc.poll() is not None:
-                return False, self._start_failure(
-                    f"Service exited with code {proc.returncode}",
-                    log_path,
-                    log_offset,
-                    last_line=True,
-                )
+            # A service that exited failed to start, unless it found another
+            # one holding the lock: that one answers once it is set up, and
+            # the wait goes on for it.
+            exited = proc.poll() is not None
+            if exited and proc.returncode != ALREADY_RUNNING_EXIT_CODE:
+                return False, self._exit_failure(proc, log_path, log_offset)
 
             time.sleep(0.05)
+
+        if proc.poll() is not None:
+            # It exited: with ALREADY_RUNNING_EXIT_CODE, the service that holds
+            # the lock did not answer in time.
+            return False, self._exit_failure(proc, log_path, log_offset)
 
         # Timeout - kill the process
         try:
@@ -747,6 +762,18 @@ class ServiceLifecycle:
             log_path,
             log_offset,
             last_line=False,
+        )
+
+    @classmethod
+    def _exit_failure(
+        cls, proc: subprocess.Popen, log_path: Path, log_offset: int
+    ) -> str:
+        """Describe a start whose service exited: its code and its last word."""
+        return cls._start_failure(
+            f"Service exited with code {proc.returncode}",
+            log_path,
+            log_offset,
+            last_line=True,
         )
 
     @staticmethod

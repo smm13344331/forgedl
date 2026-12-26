@@ -12,7 +12,7 @@ from pathlib import Path
 from .. import logs
 from .download_handler import DownloadService, StopDeadline
 from .ipc import IPCServer
-from .lifecycle import SHUTDOWN_TIMEOUT, ServiceLifecycle
+from .lifecycle import ALREADY_RUNNING_EXIT_CODE, SHUTDOWN_TIMEOUT, ServiceLifecycle
 
 # Run as ``python -m forgedl.service``, this module is ``__main__``: its logger
 # is named for the package, so it is under ``forgedl`` with the others.
@@ -201,8 +201,9 @@ def main() -> None:
     Path(runtime_dir).mkdir(parents=True, exist_ok=True)
 
     if not lifecycle.acquire_singleton_lock():
+        # The launcher that started this one waits for that instance instead.
         logger.warning("Another instance is already running, exiting")
-        sys.exit(0)
+        sys.exit(ALREADY_RUNNING_EXIT_CODE)
 
     log_path = logs.open_service_log()
     if log_path is not None:
