@@ -27,6 +27,7 @@ import forgedl.cli as cli
 from forgedl import api
 from forgedl.service.__main__ import ServiceHandler, Shutdown, run_service
 from forgedl.service.download_handler import STOPPING, DownloadService, StopDeadline
+from forgedl.service.framing import decode_header, decode_payload
 from forgedl.service.lifecycle import (
     SHUTDOWN_REPLY_TIMEOUT,
     SHUTDOWN_TIMEOUT,
@@ -201,6 +202,45 @@ class TestTheServicesWait:
         assert [reply["error"]["code"] for reply in replies] == [503] * 5
         assert {reply["error"]["message"] for reply in replies} == {STOPPING}
         assert tasks == {1: running}
+
+    async def test_its_subscribers_hear_that_it_is_stopping(self, tmp_path) -> None:
+        """#104: the app's header said RUNNING in the wait. A subscriber gets
+        a ``stopping`` event when the stop begins, and one that subscribes in
+        the wait gets a snapshot that says so."""
+        service = DownloadService(ServiceLifecycle(str(tmp_path / "run")))
+        running = asyncio.create_task(asyncio.sleep(60))
+        service.download_tasks[1] = running
+        sent: dict[str, list[bytes]] = {"before": [], "in the wait": []}
+
+        def sender(key: str):
+            async def send(frame: bytes) -> None:
+                sent[key].append(frame)
+
+            return send
+
+        service.stream.subscribe("before", sender("before"))
+        deadline = StopDeadline(30)
+        stopping = asyncio.create_task(service.shutdown(deadline=deadline))
+        await asyncio.sleep(0.05)
+        service.stream.subscribe("in the wait", sender("in the wait"))
+        await asyncio.sleep(0.05)
+        deadline.advance(0)
+        await stopping
+
+        def events(key: str) -> list[tuple[str, dict]]:
+            payloads = (
+                decode_payload(frame[8 : 8 + decode_header(frame)[0]])
+                for frame in sent[key]
+            )
+            return [(p["type"], p["data"]) for p in payloads]
+
+        assert events("before") == [
+            ("snapshot", {"downloads": [], "stopping": False}),
+            ("stopping", {}),
+        ]
+        assert events("in the wait") == [
+            ("snapshot", {"downloads": [], "stopping": True})
+        ]
 
     async def test_a_later_stop_never_makes_it_longer(self, tmp_path) -> None:
         service = DownloadService(ServiceLifecycle(str(tmp_path / "run")))

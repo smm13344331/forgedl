@@ -686,7 +686,11 @@ class InteractiveDashboard:
         parts: list[str] = ["[bold cyan]Forge-DL - CLI Dashboard[/]"]
 
         conn = snapshot.connection
-        if conn.service_connected:
+        if conn.service_connected and conn.service_stopping:
+            # A stop waits for the running downloads and the service starts no
+            # download, as service status says.
+            parts.append("Service: [yellow]STOPPING[/]")
+        elif conn.service_connected:
             parts.append("Service: [green]RUNNING[/]")
         elif conn.last_error:
             parts.append(

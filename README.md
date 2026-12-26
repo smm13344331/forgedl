@@ -57,6 +57,8 @@ forgedl
 - It takes typed commands at the prompt at the bottom. Each command's answer shows in
   the output area when it comes; typing and the list go on while a command waits for
   the service.
+- While a `service stop` or `service restart` waits for the running downloads, it
+  shows `STOPPING`: the service starts no download then.
 - When the service goes, it shows `DISCONNECTED`, reconnects by itself when the
   service is back, and rebuilds the list.
 - Leaving the app leaves the service and its downloads running.

@@ -17,7 +17,8 @@ Responsibilities:
   (:mod:`forgedl.service.events`): a snapshot of every download with its
   chunks, then one typed event per change, each with a sequence number.
 - Fold each event into the downloads (:class:`StreamState`) and publish an
-  immutable :class:`AppSnapshot` to the shared :class:`AppState`.
+  immutable :class:`AppSnapshot` to the shared :class:`AppState`, with
+  whether a stop waits (the header's STOPPING).
 - When a sequence number is skipped (an event was lost), ask the service for a
   fresh snapshot instead of going on from a list that misses a change.
 - When the service goes (it died or restarts), show the app disconnected and
@@ -37,6 +38,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Coroutine
+from dataclasses import replace
 from typing import Any
 
 from ..api import AsyncEventStream, AsyncServiceAPI, ServiceError, ensure_service
@@ -249,8 +251,9 @@ class ServiceProducer:
             await self._ipc.disconnect()
 
     def _publish(self) -> None:
+        connection = replace(
+            self._state.snapshot.connection, service_stopping=self._stream.stopping
+        )
         self._state.publish(
-            AppSnapshotBuilder.from_stream(
-                self._stream.ordered(), connection=self._state.snapshot.connection
-            )
+            AppSnapshotBuilder.from_stream(self._stream.ordered(), connection=connection)
         )
