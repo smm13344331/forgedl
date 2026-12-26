@@ -166,7 +166,9 @@ a compressed answer, a body of the wrong length), the file downloads in one stre
 from the start. Otherwise it:
 
 1. reads the file's size, ETag and Last-Modified with a HEAD request, or, when HEAD
-   is refused (405, 501) or gives no size, a one-byte GET;
+   is refused (403, 404, 405, 501) or gives no size, a one-byte GET. Some servers
+   refuse HEAD alone: an S3 presigned GET URL answers it 403, as its signature names
+   the method. A file that is truly gone fails at that GET (#115);
 2. plans the chunks: `chunk_size` (4 MiB) each, the last one shorter
    (`_plan_chunks`);
 3. records the plan in the database, each chunk's file

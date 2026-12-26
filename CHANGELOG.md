@@ -467,6 +467,10 @@ is made.
   `Error: The current folder no longer exists: ...` once and adds nothing, as the
   CLI's `download` does: `download -i FILE` of 7 URLs printed the line once per URL,
   up to 5 times, under `Added 0 download(s) from FILE.` (#104).
+- A download from a server that refuses HEAD with 403 or 404 but serves GET, as an
+  S3 presigned GET URL answers HEAD 403, takes its size, ETag and Last-Modified from
+  a one-byte GET, as after a 405 or 501: it failed with `HEAD request failed: 403`,
+  though the range probe's GET had just got the file's first byte (#115).
 - A number in `config.toml` that is not finite (TOML's `nan` or `inf`) is a wrong
   value: the service logs why and starts with every default, as for 0 or a negative.
   With `timeout = nan` it took the value (`nan <= 0` is false), and its first
