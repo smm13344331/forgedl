@@ -454,5 +454,9 @@ is made.
   ranges, killed after 3 s, showed `671,744` of `671,744` in `list`, as if complete,
   and `Total: Unknown` in `info`, as its record got the size only when the stream
   stopped. The record now holds it from the stream's first byte (#103).
+- The test that a resumed download in chunks counts the bytes its chunks kept
+  pauses only once `list` and `info` show every chunk's held bytes written: it paused
+  once the server had sent them, so a chunk could still be reading its last slice,
+  keep less, and fail the test on a busy machine (1 run in 9 with 24 at once) (#107).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD
