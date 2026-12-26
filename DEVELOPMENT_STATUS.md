@@ -58,7 +58,7 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
   start, also for a chunk that waits for a place, so its speed and its bytes in
   `list` and `info` are the real ones (#89).
 - Retries with a growing wait; a chunk's attempt that kept new bytes is not counted
-  (#43).
+  (#43). A server certificate that fails verification is not retried (#128).
 - A destination that holds a file is not overwritten unless the download can resume
   it.
 - No two downloads that may still write a file save to one destination: an `-o` file

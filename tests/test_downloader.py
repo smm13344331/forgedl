@@ -5,10 +5,13 @@ import gzip
 import hashlib
 import shutil
 import socket
+import ssl
+import subprocess
+import time
 from pathlib import Path
 
 import pytest
-from aiohttp import ClientSession, web
+from aiohttp import ClientConnectorCertificateError, ClientSession, web
 
 from forgedl.database import DownloadDatabase
 from forgedl.downloader import (
@@ -1683,6 +1686,148 @@ async def test_a_host_that_does_not_resolve_names_no_tls_setting(
         "Cannot connect to host no-such-host.invalid:80: "
     )
     assert "ssl" not in download.error
+
+
+@pytest.fixture
+async def self_signed_server(tmp_path: Path):
+    """An HTTPS server whose certificate is its own, signed by no known CA."""
+
+    if shutil.which("openssl") is None:
+        pytest.skip("needs the openssl command to make a certificate")
+    cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+    subprocess.run(
+        [
+            "openssl", "req", "-x509", "-newkey", "ec",
+            "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+            "-keyout", str(key), "-out", str(cert),
+            "-days", "1", "-subj", "/CN=127.0.0.1",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+    context.load_cert_chain(cert, key)
+
+    async def serve_file(request: web.Request) -> web.Response:
+        return web.Response(body=b"x" * 100)
+
+    app = web.Application()
+    app.router.add_get("/x.bin", serve_file)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0, ssl_context=context)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+
+    try:
+        yield f"https://127.0.0.1:{port}"
+    finally:
+        await runner.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chunks", [1, 4])
+async def test_a_certificate_that_fails_verification_is_not_retried(
+    tmp_path: Path,
+    self_signed_server: str,
+    chunks: int,
+) -> None:
+    """No retry can pass a certificate that fails verification: the download
+    fails at its first attempt, not after the retries' backoff (1 s first)."""
+
+    manager = DownloadManager()
+    manager.set_max_concurrent_chunks(chunks)
+    download = make_download(f"{self_signed_server}/x.bin", tmp_path / "x.bin")
+
+    started = time.monotonic()
+    await manager.download(download, DownloadConfig(retry_attempts=3))
+
+    assert time.monotonic() - started < 1.0
+    assert download.status == DownloadStatus.FAILED
+    assert download.error.startswith("Download failed after 1 attempts: ")
+    assert "CERTIFICATE_VERIFY_FAILED" in download.error
+
+
+@pytest.mark.asyncio
+async def test_a_chunk_whose_certificate_fails_verification_is_not_retried(
+    tmp_path: Path,
+    self_signed_server: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A chunk's certificate failure ends the chunk at its first attempt, and
+    the download with it: the error is not one its retries take again."""
+
+    async with ClientSession() as session:
+        with pytest.raises(ClientConnectorCertificateError) as failure:
+            await session.get(f"{self_signed_server}/x.bin")
+
+    attempts = 0
+
+    async def fail_verification(*args, **kwargs) -> None:
+        nonlocal attempts
+        attempts += 1
+        raise failure.value
+
+    manager = DownloadManager()
+    monkeypatch.setattr(manager, "_download_chunk_attempt", fail_verification)
+    download = make_download(f"{self_signed_server}/x.bin", tmp_path / "x.bin")
+    chunk = Chunk(download_id=download.id, start_byte=0, end_byte=99)
+
+    with pytest.raises(DownloadError) as error:
+        await manager._download_single_chunk(
+            None, download, chunk, DownloadConfig(retry_attempts=3), str(tmp_path)
+        )
+
+    assert attempts == 1
+    assert not error.value.retryable
+    assert str(error.value).startswith("Chunk download failed after 1 attempts: ")
+
+
+@pytest.fixture
+async def plain_http_closing_server():
+    """A server that speaks only plain HTTP and closes a connection whose
+    request it cannot read, with no answer: a TLS hello, say."""
+
+    async def close_unanswered(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        # Read the client's whole first TLS record, so closing sends no reset.
+        header = await reader.readexactly(5)
+        await reader.readexactly(int.from_bytes(header[3:5], "big"))
+        writer.close()
+        await writer.wait_closed()
+
+    server = await asyncio.start_server(close_unanswered, "127.0.0.1", 0)
+    try:
+        yield server.sockets[0].getsockname()[1]
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chunks", [1, 4])
+async def test_an_https_url_to_a_plain_http_server_names_its_cause(
+    tmp_path: Path,
+    plain_http_closing_server: int,
+    chunks: int,
+) -> None:
+    """A server that closes an https connection in its TLS handshake fails the
+    download with that cause, never a blank one."""
+
+    port = plain_http_closing_server
+    manager = DownloadManager()
+    manager.set_max_concurrent_chunks(chunks)
+    download = make_download(f"https://127.0.0.1:{port}/x.bin", tmp_path / "x.bin")
+
+    await manager.download(download, DownloadConfig(retry_attempts=0))
+
+    assert download.status == DownloadStatus.FAILED
+    assert download.error == (
+        "Download failed after 1 attempts: "
+        f"Cannot connect to host 127.0.0.1:{port}: "
+        "Connection closed in the TLS handshake (is it an HTTPS server?)"
+    )
 
 
 # ---------------------------------------------------------------------------

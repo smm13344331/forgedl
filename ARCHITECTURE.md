@@ -235,7 +235,9 @@ ranges of the compressed stream instead of the file.
 
 - HTTP 429, 500, 502, 503 and 504 are temporary, and retried; any other status that is
   not expected is permanent. A connection error and a timeout (`timeout`, for the
-  connection and for each read) are retried.
+  connection and for each read) are retried. A server certificate that fails
+  verification (self-signed, expired, another host's, an unknown CA's) is not: no
+  retry passes it, so the download, or its chunk, fails at once (`no_retry_passes`).
 - A download retries `retry_attempts` (3) times, waiting 1 second, then
   `retry_backoff_base` (1.5) times longer each time, up to `retry_backoff_max` (30).
 - A chunk retries on its own, with the same waits. An attempt that kept new bytes does
@@ -247,7 +249,11 @@ ranges of the compressed stream instead of the file.
   `forgedl info`) names the host, the port and the cause, as
   `Cannot connect to host 127.0.0.1:1: Connection refused` (`describe_failure`).
   aiohttp's own text names its TLS setting (`ssl:default`) even for a plain http URL,
-  so it is not passed through; a TLS failure keeps it.
+  so it is not passed through; a TLS failure keeps it. A cause with no text is named,
+  never left blank. asyncio raises a `ConnectionResetError` with no errno and no text
+  when the server closes an https connection in its TLS handshake, as one that speaks
+  only plain HTTP may; its cause reads `Connection closed in the TLS handshake (is it
+  an HTTPS server?)`.
 - The failures a download expects are `EXPECTED_FAILURES`: `DownloadError`, aiohttp's
   errors, a timeout, `OSError` and `ValueError`. Any failure ends the download as
   failed, with its text in `error`; it never ends the caller. A cancellation (a pause,
