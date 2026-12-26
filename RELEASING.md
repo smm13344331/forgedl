@@ -83,5 +83,16 @@ signing failed is made again with the next patch version. Mozilla checks every s
 version automatically and may review its code, which is why the extension's code is
 never minified.
 
+`forgedl browser install` downloads the signed file from the releases of the repository
+that publishes them, `Apog1366/forgedl`. `RELEASES_URL` in
+`src/forgedl/browser/__init__.py` is the one place that names it: when another
+repository publishes the releases, change it there.
+
+The extension's Firefox id, `GECKO_ID` in the same file (the manifest's
+`browser_specific_settings.gecko.id`), is claimed on addons.mozilla.org by the account
+whose API key signs its first release, and only that account can sign it from then on.
+So the repository that publishes the releases signs them with its own account's key,
+in its own Actions secrets.
+
 Listing the extension publicly (on addons.mozilla.org or the Chrome Web Store) is not
 part of a release.
