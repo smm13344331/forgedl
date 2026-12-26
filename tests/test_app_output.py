@@ -328,17 +328,20 @@ class TestBracketedText:
 
         row = next(line for line in self.screen(dashboard) if line.startswith("  #1"))
 
-        assert row.startswith(f"  #1    {self.NAME} downloading ")
+        assert row.startswith(f"  #1    {self.NAME:<30} downloading ")
         assert "50.0%" in row
 
-    @pytest.mark.parametrize("name", ["back\\", "back\\\\"])
+    @pytest.mark.parametrize(
+        "name", ["back\\", "back\\\\", "b" * 29 + "\\", "b" * 28 + "\\\\"]
+    )
     def test_a_download_row_ending_in_a_backslash(self, name: str) -> None:
-        """The closing tag after the name stays a tag."""
+        """The closing tag after the name stays a tag; a name of 30 cells, the
+        row's whole name column, has no padding between them (#117)."""
         dashboard = self.with_download(f"/downloads/{name}")
 
         row = next(line for line in self.screen(dashboard) if line.startswith("  #1"))
 
-        assert row.startswith(f"  #1    {name} downloading ")
+        assert row.startswith(f"  #1    {name:<30} downloading ")
         assert "[/]" not in row
 
     async def test_a_list_line(self, run) -> None:

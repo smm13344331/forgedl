@@ -223,18 +223,24 @@ class CommandInterface:
         self.buffer.cursor_position = max(0, min(position, len(self.buffer.text)))
 
     def history_prev(self) -> bool:
-        """Navigate to the previous command in history."""
+        """Navigate to the previous command in history.
+
+        The cursor goes to the command's end, as in a shell, so what is typed
+        next follows it. Setting the buffer's text alone keeps the cursor where
+        it was: at the start, after the empty line Enter leaves (#117).
+        """
         entry = self.history.get_previous()
         if entry is None:
             return False
-        self.buffer.text = entry
+        self.set_text(entry)
         return True
 
     def history_next(self) -> bool:
+        """Navigate to the next command in history, the cursor at its end."""
         entry = self.history.get_next()
         if entry is None:
             return False
-        self.buffer.text = entry
+        self.set_text(entry)
         return True
 
     def peek_history_prev(self) -> str | None:

@@ -471,5 +471,12 @@ is made.
   S3 presigned GET URL answers HEAD 403, takes its size, ETag and Last-Modified from
   a one-byte GET, as after a 405 or 501: it failed with `HEAD request failed: 403`,
   though the range probe's GET had just got the file's first byte (#115).
+- Up and Down in the interactive app recall a command with the cursor at its end, so
+  what is typed next follows it: `info 1`, Enter, Up, `X` gave `Xinfo 1`, the cursor
+  left at the start of the empty line (#117).
+- The interactive app's rows line up: each file name takes 30 cells, padded or cut
+  with an ellipsis, so the status, the bar and the percentage start at the same
+  column in every row; `app1.bin`, `[x] y.bin` and `i2.bin` each put them elsewhere
+  (#117).
 
 [Unreleased]: https://github.com/smm13344331/forgedl/compare/93e4ca3...HEAD

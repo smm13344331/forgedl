@@ -158,7 +158,8 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
 ### The interactive app
 
 - A live list of every download, with its bar and percentage, and its speed while it
-  downloads (#16), redrawn only when something changes.
+  downloads (#16), redrawn only when something changes. Its columns line up: each
+  file name takes 30 cells (#117).
 - Its service I/O on one asyncio loop: a slow command blocks neither typing nor the
   list, and commands run side by side (#7).
 - It shows when the service is gone and reconnects by itself.
@@ -172,6 +173,7 @@ that last updated this page (#11). The version is 0.1.0, not released yet.
 - Its `list` gives a total it does not know as `Unknown` (#58).
 - Its `clear` empties the output area, as Ctrl+L does (#66).
 - Its `exit`, `quit` and `q`, in any case, leave it (#80).
+- Up and Down recall a command with the cursor at its end (#117).
 - Its `help` names every command and key, and `help COMMAND` shows only that
   command's (#80).
 - Its `verify` of a file that fails says why, and its `info` shows the download's

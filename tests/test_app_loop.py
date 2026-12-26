@@ -212,6 +212,27 @@ async def test_a_slow_or_hung_request_blocks_neither_input_nor_redraw(
 
 
 # ---------------------------------------------------------------------------
+# The command line's history
+# ---------------------------------------------------------------------------
+async def test_up_recalls_the_last_command_with_the_cursor_at_its_end(
+    service,
+) -> None:
+    """'info 1', Enter, Up, 'X' gives 'info 1X': Up leaves the cursor after the
+    command it recalls, not at its start (#117)."""
+    async with running_app(service) as app:
+        command = app.dashboard.command
+        app.pipe.send_text("info 1\r")
+        await _until(lambda: _feedback(app, "Download #1"))
+        assert command.text == ""
+
+        app.pipe.send_text("\x1b[A")  # Up
+        await _until(lambda: command.text == "info 1")
+        app.pipe.send_text("X")
+        await _until(lambda: command.text != "info 1")
+        assert command.text == "info 1X"
+
+
+# ---------------------------------------------------------------------------
 # Exiting
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("how", ["gone", "hung"])
