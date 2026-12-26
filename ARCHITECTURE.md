@@ -249,7 +249,11 @@ ranges of the compressed stream instead of the file.
   `forgedl info`) names the host, the port and the cause, as
   `Cannot connect to host 127.0.0.1:1: Connection refused` (`describe_failure`).
   aiohttp's own text names its TLS setting (`ssl:default`) even for a plain http URL,
-  so it is not passed through; a TLS failure keeps it.
+  so it is not passed through; a TLS failure keeps it. A cause with no text is named,
+  never left blank. asyncio raises a `ConnectionResetError` with no errno and no text
+  when the server closes an https connection in its TLS handshake, as one that speaks
+  only plain HTTP may; its cause reads `Connection closed in the TLS handshake (is it
+  an HTTPS server?)`.
 - The failures a download expects are `EXPECTED_FAILURES`: `DownloadError`, aiohttp's
   errors, a timeout, `OSError` and `ValueError`. Any failure ends the download as
   failed, with its text in `error`; it never ends the caller. A cancellation (a pause,

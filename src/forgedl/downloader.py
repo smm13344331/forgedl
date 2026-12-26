@@ -107,6 +107,14 @@ def no_retry_passes(exc: BaseException) -> bool:
     return isinstance(exc, aiohttp.ClientConnectorCertificateError)
 
 
+# The cause of a connection the server closed in the TLS handshake. asyncio
+# raises it as a ConnectionResetError with no errno and no text, as from a
+# server that speaks only plain HTTP and closes on a request it cannot read.
+TLS_HANDSHAKE_CLOSED = (
+    "Connection closed in the TLS handshake (is it an HTTPS server?)"
+)
+
+
 def describe_failure(exc: BaseException) -> str:
     """A failure's text for a person.
 
@@ -114,16 +122,20 @@ def describe_failure(exc: BaseException) -> str:
     (``Cannot connect to host 127.0.0.1:1 ssl:default [Connect call failed
     ('127.0.0.1', 1)]``), even for a plain http URL. Its host, port and cause
     are kept and the TLS setting left out; a TLS failure keeps aiohttp's text.
+    A cause with no text is named, never left blank.
     """
 
     if isinstance(exc, aiohttp.ClientConnectorError) and not isinstance(
         exc, aiohttp.ClientSSLError
     ):
-        errno = exc.os_error.errno
+        error = exc.os_error
+        errno = error.errno
         if isinstance(errno, int) and errno > 0:
             cause = os.strerror(errno)
+        elif isinstance(error, ConnectionResetError) and not error.args:
+            cause = TLS_HANDSHAKE_CLOSED
         else:
-            cause = exc.os_error.strerror or str(exc.os_error)
+            cause = error.strerror or str(error) or type(error).__name__
         return f"Cannot connect to host {exc.host}:{exc.port}: {cause}"
 
     return str(exc)

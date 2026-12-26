@@ -1783,6 +1783,53 @@ async def test_a_chunk_whose_certificate_fails_verification_is_not_retried(
     assert str(error.value).startswith("Chunk download failed after 1 attempts: ")
 
 
+@pytest.fixture
+async def plain_http_closing_server():
+    """A server that speaks only plain HTTP and closes a connection whose
+    request it cannot read, with no answer: a TLS hello, say."""
+
+    async def close_unanswered(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        # Read the client's whole first TLS record, so closing sends no reset.
+        header = await reader.readexactly(5)
+        await reader.readexactly(int.from_bytes(header[3:5], "big"))
+        writer.close()
+        await writer.wait_closed()
+
+    server = await asyncio.start_server(close_unanswered, "127.0.0.1", 0)
+    try:
+        yield server.sockets[0].getsockname()[1]
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chunks", [1, 4])
+async def test_an_https_url_to_a_plain_http_server_names_its_cause(
+    tmp_path: Path,
+    plain_http_closing_server: int,
+    chunks: int,
+) -> None:
+    """A server that closes an https connection in its TLS handshake fails the
+    download with that cause, never a blank one."""
+
+    port = plain_http_closing_server
+    manager = DownloadManager()
+    manager.set_max_concurrent_chunks(chunks)
+    download = make_download(f"https://127.0.0.1:{port}/x.bin", tmp_path / "x.bin")
+
+    await manager.download(download, DownloadConfig(retry_attempts=0))
+
+    assert download.status == DownloadStatus.FAILED
+    assert download.error == (
+        "Download failed after 1 attempts: "
+        f"Cannot connect to host 127.0.0.1:{port}: "
+        "Connection closed in the TLS handshake (is it an HTTPS server?)"
+    )
+
+
 # ---------------------------------------------------------------------------
 # HTTP Range hardening tests
 # ---------------------------------------------------------------------------

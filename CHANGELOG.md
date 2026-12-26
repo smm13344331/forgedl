@@ -495,5 +495,9 @@ is made.
   signed by an unknown CA) fails the download at its first attempt, as
   `Download failed after 1 attempts: ... CERTIFICATE_VERIFY_FAILED ...`, instead of
   after 4 attempts and about 5 seconds of waits that could not pass it (#128).
+- An https URL to a server that closes the connection in its TLS handshake, as one
+  that speaks only plain HTTP may, fails with
+  `Cannot connect to host HOST:PORT: Connection closed in the TLS handshake (is it an
+  HTTPS server?)` instead of a blank cause after the port (#128).
 
 [Unreleased]: https://github.com/Apog1366/forgedl/compare/93e4ca3...HEAD
