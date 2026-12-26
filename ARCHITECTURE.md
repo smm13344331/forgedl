@@ -235,7 +235,9 @@ ranges of the compressed stream instead of the file.
 
 - HTTP 429, 500, 502, 503 and 504 are temporary, and retried; any other status that is
   not expected is permanent. A connection error and a timeout (`timeout`, for the
-  connection and for each read) are retried.
+  connection and for each read) are retried. A server certificate that fails
+  verification (self-signed, expired, another host's, an unknown CA's) is not: no
+  retry passes it, so the download, or its chunk, fails at once (`no_retry_passes`).
 - A download retries `retry_attempts` (3) times, waiting 1 second, then
   `retry_backoff_base` (1.5) times longer each time, up to `retry_backoff_max` (30).
 - A chunk retries on its own, with the same waits. An attempt that kept new bytes does

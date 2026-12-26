@@ -254,7 +254,7 @@ download_dir = "~/Downloads"         # output-dir: where the browser extension s
 | `min_chunk_size` | 1048576 (1 MiB) | The least `chunk_size` may be. |
 | `max_http_requests` | 8 | How many HTTP requests run at once, all downloads together. |
 | `timeout` | 30.0 | Seconds to wait for a connection, and for the next bytes of an answer. |
-| `retry_attempts` | 3 | How many times a failed download, or chunk, is tried again. A chunk's attempt that kept new bytes is not counted. |
+| `retry_attempts` | 3 | How many times a failed download, or chunk, is tried again. A chunk's attempt that kept new bytes is not counted. A server certificate that fails verification is not retried. |
 | `retry_backoff_base` | 1.5 | Each wait between retries is this many times the one before, from 1 second. It must be above 1. |
 | `retry_backoff_max` | 30.0 | The longest wait between retries, in seconds. |
 | `bandwidth_limit` | none | Bytes a second, for a download that runs in one stream; a download in chunks is not limited. Leave it out for no limit. |

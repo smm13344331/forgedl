@@ -99,6 +99,14 @@ EXPECTED_FAILURES = (
 )
 
 
+def no_retry_passes(exc: BaseException) -> bool:
+    """Whether a failure is one no retry can get past: the server's certificate
+    failing verification (self-signed, expired, another host's, signed by an
+    unknown CA). The download then fails at once, not after its retries."""
+
+    return isinstance(exc, aiohttp.ClientConnectorCertificateError)
+
+
 def describe_failure(exc: BaseException) -> str:
     """A failure's text for a person.
 
@@ -337,7 +345,10 @@ class DownloadManager:
                                 output_path.stat().st_size
                             )
 
-                        if retry_count >= config.retry_attempts:
+                        if (
+                            retry_count >= config.retry_attempts
+                            or no_retry_passes(exc)
+                        ):
                             raise DownloadError(
                                 f"Download failed after "
                                 f"{retry_count + 1} attempts: {describe_failure(exc)}"
@@ -705,7 +716,10 @@ class DownloadManager:
                         if output_path.exists():
                             owns_partial_file = True
 
-                        if retry_count >= config.retry_attempts:
+                        if (
+                            retry_count >= config.retry_attempts
+                            or no_retry_passes(exc)
+                        ):
                             raise DownloadError(
                                 f"Download failed after "
                                 f"{retry_count + 1} attempts: {describe_failure(exc)}"
@@ -1554,14 +1568,14 @@ class DownloadManager:
                     backoff = initial_backoff
                 kept = now_kept
 
-                if stalled >= config.retry_attempts:
+                if stalled >= config.retry_attempts or no_retry_passes(exc):
                     if isinstance(exc, DownloadError):
                         raise
 
                     raise DownloadError(
                         "Chunk download failed after "
                         f"{retries + 1} attempts: {describe_failure(exc)}",
-                        retryable=True,
+                        retryable=not no_retry_passes(exc),
                     ) from exc
 
                 stalled += 1

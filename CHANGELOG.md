@@ -491,5 +491,9 @@ is made.
 - `forgedl browser install` fetches Firefox's signed extension from the releases of
   the repository that publishes them, `Apog1366/forgedl`, named once in
   `forgedl.browser.RELEASES_URL` (#123).
+- A server certificate that fails verification (self-signed, expired, another host's,
+  signed by an unknown CA) fails the download at its first attempt, as
+  `Download failed after 1 attempts: ... CERTIFICATE_VERIFY_FAILED ...`, instead of
+  after 4 attempts and about 5 seconds of waits that could not pass it (#128).
 
 [Unreleased]: https://github.com/Apog1366/forgedl/compare/93e4ca3...HEAD
