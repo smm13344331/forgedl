@@ -10,9 +10,14 @@ from __future__ import annotations
 import re
 
 import pytest
+from rich.cells import cell_len
 from rich.text import Text
 
-from forgedl.interactive.app import PROGRESS_BAR_WIDTH, InteractiveDashboard
+from forgedl.interactive.app import (
+    FILENAME_WIDTH,
+    PROGRESS_BAR_WIDTH,
+    InteractiveDashboard,
+)
 from forgedl.interactive.app_state import AppState, DownloadView
 from forgedl.models import DownloadStatus
 
@@ -25,11 +30,12 @@ def _view(
     downloaded: int = 0,
     total: int | None = 200,
     speed: float = 0.0,
+    name: str = "a.bin",
 ) -> DownloadView:
     return DownloadView(
         id=1,
         url="http://127.0.0.1:9/a.bin",
-        output_path="/downloads/a.bin",
+        output_path=f"/downloads/{name}",
         status=status,
         downloaded_bytes=downloaded,
         total_bytes=total,
@@ -122,3 +128,59 @@ class TestSpeed:
 
     def test_a_downloading_download_at_no_speed_shows_none(self, row) -> None:
         assert "/s" not in row(_view(downloaded=100, speed=0.0))
+
+
+class TestColumns:
+    """The file name takes 30 cells in every row, so the status, the bar and
+    the percentage start at the same columns whatever the name's length (#117).
+    Before, 'app1.bin', '[x] y.bin' and 'i2.bin' each put them elsewhere."""
+
+    NAMES = [
+        "app1.bin",
+        "[x] y.bin",
+        "i2.bin",
+        "n" * 26 + ".bin",  # 30 cells
+        "a-name-longer-than-thirty-cells.bin",  # cut, with an ellipsis
+        "日本語のファイル.bin",  # wide characters: two cells each
+        "日本語のファイル名がとても長いです.bin",  # cut in the middle of one
+    ]
+
+    @staticmethod
+    def _columns(text: str) -> tuple[int, int, int]:
+        """The cells before the status, the bar and the percentage."""
+        status = text.index(" completed ") + 1
+        bar = BAR.search(text)
+        assert bar, text
+        percent = text.index("100.0%")
+        return tuple(cell_len(text[:at]) for at in (status, bar.start(), percent))
+
+    def test_the_status_bar_and_percentage_start_at_the_same_columns(
+        self, row
+    ) -> None:
+        rows = [
+            row(_view(status="completed", downloaded=200, name=name))
+            for name in self.NAMES
+        ]
+        # "  #1    " (8 cells), the name (30), a space: the status at 39; its 11
+        # cells and a space: the bar at 51; its 20 and a space: the percentage.
+        assert {self._columns(text) for text in rows} == {(39, 51, 72)}
+        assert FILENAME_WIDTH == 30
+
+    @pytest.mark.parametrize(
+        ("name", "shown"),
+        [
+            ("app1.bin", "app1.bin" + " " * 22),
+            ("n" * 26 + ".bin", "n" * 26 + ".bin"),
+            (
+                "a-name-longer-than-thirty-cells.bin",
+                "a-name-longer-than-thirty-cel…",
+            ),
+            ("日本語のファイル名がとても長いです.bin", "日本語のファイル名がとても長… "),
+        ],
+    )
+    def test_the_name_is_padded_or_cut_to_30_cells(
+        self, row, name: str, shown: str
+    ) -> None:
+        text = row(_view(status="completed", downloaded=200, name=name))
+        assert text.startswith(f"  #1    {shown} completed ")
+        assert cell_len(shown) == FILENAME_WIDTH

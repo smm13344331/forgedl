@@ -45,6 +45,7 @@ from prompt_toolkit.layout.containers import (
 )
 from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
 from prompt_toolkit.layout.layout import Layout
+from rich.cells import cell_len, set_cell_size
 from rich.console import Console
 from rich.text import Text
 
@@ -76,6 +77,9 @@ logger = logging.getLogger(__name__)
 
 # The cells of a download row's progress bar, filled and blank together.
 PROGRESS_BAR_WIDTH = 20
+# The cells of a download row's file name: a shorter one is padded, so every
+# row's status, bar and percentage start at the same column.
+FILENAME_WIDTH = 30
 
 # ---------------------------------------------------------------------------
 # Rich segment helpers
@@ -725,7 +729,7 @@ class InteractiveDashboard:
         filled, blank = self._progress_bar(pct)
         line = (
             f"  [bold]#{dl.id:<4}[/] "
-            f"{_styled(_truncate(dl.filename, 30), 'white')} "
+            f"{_styled(_fit(dl.filename, FILENAME_WIDTH), 'white')} "
             f"{_styled(f'{dl.status:<11}', 'black')} "
             f"[green]{filled}[/][black]{blank}[/] "
             f"[yellow]{pct:5.1f}%[/]"
@@ -908,13 +912,16 @@ class _FeedbackLogHandler(logging.Handler):
             self.handleError(record)
 
 
-def _truncate(text: str, width: int) -> str:
-    """Truncate ``text`` to ``width`` chars with a trailing ellipsis."""
-    if len(text) <= width:
-        return text
-    if width <= 1:
-        return text[:width]
-    return text[: max(0, width - 1)].rstrip() + "…"
+def _fit(text: str, width: int) -> str:
+    """``text`` in exactly ``width`` terminal cells, so the columns after it
+    line up (#117).
+
+    A longer text is cut, with a trailing ellipsis; a shorter one is padded
+    with spaces. A wide character, as in a CJK name, takes two cells.
+    """
+    if cell_len(text) > width > 1:
+        text = set_cell_size(text, width - 1).rstrip() + "…"
+    return set_cell_size(text, width)
 
 
 def run_interactive(
