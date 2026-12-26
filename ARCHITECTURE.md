@@ -319,7 +319,9 @@ service does not use it.
 2. resolves its socket's path (section 11.4); when no path can be used it logs why and
    exits 1;
 3. takes the service's lock, `forgedl-service.lock` in the runtime folder (`flock`);
-   when another service holds it, it exits 0;
+   when another service holds it, it logs `Another instance is already running,
+   exiting` and exits with code 3 (`ALREADY_RUNNING_EXIT_CODE`), and the launcher
+   waits for that service (section 11.1);
 4. opens its log file, and writes its pid to `forgedl.pid`;
 5. sets up: connects the database, takes the database's exclusive lock, marks every
    download that was downloading or verifying (and its chunks) as paused, with the
@@ -1041,6 +1043,16 @@ their own (`api.start_service`). The launcher (`ServiceLifecycle.start_detached_
    `--timeout`, 10 s; 5 s for `download` and the app), and reports the service's own
    error when it exits or does not answer in time (section 11.5).
 
+A service that exits with code 3 found another one holding the lock (section 6.1):
+commands, or the browser's helpers (one for each hand-over; section 8, "The browser
+extension"), started together while no service runs each start one, and only one
+takes the lock. That exit is not a failure: the launcher goes on waiting, up to the
+same timeout, for the socket of the service that holds the lock, and returns as
+started once it accepts (#125). When it does not accept in time, the start fails with
+the exited service's own error, `Service exited with code 3: [Service] Warning:
+Another instance is already running, exiting`. A service that exits with any other
+code fails the start at once, as before.
+
 The launcher removes no file: a stale socket is removed by the service once it holds
 its lock.
 
@@ -1052,7 +1064,7 @@ its lock.
   waits for its running downloads (section 6.1), and `UNRESPONSIVE` when no reply
   comes.
 - The service's lock (`forgedl-service.lock`, `flock`) makes sure only one runs: a
-  second one exits at once.
+  second one exits at once, with code 3 (section 11.1).
 
 ### 11.3 Leaving the app, stopping the service
 
@@ -1107,7 +1119,9 @@ file (section 11.6), one line each: `[Service] Warning: ...`, `[Service] Error: 
 start that fails logs `[Service] Error: <cause>` and its traceback, removes its socket
 and pid files and exits with code 1. The launcher reads what this start wrote to that
 file when the service exits or does not answer in time (`read_start_error`), and
-returns that cause in its error, which `forgedl service start` prints.
+returns that cause in its error, which `forgedl service start` prints. A service that
+exits with code 3, because another one holds the lock, is a failed start only when
+that other service does not answer in time (section 11.1).
 
 ### 11.6 Logging and error handling
 

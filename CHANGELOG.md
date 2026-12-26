@@ -501,5 +501,9 @@ is made.
   that speaks only plain HTTP may, fails with
   `Cannot connect to host HOST:PORT: Connection closed in the TLS handshake (is it an
   HTTPS server?)` instead of a blank cause after the port (#128).
+- Commands and browser hand-overs started together while the service is down no
+  longer fail with "Another instance is already running": the one whose service
+  takes the lock starts it, and the others wait for it to answer and add their
+  downloads (#125).
 
 [Unreleased]: https://github.com/Apog1366/forgedl/compare/93e4ca3...HEAD

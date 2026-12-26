@@ -31,6 +31,7 @@ from forgedl.site_request import SiteCookie, SiteRequest
 from forgedl.utils import get_data_dir
 
 from .browser_server import FileServer
+from .conftest import marked_services
 
 SITE = {
     "cookies": [{"name": "session", "value": "s3cret", "domain": "127.0.0.1",
@@ -840,6 +841,68 @@ def test_the_helper_starts_a_stopped_service_and_hands_over(tmp_path):
         proc.stderr.close()
         server.stop()
     assert "s3cret" not in stderr
+
+
+def test_hand_overs_at_once_to_a_stopped_service_are_all_added(
+    tmp_path, stop_test_services
+):
+    # Each hand-over runs a helper of its own, and each starts the service: one
+    # takes its lock, and the other two wait for it to answer (#125).
+    names = ["a.bin", "b.bin", "c.bin"]
+    server = FileServer({f"/{name}": b"forgedl" * 1000 for name in names}).start()
+    log = api.get_lifecycle().runtime_dir / "service.log"
+    # The service that takes the lock waits in its set-up for the database's
+    # lock, held here, until the other two have exited.
+    setup = api.get_lifecycle()
+    assert setup.acquire_database_shared_lock()
+    helpers = [
+        subprocess.Popen(
+            [sys.executable, "-m", "forgedl.browser.host", "chrome-extension://x/"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        for _ in names
+    ]
+    try:
+        assert not api.is_running()
+        for name, proc in zip(names, helpers, strict=True):
+            proc.stdin.write(encode_message({
+                "id": 1, "cmd": "add", "url": server.url(f"/{name}"),
+                "folder": str(tmp_path / "saved"), "site": SITE,
+            }))
+            proc.stdin.flush()
+
+        def two_have_exited() -> bool:
+            return (
+                log.exists()
+                and log.read_text().count("Another instance") == 2
+                and len(marked_services(stop_test_services)) == 1
+            )
+
+        deadline = time.monotonic() + 30
+        while not two_have_exited() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert two_have_exited()
+        time.sleep(0.5)  # their helpers' starts see it before the third answers
+        setup.release_database_lock()
+        replies = [_next(proc) for proc in helpers]
+    finally:
+        setup.release_database_lock()
+        for proc in helpers:
+            proc.stdin.close()
+        codes = [proc.wait(timeout=10) for proc in helpers]
+        for proc in helpers:
+            proc.stdout.close()
+            proc.stderr.close()
+        server.stop()
+
+    assert [(r["ok"], r.get("result")) for r in replies] == [(True, "added")] * 3, (
+        replies
+    )
+    assert codes == [0, 0, 0]
+    downloads = api.ServiceAPI().list_downloads()
+    assert sorted(Path(d.output_path).name for d in downloads) == names
+    assert log.read_text().count("Another instance") == 2
+    assert len(marked_services(stop_test_services)) == 1
 
 
 def _becomes(download_id: int, statuses: tuple[str, ...], timeout: float = 30.0):
