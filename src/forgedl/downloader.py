@@ -132,6 +132,12 @@ class DownloadManager:
 
     RETRYABLE_HTTP_STATUSES = (429, 500, 502, 503, 504)
 
+    # HEAD statuses that say nothing of a GET: the size then comes from a
+    # one-byte GET. Some servers refuse HEAD alone: an S3 presigned GET URL
+    # answers it 403, since its signature names the method, and some servers
+    # answer it 404. A file that is truly gone fails at that GET instead.
+    HEAD_REFUSED_HTTP_STATUSES = (403, 404, 405, 501)
+
     def __init__(
         self,
         progress_callback: ProgressCallbacks | None = None,
@@ -1182,7 +1188,10 @@ class DownloadManager:
                     "last_modified": response.headers.get("Last-Modified"),
                 }
 
-            if response.status not in (200, 405, 501):
+            if (
+                response.status != 200
+                and response.status not in self.HEAD_REFUSED_HTTP_STATUSES
+            ):
                 retryable = (
                     response.status in self.RETRYABLE_HTTP_STATUSES
                 )
@@ -1191,7 +1200,7 @@ class DownloadManager:
                     retryable=retryable,
                 )
 
-        # HEAD is unsupported or lacks Content-Length.
+        # HEAD is refused or lacks Content-Length.
         # Request only the first byte to discover the complete size.
         headers = {"Range": "bytes=0-0", **IDENTITY_ENCODING}
 
